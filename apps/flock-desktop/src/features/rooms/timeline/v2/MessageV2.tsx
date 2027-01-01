@@ -45,10 +45,11 @@ import type {
 import type { WorkRecordHeightChange } from "../../record/view/WorkRecord";
 import type { RoomItem } from "../../stream/view";
 import type { DeliveryActions } from "../view/DeliveryGroup";
-import { copyToClipboard, openSession } from "../view/session";
+import { copyToClipboard, localSession, openSession } from "../view/session";
 import { AttachmentsBar } from "./AttachmentsBar";
 import { getTimelineV2Labels } from "./labels";
 import { resolveAvatarUrl, resolveStrictSender } from "./sender";
+import { roomDirection } from "./roomCoord";
 import {
   formatCompactTokens,
   formatUsageTooltip,
@@ -255,9 +256,9 @@ export const MessageV2 = memo(function MessageV2({
     isAiReply && Boolean(sessionId || stream || item.steps?.length);
   const canOpenLocal =
     sender.kind === "peer" &&
-    !sender.isRemote &&
+    sender.peer?.endpoint.kind === "local" &&
     sender.harnessKind !== "cloud" &&
-    (isTauriEnv() || Boolean(sessionId));
+    (isTauriEnv() ? !!localSession(sender.rawId, sessionId, peers, sessions) : !!sessionId?.trim());
 
   const replyTargetSender = replyTarget
     ? resolveStrictSender(
@@ -459,6 +460,7 @@ export const MessageV2 = memo(function MessageV2({
             </span>
           </div>
         </div>
+        {message && <Direction message={message} deliveries={deliveries} />}
         {notice && (
           <div role="status" className="px-2 text-[11px] text-muted-foreground">
             {notice}
@@ -658,6 +660,8 @@ export const MessageV2 = memo(function MessageV2({
         </button>
       </MessageHeader>
 
+      {message && <Direction message={message} deliveries={deliveries} />}
+
       {/* Expanded content (omitted entirely while collapsed for crisp scannability & speed) */}
       {cardOpen && (
         <MessageContent className="px-5 pb-4 pt-3.5">
@@ -743,6 +747,39 @@ export const MessageV2 = memo(function MessageV2({
     </Message>
   );
 });
+
+function Direction({ message, deliveries }: {
+  message: ChatMessage;
+  deliveries?: readonly DeliveryRecord[];
+}) {
+  const { t, resolvedLocale } = usePreferences();
+  const labels = getTimelineV2Labels(resolvedLocale).direction;
+  const view = roomDirection(message, deliveries);
+  const list = (ids?: string[]) => ids ? ids.join(", ") || labels.none : labels.unknown;
+  const action = view.required === undefined ? labels.unknown : view.required ? labels.yes : labels.no;
+  return (
+    <details data-room-direction="" data-action-required={String(view.required ?? "unknown")}
+      data-request-stage={view.stage} className="mx-3 my-1 break-words text-xs text-muted-foreground">
+      <summary className="cursor-pointer">
+        {view.actor ?? labels.unknown} → {list(view.targets)} · {labels.stage[view.stage]}
+      </summary>
+      <div className="mt-1 space-y-1">
+        {!view.actor && !view.targets && <div>{labels.noProjection}</div>}
+        <div>{labels.replyTo} {view.replyTo ?? labels.unknown} · {labels.actionFor} {list(view.actionFor)}</div>
+        <div>{labels.required} {action}</div>
+        <div>{labels.request} {view.request ?? labels.unknown} · {labels.turn} {view.turn ?? labels.unknown}</div>
+        {view.receipts.map(d => (
+          <div key={d.id} data-target-status={d.status}>
+            {d.target_peer} · {t.rooms.deliveryStatus[d.status] ?? labels.unknown}
+          </div>
+        ))}
+        {view.missing.map(peer => (
+          <div key={peer} data-target-status="unknown">{peer} · {labels.unknown} ({labels.noReceipt})</div>
+        ))}
+      </div>
+    </details>
+  );
+}
 
 function DeliveryPill({
   record,

@@ -10,6 +10,14 @@ export interface TimelineV2Labels {
   located: string;
   missing: string;
   limited: string;
+  older: string;
+  historyRange: string;
+  direction: {
+    unknown: string; none: string; replyTo: string; actionFor: string;
+    required: string; yes: string; no: string; request: string; turn: string;
+    noReceipt: string; noProjection: string;
+    stage: Record<"unknown" | "pending_answer" | "pending_summary" | "delivered", string>;
+  };
   closeHit: string;
   copyMessage: string;
   copied: string;
@@ -114,8 +122,17 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     retry: "Retry",
     stale: "The previous results may be out of date.",
     located: "Highlighted matching message",
-    missing: "This message is outside the latest 500 messages.",
-    limited: "Only the matching message is available. The latest 500 messages do not include its context.",
+    missing: "Message not found in the available history.",
+    limited: "Only the matching message is available. Its context could not be loaded.",
+    older: "Load earlier messages",
+    historyRange: "This Hub only returns up to the latest {limit} messages per read.",
+    direction: {
+      unknown: "Unknown", none: "None", replyTo: "Reply to", actionFor: "Action for",
+      required: "Your action", yes: "Required", no: "Not required", request: "Request", turn: "Turn",
+      noReceipt: "No receipt available", noProjection: "Direction missing from history",
+      stage: { unknown: "Request status unknown", pending_answer: "Awaiting answer",
+        pending_summary: "Awaiting summary", delivered: "Request delivered" },
+    },
     closeHit: "Back to timeline",
     copyMessage: "Copy",
     copied: "Copied",
@@ -218,8 +235,16 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     retry: "重试",
     stale: "上次的结果可能已过期。",
     located: "已高亮定位匹配消息",
-    missing: "最近 500 条消息中找不到该消息。",
-    limited: "仅显示命中的消息，最近 500 条不包含其上下文。",
+    missing: "可用历史中找不到该消息。",
+    limited: "仅显示命中的消息，无法加载其上下文。",
+    older: "加载更早消息",
+    historyRange: "此 Hub 单次仅返回最近 {limit} 条以内的消息。",
+    direction: {
+      unknown: "未知", none: "无", replyTo: "期待回复给", actionFor: "待行动成员",
+      required: "你是否需要行动", yes: "需要", no: "无需", request: "请求", turn: "轮次",
+      noReceipt: "暂无投递记录", noProjection: "历史记录缺少方向信息",
+      stage: { unknown: "请求状态未知", pending_answer: "待回答", pending_summary: "待汇总", delivered: "已交付" },
+    },
     closeHit: "返回时间线",
     copyMessage: "复制",
     copied: "已复制",

@@ -35,25 +35,38 @@ interface OpenResult {
   command?: string | null;
 }
 
+export function localSession(
+  peerId: string, sessionId: string | null | undefined,
+  peers: PeerStatusSummary[], sessions: SessionRef[],
+) {
+  if (!peerId.trim() || !sessionId?.trim()) return;
+  const peer = peers.find(p => p.id === peerId);
+  if (peer?.endpoint.kind !== "local") return;
+  const kind = peer.harness_kind ?? resolvePeerHarnessKind(peerId, peers);
+  if (kind === "remote" || kind === "cloud") return;
+  const session = sessions.find(s => s.peer_id === peerId && s.session_id === sessionId);
+  if (session) return { peer, kind, session };
+}
+
 export async function openSession(
   peerId: string, sessionId: string | null | undefined, peers: PeerStatusSummary[],
   sessions: SessionRef[], labels: Messages["rooms"], copyFailed: string,
 ): Promise<string> {
-  const peer = peers.find(p => p.id === peerId);
-  const kind = peer?.harness_kind ?? resolvePeerHarnessKind(peerId, peers);
-  if (peer?.endpoint.kind === "remote" || peer?.endpoint.kind === "cloud_pull" || kind === "cloud") {
-    return labels.openFailedToast;
-  }
+  if (!sessionId?.trim()) return labels.openFailedToast;
   if (!isTauriEnv()) {
-    return sessionId && await copyToClipboard(sessionId) ? labels.copiedSessionToast : copyFailed;
+    const peer = peers.find(p => p.id === peerId);
+    if (peer?.endpoint.kind !== "local" || peer.harness_kind === "cloud") return labels.openFailedToast;
+    return await copyToClipboard(sessionId) ? labels.copiedSessionToast : copyFailed;
   }
-  const session = sessions.find(s => s.peer_id === peerId && (!sessionId || s.session_id === sessionId));
+  const binding = localSession(peerId, sessionId, peers, sessions);
+  if (!binding) return labels.openFailedToast;
+  const { peer, kind, session } = binding;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const result = await invoke<OpenResult>("open_in_harness", {
-      harnessKind: kind === "remote" ? peerId : kind,
-      sessionId: sessionId ?? null,
-      workspacePath: session?.workspace_path ?? null,
+      harnessKind: kind,
+      sessionId: session.session_id,
+      workspacePath: session.workspace_path ?? null,
       dispatchPreference: peer?.permissions.dispatch_preference ?? null,
     });
     const { target } = result;

@@ -363,6 +363,15 @@ export interface SessionFilter {
 export interface ChatMessage {
   id: string;
   room_id: string;
+  // Optional read projections. WS events and older histories may omit them.
+  actor?: string | null;
+  targets?: string[] | null;
+  expected_reply_to?: string | null;
+  requires_action_for?: string[] | null;
+  action_required?: boolean | null;
+  request_id?: string | null;
+  turn_id?: string | null;
+  request_status?: "pending_answer" | "pending_summary" | "delivered" | null;
   from_peer: string;
   from_session?: string | null;
   content: string;
@@ -372,6 +381,9 @@ export interface ChatMessage {
   created_at: number;
   token_usage?: TokenUsage | null;
 }
+
+// A missing flag is a legacy window, not proof that history is exhausted.
+export type RoomMessagePage = ChatMessage[] & { readonly has_more?: boolean };
 
 export interface MessageSearchHit {
   message: ChatMessage;

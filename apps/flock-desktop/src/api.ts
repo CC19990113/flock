@@ -11,6 +11,7 @@ import type {
   ApplyResult,
   AssetMutationResult,
   ChatMessage,
+  RoomMessagePage,
   CommandLogsResponse,
   CreateFederationInviteResponse,
   CreateFederationTokenRequest,
@@ -575,18 +576,35 @@ export const api = {
         method: "DELETE",
       }
     ),
-  listRoomMessages: async (roomId: string, limit?: number, opts?: { signal?: AbortSignal }): Promise<ChatMessage[]> => {
-    const query = limit !== undefined && Number.isFinite(limit)
-      ? `?limit=${Math.max(1, Math.min(500, Math.floor(limit)))}`
-      : "";
-    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, opts);
+  listRoomMessages: async (roomId: string, limit?: number, opts?: {
+    signal?: AbortSignal; after_message_id?: string; before_message_id?: string;
+  }): Promise<RoomMessagePage> => {
+    const { signal, after_message_id: after, before_message_id: before } = opts ?? {};
+    if ((after !== undefined && before !== undefined) ||
+        (after !== undefined && !after.trim()) || (before !== undefined && !before.trim())) {
+      throw new Error("Expected one non-empty room cursor");
+    }
+    const params = new URLSearchParams();
+    if (limit !== undefined && Number.isFinite(limit)) {
+      params.set("limit", String(Math.max(1, Math.min(500, Math.floor(limit)))));
+    }
+    if (after) params.set("after_message_id", after);
+    if (before) params.set("before_message_id", before);
+    const query = params.size ? `?${params}` : "";
+    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, { signal });
     const messages = decodeList<ChatMessage>(data, "messages", rows.message);
     const owner = (data as { room?: { id?: unknown } }).room;
     if ((owner !== undefined && owner?.id !== roomId) ||
         messages.some((message) => message.room_id !== roomId)) {
       throw new Error("Room messages belong to a different room");
     }
-    return messages;
+    const more = (data as { has_more?: unknown }).has_more;
+    if (more === undefined) return messages;
+    if (typeof more !== "boolean" || (more && !messages.length)) {
+      throw new Error("Invalid room history page");
+    }
+    // Preserve the array shape for callers that serialize or enumerate rows.
+    return Object.defineProperty(messages, "has_more", { value: more });
   },
   getMessageWorkRecord: (roomId: string, messageId: string, opts?: { signal?: AbortSignal }) =>
     request<MessageWorkRecordResponse>(
