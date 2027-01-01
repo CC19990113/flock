@@ -750,6 +750,7 @@ fn collect_room_messages_after(
         return Ok(messages
             .into_iter()
             .skip(start)
+            .filter(|m| !m.id.starts_with(flock_core::FEDERATION_HISTORY_ID_PREFIX))
             .take(ROOM_WAIT_PAGE)
             .collect());
     };
@@ -783,6 +784,7 @@ fn collect_room_messages_after(
     let page: Vec<_> = messages
         .into_iter()
         .skip(start)
+        .filter(|m| !m.id.starts_with(flock_core::FEDERATION_HISTORY_ID_PREFIX))
         .filter(|m| {
             let Some(rows) = by_message.get(m.id.as_str()) else {
                 // A missing row in a different database is not evidence that a

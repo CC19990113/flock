@@ -116,6 +116,9 @@ pub(crate) fn require_room_member(room: &Room, peer_id: &str) -> Result<()> {
 #[derive(Clone, Copy)]
 pub(crate) struct FederatedDispatchOrigin<'a> {
     pub room_link: &'a flock_core::FederationRoomLink,
+    pub sender: Option<&'a PeerProfile>,
+    pub target: &'a PeerProfile,
+    pub history: Option<&'a flock_store::StagedHistory<'a>>,
     pub original_cwd: Option<&'a str>,
     pub mapped_cwd: Option<&'a str>,
     pub message_link: Option<(&'a str, &'a str)>,
@@ -196,7 +199,10 @@ async fn validate_and_enqueue_inner(
         && flock_core::normalize_peer_alias(raw_from_peer).as_deref() == Some("human");
 
     let (from_peer, caller_profile) = if !is_human {
-        let p = state.store.resolve_peer(raw_from_peer)?;
+        let p = match origin {
+            Some(origin) => origin.sender.cloned(),
+            None => state.store.resolve_peer(raw_from_peer)?,
+        };
         if let Some(ref caller) = p {
             if !caller.permissions.can_initiate {
                 return Err(FlockError::PermissionDenied(format!(
@@ -426,9 +432,13 @@ async fn validate_and_enqueue_inner(
                 ));
             }
         }
-        let target_peer = state.store.resolve_peer(&target.peer_id)?.ok_or_else(|| {
-            FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id))
-        })?;
+        let target_peer = match origin {
+            Some(origin) if origin.target.id == target.peer_id => origin.target.clone(),
+            Some(_) => return Err(FlockError::InvalidRequest("federation target changed".into())),
+            None => state.store.resolve_peer(&target.peer_id)?.ok_or_else(|| {
+                FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id))
+            })?,
+        };
         if let Some(room) = restricted_room {
             require_room_member(room, &target_peer.id)?;
         }
@@ -757,7 +767,7 @@ async fn validate_and_enqueue_inner(
         from_peer: from_peer.clone(),
         from_session: sanitized_from_session.clone(),
         content: req.content,
-        reply_to: req.reply_to,
+        reply_to: req.reply_to.or_else(|| origin.and_then(|o| o.history?.local_parent().map(str::to_owned))),
         hop_count: 0,
         attachments: req.attachments.unwrap_or_default(),
         created_at: 0, // Assigned at publication, after all routing awaits.
@@ -963,6 +973,7 @@ async fn validate_and_enqueue_inner(
             let update = flock_store::FederatedRoomUpdate {
                 link,
                 new_room: draft,
+                history: origin.history,
                 title,
                 default_cwd: origin.workspace_for(&room).or_else(|| {
                     fallback_cwd.as_deref().filter(|_| {

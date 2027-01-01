@@ -1855,9 +1855,9 @@ impl FederationManager {
                     let stale_ms =
                         now_unix_ms().saturating_sub(conn.last_inbound_ms.load(Ordering::Relaxed));
                     let suspected_half_open = stale_ms >= HALF_OPEN_INBOUND_STALE_MS;
-                    if suspected_half_open {
-                        // Trigger immediate teardown & reconnect so subsequent RPCs do not pile up
-                        // on a half-open socket waiting for the next keepalive watchdog cycle.
+                    if suspected_half_open || conn.disconnected.load(Ordering::Acquire) {
+                        // A link can disconnect while the timeout is being observed.
+                        // Retire that connection only; never replay an ambiguous write.
                         tracing::warn!(
                             hub = %hub.display_name,
                             method = %method,
@@ -1868,15 +1868,12 @@ impl FederationManager {
                         conn.close_notify.notify_one();
                         self.evict_dead_conn(hub, &conn).await;
                         self.notify_supervisor();
-                        if read {
-                            ws_transport_err = Some(err);
-                        } else {
+                        if !read {
                             return Err(err);
                         }
-                    } else if !conn.disconnected.load(Ordering::Acquire) {
-                        return Err(err);
-                    } else {
                         ws_transport_err = Some(err);
+                    } else {
+                        return Err(err);
                     }
                 }
                 Err(WsRpcError::Transport(err)) => {
@@ -3855,14 +3852,25 @@ impl FederationManager {
         {
             let existing_link = state
                 .store
-                .find_room_links_by_local(&first_msg.room_id)
-                .unwrap_or_default()
+                .find_room_links_by_local(&first_msg.room_id)?
                 .into_iter()
                 .find(|l| l.remote_hub_id == hub.id || Some(l.remote_hub_id.as_str()) == hub.remote_node_id.as_deref());
 
             let (attachments, _snapshots) =
                 attachments::prepare(state, first_msg, hub.remote_node_id.as_deref()).await?;
             let req = FederationDispatchRequest {
+                initial_history: if existing_link.is_none() {
+                    state.store.federation_history_before(
+                        &first_msg.room_id,
+                        &first_msg.id,
+                        &hub.id,
+                    )?
+                } else {
+                    None
+                },
+                capabilities: Vec::new(),
+                channel_id: None,
+                boundary: None,
                 attachments,
                 origin_node_id: cfg.node_id.clone(),
                 origin_room_id: first_msg.room_id.clone(),
@@ -3940,6 +3948,11 @@ impl FederationManager {
         let endpoint = format!("{}/api/v1/federation/dispatch", url.trim_end_matches('/'));
         let (attachments, _snapshots) = attachments::prepare(state, first_msg, None).await?;
         let req = FederationDispatchRequest {
+            // A standalone URL has no stable hub identity or first-link marker.
+            initial_history: None,
+            capabilities: Vec::new(),
+            channel_id: None,
+            boundary: None,
             attachments,
             origin_node_id: cfg.node_id,
             origin_room_id: first_msg.room_id.clone(),
@@ -4342,9 +4355,13 @@ impl FederationManager {
         if links.is_empty() {
             return;
         }
+        let Ok(delta) = crate::federation_room_sync::outbound_delta(&state.store, room_id, delta)
+        else {
+            return;
+        };
         let mut seen = HashSet::new();
         for link in links {
-            if !seen.insert(format!("{}:{}", link.remote_hub_id, link.remote_room_id)) {
+            if !seen.insert((link.remote_hub_id.clone(), link.remote_room_id.clone())) {
                 continue;
             }
             let ev = FederationPushEvent::StreamDelta {
@@ -6675,6 +6692,8 @@ async fn handle_inbound_dispatch(
         cfg.allow_unbound_node_identity,
         "dispatch",
     )?;
+    let mut req = req;
+    crate::federation_room_sync::prepare_dispatch(&mut req)?;
 
     let target_peer = state
         .store
@@ -6749,13 +6768,13 @@ async fn handle_inbound_dispatch(
         caller.token_id,
     )
     .await;
+    let sender = state.store.resolve_peer(&from_peer_label)?;
     // Keep the checked room as a snapshot. The queue reloads it under the
     // membership gate after workspace, attachment and session resolution.
     let existing_room = if let Some(id) = existing_room_id.as_deref() {
         let room = state.store.get_room(id)?.ok_or_else(|| {
             FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into())
         })?;
-        let sender = state.store.resolve_peer(&from_peer_label)?;
         let sender_id = sender.as_ref().map_or(from_peer_label.as_str(), |p| &p.id);
         crate::queue::require_room_member(&room, sender_id)?;
         crate::queue::require_room_member(&room, &target_peer.id)?;
@@ -6818,16 +6837,16 @@ async fn handle_inbound_dispatch(
         format!("token:{}:{hub_key}", caller.token_id.unwrap_or(""))
     });
     let message_hub_key = unbound_key.as_deref().unwrap_or(&hub_key);
-    if let (Some(mid), Some(did)) = (origin_message_id, origin_delivery_id)
-        && let Some(local_id) =
-            state
-                .store
-                .federation_local_message_id(message_hub_key, mid, &room.id)?
-        && let Some(delivery) =
-            state
-                .store
-                .find_federated_delivery(&local_id, &target_peer.id, did)?
-    {
+    if let Some(delivery) = crate::federation_room_sync::replay(
+        &state.store,
+        &hub_key,
+        message_hub_key,
+        &room.id,
+        &target_peer.id,
+        origin_message_id,
+        origin_delivery_id,
+    )? {
+        let local_id = delivery.message_id.clone();
         return Ok(dispatch_response(
             &room.id,
             &local_id,
@@ -6835,6 +6854,11 @@ async fn handle_inbound_dispatch(
             Vec::new(),
         ));
     }
+    // Reserve the live parent ID now, but publish history and all links only
+    // with a successful first dispatch. History is never a routing source.
+    let history = req.initial_history.as_deref()
+        .filter(|_| existing_room_id.is_none())
+        .map(|rows| flock_store::StagedHistory::new(message_hub_key, rows, req.reply_to.as_deref()));
 
     let mut strategy = req.session_strategy;
     let mut mapped_cwd = None;
@@ -6899,6 +6923,9 @@ async fn handle_inbound_dispatch(
         },
         crate::queue::FederatedDispatchOrigin {
             room_link: &room_link,
+            sender: sender.as_ref(),
+            target: &target_peer,
+            history: history.as_ref(),
             original_cwd: room.default_cwd.as_deref(),
             mapped_cwd: mapped_cwd.as_deref(),
             message_link: origin_message_id.map(|id| (message_hub_key, id)),
@@ -8667,6 +8694,13 @@ async fn receive_push(
                 Some(&remote_peer_id),
             )
             .await;
+            crate::federation_room_sync::translate_delta(
+                &state.store,
+                source_hub_id,
+                source_node_id,
+                &origin_room_id,
+                &mut delta,
+            )?;
             delta.room_id = Some(origin_room_id);
             delta.peer_id = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
             state.broadcast_ui(WsUiEvent::StreamDelta(delta));

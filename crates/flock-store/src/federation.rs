@@ -1,3 +1,6 @@
+mod room_sync;
+pub use room_sync::StagedHistory;
+
 use crate::{DELIVERY_COLUMNS, FlockStore, row_to_delivery};
 use flock_core::{
     now_unix_ms, FederationGoalLink, FederationInboundTask, FederationPairRequest,
@@ -11,6 +14,7 @@ use rusqlite::{params, OptionalExtension};
 pub struct FederatedRoomUpdate<'a> {
     pub link: &'a FederationRoomLink,
     pub new_room: Option<&'a flock_core::Room>,
+    pub history: Option<&'a StagedHistory<'a>>,
     pub title: Option<&'a str>,
     pub default_cwd: Option<&'a str>,
 }
@@ -523,6 +527,15 @@ impl FlockStore {
                 members.extend(deliveries.iter().map(|d| d.target_peer.clone()));
                 // Strict INSERT: a draft must never adopt an existing room.
                 Self::insert_draft_room_on(&tx, draft, &members)?;
+                // Record keys are local aliases. Only authenticated node identities
+                // may bind the authority of a newly mirrored room.
+                if let Some(node) = update.link.verified_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    tx.execute("UPDATE rooms SET authority_hub_id = ?2 WHERE id = ?1", params![id, node])
+                        .map_err(|e| FlockError::Storage(e.to_string()))?;
+                }
+                if let Some(history) = update.history {
+                    Self::import_federation_history_on(&tx, id, history)?;
+                }
                 changed_room = Some(id);
             }
             Self::upsert_federation_room_link_on(&tx, update.link)?;

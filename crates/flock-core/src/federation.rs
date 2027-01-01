@@ -1759,8 +1759,29 @@ pub enum FederationFrame {
     },
 }
 
+// These event variants have no channel-aware receiver yet. Reject semantic
+// extensions at both the envelope and nested payload instead of erasing them
+// via ChatMessage/StreamDeltaPayload's otherwise permissive local deserializer.
+fn decode_legacy_room_payload<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    use serde::de::Error;
+    let payload = Value::deserialize(deserializer)?;
+    if let Some(fields) = payload.as_object()
+        && fields.keys().any(|name| {
+            name == "channel" || name.starts_with("channel_") || name == "round_id"
+                || name == "round_boundary" || name == "boundary" || name.starts_with("boundary_")
+        })
+    {
+        return Err(D::Error::custom("federation push lacks channel or boundary capability"));
+    }
+    serde_json::from_value(payload).map_err(D::Error::custom)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FederationPushEvent {
     PeerReply {
         origin_room_id: String,
@@ -1771,7 +1792,7 @@ pub enum FederationPushEvent {
         from_session: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "decode_legacy_room_payload", skip_serializing_if = "Option::is_none")]
         message: Option<ChatMessage>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<FederationAttachment>,
@@ -1779,6 +1800,7 @@ pub enum FederationPushEvent {
     StreamDelta {
         origin_room_id: String,
         remote_peer_id: String,
+        #[serde(deserialize_with = "decode_legacy_room_payload")]
         delta: StreamDeltaPayload,
     },
     GoalTaskReport {
@@ -1843,8 +1865,62 @@ pub struct FederationAttachment {
     pub text: Option<String>,
 }
 
+/// Text-only context. Never transfer session affinity, attachment paths, routes or usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationHistoryMessage {
+    pub id: String,
+    pub from_peer: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    pub created_at: i64,
+}
+
+pub const FEDERATION_HISTORY_LIMIT: usize = 32;
+pub const FEDERATION_HISTORY_BYTES: usize = 64 * 1024;
+pub const FEDERATION_HISTORY_ID_PREFIX: &str = "msg-history-";
+
+// Stop decoding at the limit even when the transport did not supply a length hint.
+fn decode_history<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<FederationHistoryMessage>>, D::Error> {
+    struct History;
+    impl<'de> serde::de::Visitor<'de> for History {
+        type Value = Option<Vec<FederationHistoryMessage>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded initial_history array or null")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            use serde::de::Error;
+            let mut rows = Vec::new();
+            let mut bytes = 2; // brackets
+            while let Some(row) = seq.next_element::<FederationHistoryMessage>()? {
+                bytes += usize::from(!rows.is_empty())
+                    + serde_json::to_vec(&row).map_err(A::Error::custom)?.len();
+                if rows.len() >= FEDERATION_HISTORY_LIMIT || bytes > FEDERATION_HISTORY_BYTES {
+                    return Err(A::Error::custom("initial_history exceeds federation limits"));
+                }
+                rows.push(row);
+            }
+            Ok(Some(rows))
+        }
+    }
+    deserializer.deserialize_any(History)
+}
+
 /// RPC payload for `dispatch_message` between two federated hubs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederationDispatchRequest {
     pub origin_node_id: String,
     pub origin_room_id: String,
@@ -1875,6 +1951,14 @@ pub struct FederationDispatchRequest {
     pub attachments: Vec<FederationAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_delivery_id: Option<String>,
+    #[serde(default, deserialize_with = "decode_history", skip_serializing_if = "Option::is_none")]
+    pub initial_history: Option<Vec<FederationHistoryMessage>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, alias = "boundary_id", alias = "round_boundary", skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<Value>,
 }
 
 /// RPC payload for `list_sessions` between two federated hubs.

@@ -19,7 +19,7 @@ pub use diagnostics::*;
 pub use diagnostic_sink::*;
 pub use flock_core::RoomSummary;
 pub use room_summary::{RoomSummaryDraft, SummaryGuards};
-pub use federation::FederatedRoomUpdate;
+pub use federation::{FederatedRoomUpdate, StagedHistory};
 pub use projection::ProjectionLockLease;
 pub use room_channels::RoomChannelRole;
 pub use room_rounds::{ClaimRoundResult, RoomRoundWriteError};
@@ -3501,7 +3501,7 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
         let mut stmt = conn
             .prepare(
                 "SELECT peer_id FROM (
-                    SELECT from_peer AS peer_id FROM messages WHERE room_id = ?1
+                    SELECT from_peer AS peer_id FROM messages WHERE room_id = ?1 AND id NOT LIKE ?2
                     UNION ALL
                     SELECT target_peer AS peer_id FROM deliveries WHERE room_id = ?1
                 )
@@ -3510,7 +3510,7 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![room.id], |row| row.get::<_, String>(0))
+            .query_map(params![room.id, format!("{}%", flock_core::FEDERATION_HISTORY_ID_PREFIX)], |row| row.get::<_, String>(0))
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let mut backfilled = Vec::new();
         for row in rows {
