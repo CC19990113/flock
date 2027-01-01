@@ -1,3 +1,5 @@
+mod room_sync;
+
 use crate::{DELIVERY_COLUMNS, FlockStore, row_to_delivery};
 use flock_core::{
     now_unix_ms, FederationGoalLink, FederationInboundTask, FederationPairRequest,

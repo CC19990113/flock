@@ -4,6 +4,7 @@ pub mod error;
 pub mod federation;
 pub mod federation_iroh;
 mod federation_relay;
+pub mod federation_room_sync;
 pub(crate) mod federation_transport;
 mod github;
 pub mod goal;
