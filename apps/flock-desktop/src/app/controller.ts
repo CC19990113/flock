@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, ApiError, getAuthToken, isTauriEnv, setWebSessionToken } from "../api";
+import { api, ApiError, getAuthToken, hasAdminToken, isTauriEnv, setWebSessionToken } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import { getHarnessLabel, getHarnessMeta } from "../harnesses";
@@ -13,6 +13,8 @@ import { createCommandLogQueue } from "../runtime/commandLogs";
 import { reportFailure } from "../runtime/diagnostics";
 import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
+import { createRoomInteraction, memberKey, newerDelivery, type RoomInteraction } from "../features/rooms/timeline/v2/roomCoord";
+import { getTimelineV2Labels } from "../features/rooms/timeline/v2/labels";
 import { mergeRuns, sortSchedules } from "../features/schedules/model";
 import { getModulesSnapshot, setModuleBusy, setModulesSnapshot } from "../features/modules/store";
 import { createModuleRequests, type ModuleAction } from "../features/modules/requests";
@@ -27,7 +29,7 @@ import type {
   CreateScheduleRequest, ScheduledTask, ScheduleRunRecord, UpdateScheduleRequest,
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
   ModuleActionRequest, ModuleActionResponse, ModuleId, ModuleStatusSnapshot,
-  ResolveRoomApprovalRequest, Room, RoomApproval, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
+  ResolveRoomApprovalRequest, Room, RoomApproval, HumanMessageRequest, SendMessageRequest, SessionGraphSetupResponse,
   SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
 import type { ReadKey } from "./messages";
@@ -38,21 +40,6 @@ const ONBOARDING_STATE_KEY = "flock.desktop.onboardingState.v1";
 const ONBOARDING_STEP_COUNT = 5;
 // Allow the full configurable CLI idle window before retiring orphaned fragments.
 const ROOM_STREAM_IDLE_MS = 24 * 60 * 60 * 1000;
-
-// Break timestamp ties only. A newer retry can legitimately return to queued.
-const DELIVERY_PROGRESS: Record<DeliveryRecord["status"], number> = {
-  queued: 0, waiting_idle: 1, debouncing: 1, dispatched: 2, remote_waiting: 2,
-  delivered: 3, failed: 3, cancelled: 3,
-};
-
-function newerDelivery(current: DeliveryRecord | undefined, row: DeliveryRecord) {
-  if (!current) return row;
-  if (!Number.isFinite(row.updated_at)) return current;
-  if (!Number.isFinite(current.updated_at)) return row;
-  if (current.updated_at !== row.updated_at) return current.updated_at > row.updated_at ? current : row;
-  if (current.attempts !== row.attempts) return current.attempts > row.attempts ? current : row;
-  return DELIVERY_PROGRESS[current.status] > DELIVERY_PROGRESS[row.status] ? current : row;
-}
 
 interface HistoryWindow {
   first?: string;
@@ -121,7 +108,7 @@ function readOnboardingState(): OnboardingState {
 }
 
 export function useDesktopController(scopeId: number) {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
   const [route, setRoute] = useState<RouteTarget>({ tab: "rooms" });
   const activeTab = route.tab;
   const [online, setOnline] = useState(false);
@@ -183,6 +170,15 @@ export function useDesktopController(scopeId: number) {
   const [sessions, setSessions] = useState<SessionRef[]>([]);
   const [rooms, renderRooms] = useState<Room[]>([]);
   const roomsRef = useRef<Room[]>([]);
+  const interactions = useMemo(() => new Map<string, RoomInteraction>(), [scopeId]);
+  const interactionFor = useCallback((id: string) => {
+    let entry = interactions.get(id);
+    if (!entry) {
+      entry = createRoomInteraction();
+      interactions.set(id, entry);
+    }
+    return entry;
+  }, [interactions]);
   const [roomRead, setRoomRead] = useState<Pick<Resource<Room[]>, "status" | "refreshing" | "error">>({
     status: "loading", refreshing: false, error: null,
   });
@@ -288,7 +284,10 @@ export function useDesktopController(scopeId: number) {
       }
     }
     if (removed.size) {
-      for (const id of removed) windows.current.delete(id);
+      for (const id of removed) {
+        interactions.delete(id);
+        windows.current.delete(id);
+      }
       for (const [id, row] of receipts.current) {
         if (removed.has(row.room_id)) receipts.current.delete(id);
       }
@@ -302,7 +301,7 @@ export function useDesktopController(scopeId: number) {
     setSelectedRoomId(fallback);
     setRoute(prev => prev.tab === "rooms" && prev.roomId !== undefined && prev.roomId !== fallback
       ? { tab: "rooms", roomId: fallback } : prev);
-  }, [roomStore, setRooms, setSelectedRoomId]);
+  }, [roomStore, setRooms, setSelectedRoomId, interactions]);
   const [togglingPause, setTogglingPause] = useState(false);
   const [deliveryLock] = useState(createDeliveryLock);
   const writes = useRef(new Set<string>());
@@ -1435,7 +1434,10 @@ export function useDesktopController(scopeId: number) {
     await refreshAll();
   }
   const handleCancelDelivery = (id: string) => changeDelivery(id, api.cancelDelivery);
-  const handleRetryDelivery = (id: string) => changeDelivery(id, api.retryDelivery);
+  const handleRetryDelivery = (id: string) => {
+    if (activeTab === "rooms") requireInteraction(receipts.current.get(id)?.room_id ?? "");
+    return changeDelivery(id, api.retryDelivery);
+  };
 
   const handleResolveApproval = async (
     id: string,
@@ -1503,15 +1505,78 @@ export function useDesktopController(scopeId: number) {
     return result;
   };
 
-  const handleSendRoomMessage = async (
-    roomId: string,
-    body: SendMessageRequest,
-  ): Promise<SendMessageResponse> => {
-    const result = await api.sendRoomMessage(roomId, body);
-    if (scopeId !== getScopeId()) return result;
+  function requireInteraction(id: string) {
+    const room = roomsRef.current.find(r => r.id === id);
+    if (scopeId !== getScopeId() || !onlineRef.current || sleepingRef.current || !hasAdminToken() ||
+        selectedRoomRef.current !== id || !room || room.archived || !interactions.get(id)?.getSnapshot().enabled) {
+      throw new Error(getTimelineV2Labels(resolvedLocale).human.readOnly);
+    }
+    return room;
+  }
+
+  // The feature-flagged legacy room route cannot provide a confirmed human plan.
+  const handleSendRoomMessage = async (_roomId: string, _body: SendMessageRequest) => {
+    throw new Error(getTimelineV2Labels(resolvedLocale).human.readOnly);
+  };
+
+  const handlePreviewHumanMessage = async (id: string, body: HumanMessageRequest, signal: AbortSignal) => {
+    requireInteraction(id);
+    return api.previewHumanMessage(id, body, signal);
+  };
+
+  const handleStopRequest = async (roomId: string, requestId: string) => {
+    requireInteraction(roomId);
+    const key = `stop:${requestId}`;
+    if (writes.current.has(key)) throw new Error(getTimelineV2Labels(resolvedLocale).control.pending);
+    writes.current.add(key);
+    try {
+      const result = await api.stopRequest(requestId);
+      if (result.deliveries.some(d => d.room_id !== roomId)) throw new Error("Unexpected room in stop response");
+      if (scopeId === getScopeId() && interactions.has(roomId)) {
+        revision.current.deliveries++;
+        mergeDeliveries(result.deliveries, false);
+        void refreshAll();
+      }
+      return result;
+    } finally {
+      writes.current.delete(key);
+    }
+  };
+
+  const handleRoomPause = async (roomId: string, next: boolean) => {
+    requireInteraction(roomId);
+    const key = `room-pause:${roomId}`;
+    if (writes.current.has(key)) throw new Error(getTimelineV2Labels(resolvedLocale).control.pending);
+    writes.current.add(key);
+    try {
+      const result = await (next ? api.pauseRoom(roomId) : api.resumeRoom(roomId));
+      if (scopeId !== getScopeId()) return;
+      interactions.get(roomId)?.setPaused(result.paused);
+      void refreshAll();
+    } finally {
+      writes.current.delete(key);
+    }
+  };
+
+  const handleSendHumanMessage = async (
+    roomId: string, body: HumanMessageRequest, members: string, signal: AbortSignal,
+  ) => {
+    const room = requireInteraction(roomId);
+    // A non-target member may change without affecting the plan fingerprint.
+    const fresh = (await api.listRooms({ signal })).find(r => r.id === roomId);
+    signal.throwIfAborted();
+    const current = requireInteraction(roomId);
+    const state = interactions.get(roomId)?.getSnapshot();
+    if (!fresh || fresh.archived || ![room, fresh, current].every(r => memberKey(r) === members) ||
+        !state?.sending || state.draft.op_id !== body.op_id || !body.targets?.length) {
+      void refreshAll();
+      throw new Error(getTimelineV2Labels(resolvedLocale).human.changed);
+    }
+    const result = await api.sendHumanMessage(roomId, body);
+    if (scopeId !== getScopeId()) return;
+    for (const delivery of result.deliveries) applyDelivery(delivery);
     if (history.current?.id === roomId) history.current.refresh();
     void refreshAll();
-    return result;
   };
 
   const handleCreateWorktree = async (
@@ -1593,6 +1658,7 @@ export function useDesktopController(scopeId: number) {
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads, roomHistory, roomDeliveries,
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
+    interactionFor, handlePreviewHumanMessage, handleSendHumanMessage, handleStopRequest, handleRoomPause,
     handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
     goals, selectedGoalId, handleCreateGoal, handleCreateRoomGoal, handleControlGoal, handleDeleteGoal,

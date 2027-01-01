@@ -458,6 +458,33 @@ export interface SendMessageResponse {
   deliveries: DeliveryRecord[];
 }
 
+export type HumanReplyStrategy = "single" | "all" | "mention_only";
+
+export interface HumanMessageRequest {
+  op_id: string;
+  content: string;
+  targets?: string[];
+  reply_to?: string | null;
+  reply_strategy?: HumanReplyStrategy;
+  attachments?: Attachment[] | null;
+}
+
+export interface HumanMessagePreview {
+  room_id: string;
+  op_id: string;
+  targets: TargetRoute[];
+  reply_strategy: HumanReplyStrategy;
+  mentioned_peers: string[];
+  quoted_peer: string | null;
+  fingerprint: string;
+}
+
+export interface StopRequestResponse {
+  request_id: string;
+  stopped: true;
+  deliveries: DeliveryRecord[];
+}
+
 export type HarnessTarget =
   | "all"
   | "antigravity"

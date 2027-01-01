@@ -49,12 +49,12 @@ import {
   type RoomApproval,
 } from "../../approvals";
 import { useRoomItems, type RoomStore } from "../../stream/view";
-import { groupDeliveries, type DeliveryActions } from "../view/DeliveryGroup";
+import { groupDeliveries } from "../view/DeliveryGroup";
 import { useReadingPosition } from "../view/reading";
 import { openSession } from "../view/session";
 import { buildRoomFlowGraph, type FlowNode } from "./flowGraph";
 import { getTimelineV2Labels } from "./labels";
-import { MessageV2, type MessageExpandSignal } from "./MessageV2";
+import { MessageV2, type MessageExpandSignal, type MessageV2Props } from "./MessageV2";
 import { RoomFlowBoard } from "./RoomFlowBoard";
 import { SearchOverlay } from "./SearchOverlay";
 import { resolveStrictSender } from "./sender";
@@ -81,7 +81,8 @@ export interface TimelineV2Props {
   peerAvatars?: Record<string, string>;
   approvals?: readonly RoomApproval[];
   onResolveApproval?: ResolveApprovalHandler;
-  actions: DeliveryActions;
+  actions: MessageV2Props["actions"];
+  onStopRequest?: MessageV2Props["onStopRequest"];
   hit?: MessageSearchHit | null;
   onHit?: (hit: MessageSearchHit) => void;
   onClearHit?: () => void;
@@ -112,6 +113,7 @@ export function TimelineV2({
   approvals = [],
   onResolveApproval,
   actions,
+  onStopRequest,
   hit = null,
   onHit,
   onClearHit,
@@ -617,6 +619,7 @@ export function TimelineV2({
                             : undefined
                         }
                         actions={actions}
+                        onStopRequest={canInteract ? onStopRequest : undefined}
                         onReply={canInteract ? onReply : undefined}
                         onJumpToMessage={handleJumpToMessage}
                         onHeightChange={restore}
@@ -760,6 +763,10 @@ export function TimelineV2({
               }
               deliveries={groups.get(standalone.message.id)}
               actions={actions}
+              onStopRequest={canInteract && onStopRequest ? action => {
+                onClearHit?.();
+                onStopRequest(action);
+              } : undefined}
               onReply={
                 canInteract && onReply
                   ? (msg) => {

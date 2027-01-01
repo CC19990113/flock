@@ -49,7 +49,7 @@ import { copyToClipboard, localSession, openSession } from "../view/session";
 import { AttachmentsBar } from "./AttachmentsBar";
 import { getTimelineV2Labels } from "./labels";
 import { resolveAvatarUrl, resolveStrictSender } from "./sender";
-import { roomDirection } from "./roomCoord";
+import { roomDirection, stopAction, type RoomControl } from "./roomCoord";
 import {
   formatCompactTokens,
   formatUsageTooltip,
@@ -93,7 +93,8 @@ export interface MessageV2Props {
   /** Thread-level expand/collapse-all signal; increments seq on every trigger. */
   expandSignal?: MessageExpandSignal | null;
   deliveries?: readonly DeliveryRecord[];
-  actions: DeliveryActions;
+  actions: DeliveryActions & { readOnly?: boolean };
+  onStopRequest?: (action: RoomControl) => void;
   onReply?: (message: ChatMessage) => void;
   onJumpToMessage?: (messageId: string) => void;
   onHeightChange?: (change: WorkRecordHeightChange) => void;
@@ -180,6 +181,7 @@ export const MessageV2 = memo(function MessageV2({
   expandSignal = null,
   deliveries,
   actions,
+  onStopRequest,
   onReply,
   onJumpToMessage,
   onHeightChange,
@@ -209,6 +211,7 @@ export const MessageV2 = memo(function MessageV2({
   }, [expandSignal]);
 
   const message = item.kind === "message" ? item.message : undefined;
+  const stop = message && onStopRequest ? stopAction(message) : undefined;
   const stream = item.kind === "stream" ? item.stream : undefined;
   const rawFromPeer = message ? message.from_peer : stream?.peer_id;
   const roomId = message ? message.room_id : stream!.room_id;
@@ -370,6 +373,10 @@ export const MessageV2 = memo(function MessageV2({
             <span className="hidden sm:inline">{labels.openInApp}</span>
           </Button>
         </span>
+      )}
+      {stop && onStopRequest && (
+        <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-[11px] text-destructive"
+          onPress={() => onStopRequest(stop)}>{labels.control.title.stop}</Button>
       )}
       {message && onReply && (
         <span title={labels.reply} className="inline-flex">
@@ -786,7 +793,7 @@ function DeliveryPill({
   actions,
 }: {
   record: DeliveryRecord;
-  actions: DeliveryActions;
+  actions: MessageV2Props["actions"];
 }) {
   const { t, resolvedLocale } = usePreferences();
   const { online, sleeping } = useDesktop();
@@ -805,7 +812,7 @@ function DeliveryPill({
     record.status === "waiting_idle" ||
     record.status === "debouncing" ||
     record.status === "dispatched";
-  const handler = canRetry
+  const handler = actions.readOnly ? undefined : canRetry
     ? actions.onRetryDelivery
     : canCancel
       ? actions.onCancelDelivery

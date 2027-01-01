@@ -42,6 +42,9 @@ import type {
   HarnessDetection,
   HarnessTarget,
   HealthResponse,
+  HumanMessagePreview,
+  HumanMessageRequest,
+  StopRequestResponse,
   ImportSkillRequest,
   ManagedMcpServer,
   ManagedSkill,
@@ -468,6 +471,14 @@ function worktreeQuery(params?: Record<string, string | boolean | undefined>) {
   return query.size ? `?${query}` : "";
 }
 
+async function setRoomPaused(roomId: string, paused: boolean) {
+  const result = await request<{ room_id: string; paused: boolean }>(
+    `/api/v1/rooms/${encodeURIComponent(roomId)}/${paused ? "pause" : "resume"}`, { method: "POST" },
+  );
+  if (result?.room_id !== roomId || result.paused !== paused) throw new Error("Room state was not confirmed");
+  return result;
+}
+
 export const api = {
   healthz: async (opts?: { signal?: AbortSignal }) => {
     const health = await request<HealthResponse>("/healthz", opts);
@@ -635,6 +646,33 @@ export const api = {
     }
     return hits;
   },
+  previewHumanMessage: async (roomId: string, body: HumanMessageRequest, signal?: AbortSignal) => {
+    const plan = await request<HumanMessagePreview>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/human-message/preview`,
+      { method: "POST", body: JSON.stringify(body), signal },
+    );
+    if (plan?.room_id !== roomId || plan.op_id !== body.op_id ||
+        plan.reply_strategy !== (body.reply_strategy ?? "single") ||
+        typeof plan.fingerprint !== "string" || !plan.fingerprint.trim() ||
+        !Array.isArray(plan.targets) || !plan.targets.length ||
+        !plan.targets.every(t => typeof t?.peer_id === "string" && t.peer_id.trim()) ||
+        new Set(plan.targets.map(t => t.peer_id)).size !== plan.targets.length ||
+        (plan.reply_strategy === "single" && plan.targets.length !== 1)) {
+      throw new Error("Invalid human message preview");
+    }
+    return plan;
+  },
+  sendHumanMessage: async (roomId: string, body: HumanMessageRequest) => {
+    const result = await request<SendMessageResponse>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/human-message`,
+      { method: "POST", body: JSON.stringify(body) },
+    );
+    if (result?.room_id !== roomId || !result.message_id?.trim() || !Array.isArray(result.deliveries) ||
+        !result.deliveries.every(d => rows.delivery(d) && d.room_id === roomId && d.message_id === result.message_id)) {
+      throw new Error("Human message was not confirmed");
+    }
+    return result;
+  },
   sendMessage: (body: SendMessageRequest, opts?: { signal?: AbortSignal }) =>
     request<SendMessageResponse>("/api/v1/messages", {
       method: "POST",
@@ -710,6 +748,19 @@ export const api = {
       await request<unknown>("/api/v1/deliveries", opts),
       "deliveries", rows.delivery
     ),
+  stopRequest: async (requestId: string) => {
+    if (!requestId.trim()) throw new Error("Missing request ID");
+    const result = await request<StopRequestResponse>(
+      `/api/v1/requests/${encodeURIComponent(requestId)}/stop`, { method: "POST" },
+    );
+    if (result?.request_id !== requestId || result.stopped !== true ||
+        !Array.isArray(result.deliveries) || !result.deliveries.every(rows.delivery)) {
+      throw new Error("Request stop was not confirmed");
+    }
+    return result;
+  },
+  pauseRoom: (roomId: string) => setRoomPaused(roomId, true),
+  resumeRoom: (roomId: string) => setRoomPaused(roomId, false),
   cancelDelivery: (id: string) =>
     request<DeliveryRecord>(
       `/api/v1/deliveries/${encodeURIComponent(id)}/cancel`,

@@ -1,4 +1,19 @@
+import type { DeliveryStatus } from "@/types";
+
 export interface TimelineV2Labels {
+  control: {
+    title: Record<"stop" | "pause" | "resume", string>;
+    confirm: Record<"stop" | "pause" | "resume", string>;
+    done: Record<"stop" | "pause" | "resume", string>;
+    cancel: string; close: string; known: string; changed: string; pending: string; waiting: string; lastAction: string;
+    status: Record<DeliveryStatus, string>;
+  };
+  human: {
+    readOnly: string; enable: string; saved: string; message: string; admin: string;
+    single: string; all: string; mention_only: string; strategy: string; automatic: string;
+    recipients: string; preview: string; confirm: string; edit: string; changed: string;
+    attach: string; remove: string; busy: string; failed: string;
+  };
   messages: string;
   emptyTitle: string;
   emptyHint: string;
@@ -113,9 +128,29 @@ export interface TimelineV2Labels {
 
 export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
   en: {
+    control: {
+      title: { stop: "Stop request", pause: "Pause room", resume: "Resume room" },
+      confirm: { stop: "Confirm stop", pause: "Confirm pause", resume: "Confirm resume" },
+      done: { stop: "Stop requested", pause: "Room paused", resume: "Room resumed" },
+      cancel: "Cancel", close: "Close", pending: "Requesting…", waiting: "Awaiting stop confirmation",
+      lastAction: "Last local action",
+      known: "Known targets and deliveries. Unloaded history may include more.",
+      changed: "Affected targets changed. Review the updated list before confirming.",
+      status: { queued: "Queued", waiting_idle: "Waiting for idle", debouncing: "Debouncing",
+        dispatched: "Dispatched", remote_waiting: "Waiting remotely", delivered: "Delivered",
+        failed: "Failed", cancelled: "Cancelled" },
+    },
+    human: {
+      readOnly: "Read only", enable: "Enable interaction", saved: "Unsent draft",
+      message: "Message", admin: "Requires an online administrator and an active room.",
+      single: "Single", all: "All", mention_only: "Mentions only", strategy: "Reply strategy",
+      automatic: "From @mention or quote", recipients: "Recipients", preview: "Preview",
+      confirm: "Confirm send", edit: "Edit", changed: "Room or recipients changed. Preview again.",
+      attach: "Attach file", remove: "Remove", busy: "Working…", failed: "Could not confirm. Preview again to retry.",
+    },
     messages: "Room messages",
     emptyTitle: "No messages yet",
-    emptyHint: "Mention an agent below to start the conversation.",
+    emptyHint: "Enable interaction in this room to compose a message.",
     loading: "Loading messages…",
     refreshing: "Refreshing…",
     offline: "Hub is offline or asleep. Changes are temporarily disabled.",
@@ -165,7 +200,7 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       singleTurn: "1 msg",
       sessionTag: "Session #{index}",
       emptyTitle: "No flow steps yet",
-      emptyHint: "Send a message below to visualize the multi-agent flow.",
+      emptyHint: "The flow will appear here when the room has messages.",
       statusSent: "Sent",
       zoomIn: "Zoom in",
       zoomOut: "Zoom out",
@@ -226,9 +261,29 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     actionFailed: "Action failed. Please check the status and retry.",
   },
   "zh-CN": {
+    control: {
+      title: { stop: "停止请求", pause: "暂停房间", resume: "恢复房间" },
+      confirm: { stop: "确认停止", pause: "确认暂停", resume: "确认恢复" },
+      done: { stop: "已请求停止", pause: "房间已暂停", resume: "房间已恢复" },
+      cancel: "取消", close: "关闭", pending: "请求中…", waiting: "等待停止回执",
+      lastAction: "本机上次操作",
+      known: "以下为已知目标与投递，未加载的历史可能还包含其他目标。",
+      changed: "影响范围已变动，请核对最新名单后再次确认。",
+      status: { queued: "已排队", waiting_idle: "等待空闲", debouncing: "防抖等待",
+        dispatched: "已派发", remote_waiting: "远端等待", delivered: "已送达",
+        failed: "失败", cancelled: "已取消" },
+    },
+    human: {
+      readOnly: "只读", enable: "开启交互", saved: "有未发送草稿",
+      message: "消息", admin: "需管理员在线且房间未归档。",
+      single: "单人", all: "全部", mention_only: "仅 @ 成员", strategy: "回复策略",
+      automatic: "按 @ 或引用选择", recipients: "接收成员", preview: "预览",
+      confirm: "确认发送", edit: "返回编辑", changed: "房间成员或目标已变动，请重新预览确认。",
+      attach: "添加附件", remove: "移除", busy: "处理中…", failed: "未能确认，请重新预览后重试。",
+    },
     messages: "房间消息",
     emptyTitle: "暂无消息",
-    emptyHint: "在下方输入框 @ 任意 Agent 开始对话。",
+    emptyHint: "开启本房间交互后即可编写消息。",
     loading: "正在加载消息…",
     refreshing: "正在刷新…",
     offline: "中心离线或休眠中，暂不可操作。",
@@ -277,7 +332,7 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       singleTurn: "1 条",
       sessionTag: "新会话 #{index}",
       emptyTitle: "暂无协作流程",
-      emptyHint: "在下方 @Agent 发起对话，即可实时生成步骤流程图。",
+      emptyHint: "房间产生消息后，将在此显示协作流程。",
       statusSent: "已发送",
       zoomIn: "放大",
       zoomOut: "缩小",
