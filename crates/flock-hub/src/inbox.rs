@@ -49,10 +49,16 @@ impl Drop for WaiterGuard {
     }
 }
 
-type RoomPeerWaiterKey = (String, String, Option<String>);
+// A reader may start before the inbox is attached. Its borrow keeps the store
+// in place for the lifetime of the registration; never dereference this key.
+fn waiter_store_id(store: &FlockStore) -> usize {
+    std::ptr::from_ref(store).addr()
+}
+
+type RoomPeerWaiterKey = (usize, String, String, Option<String>);
 
 /// Cancel-safe RAII registration of an active `flock_wait_inbox(room_id=...)` caller,
-/// keyed by `(room_id, peer_id, waiter_session_id)`.
+/// keyed by `(store, room_id, peer_id, waiter_session_id)`.
 struct RoomPeerWaiterGuard {
     active: Arc<std::sync::Mutex<HashMap<RoomPeerWaiterKey, usize>>>,
     key: RoomPeerWaiterKey,
@@ -184,11 +190,13 @@ impl HubInbox {
 
     fn register_room_peer_waiter(
         &self,
+        store: &FlockStore,
         room_id: &str,
         peer_id: &str,
         session_id: Option<&str>,
     ) -> RoomPeerWaiterGuard {
         let key: RoomPeerWaiterKey = (
+            waiter_store_id(store),
             room_id.to_string(),
             peer_id.to_string(),
             session_id
@@ -217,12 +225,16 @@ impl HubInbox {
         explicit_session: Option<&str>,
     ) -> bool {
         let explicit = explicit_session.map(str::trim).filter(|s| !s.is_empty());
+        let owner = self.delivery_state();
         self.active_room_peer_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|((r, p, wsid), count)| {
+            .any(|((store, r, p, wsid), count)| {
                 *count > 0
+                    && owner
+                        .as_ref()
+                        .is_none_or(|s| *store == waiter_store_id(&s.store))
                     && r == room_id
                     && p == peer_id
                     && (explicit.is_none() || wsid.is_none() || wsid.as_deref() == explicit)
@@ -231,6 +243,7 @@ impl HubInbox {
 
     pub(crate) fn has_exact_room_peer_waiter(
         &self,
+        store: &FlockStore,
         room_id: &str,
         peer_id: &str,
         session_id: &str,
@@ -238,7 +251,12 @@ impl HubInbox {
         self.active_room_peer_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&(room_id.into(), peer_id.into(), Some(session_id.into())))
+            .contains_key(&(
+                waiter_store_id(store),
+                room_id.into(),
+                peer_id.into(),
+                Some(session_id.into()),
+            ))
     }
 
     pub(crate) fn awaiting_room_ack(&self, id: &str) -> bool {
@@ -259,8 +277,9 @@ impl HubInbox {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|((room, peer, session), count)| {
+            .any(|((store, room, peer, session), count)| {
                 *count > 0
+                    && *store == waiter_store_id(&state.store)
                     && room == &delivery.room_id
                     && peer == &delivery.target_peer
                     && visible_to_waiter(self, &state.store, delivery, session.as_deref(), message)
@@ -473,8 +492,8 @@ impl HubInbox {
         let _guard = self.register_room_waiter(room_id);
         // Held for the whole wait (dropped on return or future cancellation) so enqueue can
         // absorb replies addressed to this peer instead of spawning a CLI turn.
-        let _peer_guard =
-            exclude_peer.map(|pid| self.register_room_peer_waiter(room_id, pid, waiter_session_id));
+        let _peer_guard = exclude_peer
+            .map(|pid| self.register_room_peer_waiter(store, room_id, pid, waiter_session_id));
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(timeout_secs.clamp(1, MAX_WAIT_INBOX_SECS));
 
@@ -697,12 +716,14 @@ fn collect_room_messages_after(
                     if !d.status.is_pending() || inbox.awaiting_room_ack(&d.id) {
                         continue;
                     }
-                    if let Some(state) = &owner {
-                        let claimed = claim_room_reply(state, &d.id, session, m);
-                        acknowledged |= claimed;
-                        visible |= claimed;
+                    // Never fall back to a delayed ACK without the owning delivery lock.
+                    let Some(state) = &owner else {
                         continue;
-                    }
+                    };
+                    let claimed = claim_room_reply(state, &d.id, session, m);
+                    acknowledged |= claimed;
+                    visible |= claimed;
+                    continue;
                 }
                 if d.status.is_pending() {
                     reserve.push(d.id.clone());

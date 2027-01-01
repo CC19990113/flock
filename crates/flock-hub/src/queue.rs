@@ -971,10 +971,12 @@ async fn build_send_workspace_hints(
         }
         match &d.session_strategy {
             SessionStrategy::Existing { session_id, .. } => {
-                if !state
-                    .hub_inbox
-                    .has_exact_room_peer_waiter(&d.room_id, &peer.id, session_id)
-                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                if !state.hub_inbox.has_exact_room_peer_waiter(
+                    &state.store,
+                    &d.room_id,
+                    &peer.id,
+                    session_id,
+                ) && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
                     && !adapter.can_resume_session(&peer, session_id).await
                 {
                     hints.push(format!(
@@ -1353,12 +1355,22 @@ async fn cross_room_reply_session(
     // The adapter knows about native waiters, but not room-scoped MCP readers.
     if state
         .hub_inbox
-        .has_exact_room_peer_waiter(room_id, &peer.id, sid)
-        || can_resume_target_session(state, peer, sid).await
+        .has_exact_room_peer_waiter(&state.store, room_id, &peer.id, sid)
     {
         return Ok(Some(sid.to_owned()));
     }
-    Ok(None)
+    // Unlike same-room routing, crossing a room boundary requires positive
+    // resume evidence. A connected WS alone does not identify this session.
+    let resumable = if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+        adapter.is_online(peer).await && adapter.can_resume_session(peer, sid).await
+    } else {
+        state.ws_bus.is_connected(&peer.id).await
+            && state
+                .store
+                .get_session(&peer.id, sid)?
+                .is_some_and(|s| s.run_state != RunState::Offline)
+    };
+    Ok(resumable.then(|| sid.to_owned()))
 }
 
 async fn resolve_initial_session(
@@ -1412,9 +1424,12 @@ async fn resolve_initial_session(
                 && room_candidate(sid)
             {
                 if (local_reply
-                    && state
-                        .hub_inbox
-                        .has_exact_room_peer_waiter(room_id, &peer.id, sid))
+                    && state.hub_inbox.has_exact_room_peer_waiter(
+                        &state.store,
+                        room_id,
+                        &peer.id,
+                        sid,
+                    ))
                     || can_resume(sid).await
                 {
                     return Ok(Some(sid.to_owned()));
@@ -1735,6 +1750,8 @@ pub(crate) async fn describe_wait_reason(
 }
 
 pub fn spawn_queue_worker(state: Arc<HubState>) {
+    // A room reader can run before the worker first polls, even on boot.
+    state.hub_inbox.attach_delivery_state(&state);
     tokio::spawn(async move {
         if let Ok(recovered) = state.store.recover_deliveries_on_boot() {
             for d in recovered {

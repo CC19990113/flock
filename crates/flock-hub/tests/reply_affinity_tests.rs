@@ -6,9 +6,10 @@ use flock_core::{
     SendMessageRequest, SessionFilter, SessionRef, SessionStrategy, TargetRoute,
 };
 use flock_hub::HubState;
-use flock_hub::inbox::ack_consumed_room_deliveries;
-use flock_hub::queue::{run_queue_tick, validate_and_enqueue};
+use flock_hub::inbox::{HubInbox, ack_consumed_room_deliveries};
+use flock_hub::queue::{run_queue_tick, spawn_queue_worker, validate_and_enqueue};
 use flock_store::FlockStore;
+use futures_util::FutureExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +18,10 @@ const SID: &str = "origin-s1";
 const ROOM: &str = "room-b";
 
 #[derive(Default)]
-struct Runtime(Mutex<Vec<AdapterDispatchRequest>>);
+struct Runtime {
+    calls: Mutex<Vec<AdapterDispatchRequest>>,
+    offline: bool,
+}
 
 #[async_trait::async_trait]
 impl HarnessRuntimeAdapter for Runtime {
@@ -28,7 +32,7 @@ impl HarnessRuntimeAdapter for Runtime {
         AdapterCapabilities::default()
     }
     async fn is_online(&self, _: &PeerProfile) -> bool {
-        true
+        !self.offline
     }
     async fn list_sessions(&self, _: &PeerProfile, _: &SessionFilter) -> Result<Vec<SessionRef>> {
         Ok(vec![])
@@ -55,7 +59,7 @@ impl HarnessRuntimeAdapter for Runtime {
     }
     async fn dispatch(&self, req: AdapterDispatchRequest) -> Result<AdapterDispatchOutcome> {
         let actual_session_id = req.session_key.clone();
-        self.0.lock().unwrap().push(req);
+        self.calls.lock().unwrap().push(req);
         if actual_session_id == "dispatch-fails" {
             return Err(FlockError::Internal("session stopped".into()));
         }
@@ -73,14 +77,18 @@ impl HarnessRuntimeAdapter for Runtime {
 struct Hub {
     state: Arc<HubState>,
     runtime: Arc<Runtime>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Hub {
     fn new() -> Self {
+        Self::with_runtime(Runtime::default())
+    }
+
+    fn with_runtime(runtime: Runtime) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut state = HubState::new(FlockStore::open(dir.path()).unwrap());
-        let runtime = Arc::new(Runtime::default());
+        let runtime = Arc::new(runtime);
         let adapters = &mut Arc::get_mut(&mut state).unwrap().runtime_adapters;
         adapters.clear();
         adapters.insert(runtime.kind(), runtime.clone());
@@ -113,7 +121,7 @@ impl Hub {
         Self {
             state,
             runtime,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -219,7 +227,7 @@ async fn cross_room_reply_dispatches_to_the_sender_without_a_new_session() {
     let unrelated = h.send(None, "new top-level task").await;
     assert_eq!(unrelated.target_session, None);
     assert_eq!(unrelated.session_strategy, SessionStrategy::Auto);
-    let calls = h.runtime.0.lock().unwrap();
+    let calls = h.runtime.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].session_key, SID);
     assert!(!calls[0].is_new_session);
@@ -303,9 +311,76 @@ async fn only_one_room_reader_can_absorb_the_reply_and_push_cannot_replay_it() {
     );
     run_queue_tick(&h.state).await.unwrap();
     assert_eq!(h.row(&d), done);
-    assert!(h.runtime.0.lock().unwrap().is_empty());
+    assert!(h.runtime.calls.lock().unwrap().is_empty());
     assert!(futures_util::poll!(Box::pin(wait(SID))).is_pending());
     assert!(futures_util::poll!(Box::pin(inbox.wait_peer_inbox(AG, 1))).is_pending());
+}
+
+#[tokio::test]
+async fn recovered_reply_is_claimed_before_the_first_worker_tick() {
+    let h = Hub::new();
+    let parent = h.ask().await;
+    let d = h.send(Some(&parent), "before restart").await;
+    assert_eq!(d.status, DeliveryStatus::Queued);
+    assert_eq!(d.target_session.as_deref(), Some(SID));
+    drop(h.state);
+
+    let state = HubState::new(FlockStore::open(h.dir.path()).unwrap());
+    let recovered = state.store.recover_deliveries_on_boot().unwrap();
+    assert!(recovered.contains(&d));
+    spawn_queue_worker(state.clone());
+    // On the current-thread runtime, don't yield to the spawned worker before reading.
+    let inbox = state.hub_inbox();
+    let read =
+        || inbox.wait_room_messages(&state.store, ROOM, Some(AG), Some(SID), Some(&parent), 1);
+    let page = read().now_or_never().expect("immediate read").unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, d.message_id);
+    let claimed = state.store.get_delivery(&d.id).unwrap().unwrap();
+    assert_eq!(claimed.status, DeliveryStatus::Delivered);
+    assert!(read().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn detached_reader_cannot_return_an_unclaimed_local_reply() {
+    let h = Hub::new();
+    let parent = h.ask().await;
+    let d = h.send(Some(&parent), "queued reply").await;
+    let detached = HubInbox::new();
+    let read =
+        detached.wait_room_messages(&h.state.store, ROOM, Some(AG), Some(SID), Some(&parent), 1);
+    assert!(read.now_or_never().is_none());
+    assert_eq!(h.row(&d).status, DeliveryStatus::Queued);
+}
+
+#[tokio::test]
+async fn a_waiter_on_another_store_cannot_authorize_or_hold_a_local_reply() {
+    let mut h = Hub::new();
+    Arc::get_mut(&mut h.state).unwrap().runtime_adapters.clear();
+    h.seed("binding", "room-a", AG, Some(SID));
+    h.seed("parent", ROOM, AG, Some(SID));
+    let other = Hub::new();
+    other.seed("parent", ROOM, AG, Some(SID));
+    let inbox = h.state.hub_inbox();
+    // Register before the first enqueue attaches the inbox to its owner.
+    let mut wait = Box::pin(inbox.wait_room_messages(
+        &other.state.store,
+        ROOM,
+        Some(AG),
+        Some(SID),
+        Some("parent"),
+        5,
+    ));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    let d = h.send(Some("parent"), "no local waiter").await;
+    assert_eq!(d.session_strategy, SessionStrategy::Auto);
+    assert_eq!(d.target_session, None);
+    assert!(!inbox.has_room_peer_waiter(ROOM, AG, Some(SID)));
+
+    let foreign = other.send(Some("parent"), "other store's reply").await;
+    assert_eq!(foreign.target_session.as_deref(), Some(SID));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    assert_eq!(other.row(&foreign).status, DeliveryStatus::Queued);
 }
 
 #[tokio::test]
@@ -340,7 +415,7 @@ async fn cancelling_a_waiter_after_enqueue_keeps_the_reply_on_the_original_sessi
     assert_eq!(h.row(&d).status, DeliveryStatus::Queued);
     run_queue_tick(&h.state).await.unwrap();
     h.wait_delivered(&d).await;
-    let calls = h.runtime.0.lock().unwrap();
+    let calls = h.runtime.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].session_key, SID);
     assert!(!calls[0].is_new_session);
@@ -517,7 +592,7 @@ async fn a_failed_pinned_reply_retries_only_the_original_session() {
         assert_eq!(row.target_session.as_deref(), Some(sid));
         assert!(row.delivered_at.is_none());
     }
-    let calls = h.runtime.0.lock().unwrap();
+    let calls = h.runtime.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     for call in calls.iter() {
         assert!(!call.is_new_session);
@@ -530,6 +605,43 @@ async fn a_failed_pinned_reply_retries_only_the_original_session() {
             }
         );
     }
+}
+
+#[tokio::test]
+async fn cross_room_reply_without_runtime_needs_ws_evidence_or_an_exact_waiter() {
+    let mut h = Hub::new();
+    Arc::get_mut(&mut h.state).unwrap().runtime_adapters.clear();
+    let parent = h.ask().await;
+    assert!(h.state.store.get_session(AG, SID).unwrap().is_none());
+    let d = h.send(Some(&parent), "no adapter or waiter").await;
+    assert_eq!(d.session_strategy, SessionStrategy::Auto);
+    assert_eq!(d.target_session, None);
+
+    let inbox = h.state.hub_inbox();
+    let mut wait = Box::pin(inbox.wait_room_messages(
+        &h.state.store,
+        ROOM,
+        Some(AG),
+        Some(SID),
+        Some(&d.message_id),
+        1,
+    ));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    let pinned = h.send(Some(&parent), "exact waiter").await;
+    assert_eq!(pinned.target_session.as_deref(), Some(SID));
+    assert_eq!(wait.await.unwrap().messages[0].id, pinned.message_id);
+}
+
+#[tokio::test]
+async fn offline_runtime_cannot_authorize_cross_room_reuse() {
+    let h = Hub::with_runtime(Runtime {
+        offline: true,
+        ..Default::default()
+    });
+    let parent = h.ask().await;
+    let d = h.send(Some(&parent), "offline adapter").await;
+    assert_eq!(d.session_strategy, SessionStrategy::Auto);
+    assert_eq!(d.target_session, None);
 }
 
 #[tokio::test]
