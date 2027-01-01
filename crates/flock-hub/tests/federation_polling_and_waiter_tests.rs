@@ -1563,6 +1563,10 @@ async fn step5_fallback_does_not_hijack_unrelated_idle_session() {
 #[tokio::test]
 #[cfg(feature = "bundled-adapters")]
 async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
+    use flock_core::WsUiEvent;
+    use flock_hub::queue::{
+        ChannelSendRequest, validate_and_enqueue, validate_and_enqueue_channel,
+    };
     let node = start_node("agy-stop-fallback").await;
     let (_tok_id, token) = mint_token(&node, "muse", Some("node-a")).await;
     let disp = node
@@ -1645,7 +1649,93 @@ async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
     assert_eq!(msgs[0]["from_peer"], "antigravity");
     assert_eq!(msgs[0]["content"], "Fallback reply OK");
 
-    // Case B: Agent ALREADY posted via flock_send during the turn -> Stop hook MUST NOT duplicate.
+    // Case C: an actual receipt, an explicit final and duplicate GUI Stops
+    // for the same session, attempt, parent, destination and content.
+    // Pin a room reader so no external AI process needs to run.
+    let store = &node.state.store;
+    let sid = "conv-agy-c";
+    let room_c = store.ensure_room(None, Some("confirmed")).unwrap();
+    store
+        .add_room_members(&room_c.id, &["antigravity".into()])
+        .unwrap();
+    let inbox = node.state.hub_inbox();
+    let mut wait = Box::pin(inbox.wait_room_messages(
+        store,
+        &room_c.id,
+        Some("antigravity"),
+        Some(sid),
+        None,
+        20,
+    ));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    let sent = validate_and_enqueue(
+        &node.state,
+        send_req(
+            &room_c.id,
+            "antigravity",
+            SessionStrategy::Existing {
+                session_id: sid.into(),
+                fallback_to_new: false,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let mut claim = tokio::time::timeout(Duration::from_secs(3), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    claim.acknowledge(&node.state, "main", Some(sid)).await;
+    assert_eq!(claim.formatted(store)[0]["claimed_now"], true);
+    let delivery = store.get_delivery(&sent.deliveries[0].id).unwrap().unwrap();
+    assert_eq!(delivery.target_session.as_deref(), Some(sid));
+    assert_eq!(delivery.status, DeliveryStatus::Delivered);
+    let transcript_c = node._dir.path().join("agy-confirmed.jsonl");
+    std::fs::write(&transcript_c, "").unwrap();
+    agy.tailer()
+        .start_tail_with_reply_tracking(
+            None,
+            "antigravity".into(),
+            sid.into(),
+            room_c.id.clone(),
+            sent.message_id.clone(),
+            "human".into(),
+            0,
+            now_unix_ms(),
+            transcript_c.clone(),
+            true,
+        )
+        .await;
+    let mut ui = node.state.ui_tx.subscribe();
+    let mut reply = send_req(&room_c.id, "human", SessionStrategy::Auto);
+    reply.from_peer = Some("antigravity".into());
+    reply.from_session = Some(sid.into());
+    reply.content = "Confirmed final".into();
+    reply.reply_to = Some(sent.message_id.clone());
+    let mut explicit = ChannelSendRequest::from(reply);
+    explicit.purpose = Some("final".into());
+    let answer = validate_and_enqueue_channel(&node.state, explicit)
+        .await
+        .unwrap()
+        .response;
+    assert!(agy.tailer().is_tailing(sid).await);
+    std::fs::write(
+        &transcript_c,
+        "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"Confirmed final\"}\n",
+    ).unwrap();
+    let stop = flock_adapter_antigravity::AntigravityHookPayload {
+        conversation_id: Some(sid.into()),
+        fully_idle: Some(true),
+        continuation_active: Some(false),
+        transcript_path: Some(transcript_c.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        agy.handle_hook("Stop", &stop, None).await.unwrap();
+    }
+
+    // Case B: the legacy fixture has no delivery and the two bodies differ.
+    // Neither a timestamp nor a shared parent proves this was the same final.
     let room_b = node.state.store.ensure_room(None, Some("dedupe")).unwrap();
     let in_b = ChatMessage {
         id: "msg-in-b".to_string(),
@@ -1713,15 +1803,52 @@ async fn antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send() {
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
+    // Both callbacks pass through the same serial worker. Publication of
+    // B fences C and gives us the exact number of new-message events.
+    let mut created = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let WsUiEvent::MessageCreated(row) = ui.recv().await.unwrap() {
+                if row.message.room_id == room_c.id {
+                    created.push(row.message.id.clone());
+                }
+                if row.message.room_id == room_b.id && row.message.content == "Same text at Stop" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("missing legacy transcript");
+    assert_eq!(created, [answer.message_id.clone()]);
+    let rows = store.list_room_messages(&room_c.id, 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].id, answer.message_id);
+    assert_eq!(rows[1].content, "Confirmed final");
+    assert_eq!(rows[1].reply_to.as_deref(), Some(sent.message_id.as_str()));
+    assert_eq!(rows[1].from_session.as_deref(), Some(sid));
+    let origin = store
+        .room_request(&room_c.id, &rows[1].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(origin.purpose.as_deref(), Some("final"));
+    let receipts = store.list_deliveries_for_message(&rows[1].id).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].target_peer, "human");
+    assert_eq!(receipts[0].status, DeliveryStatus::Delivered);
+    assert!(receipts[0].delivered_at.is_some());
     let room_b_msgs = node.state.store.list_room_messages(&room_b.id, 10).unwrap();
     let agy_msgs: Vec<_> = room_b_msgs
         .iter()
         .filter(|m| m.from_peer == "antigravity")
         .collect();
-    assert_eq!(agy_msgs.len(), 1);
+    assert_eq!(agy_msgs.len(), 2);
     assert_eq!(agy_msgs[0].content, "Sent via flock_send");
+    assert_eq!(agy_msgs[1].content, "Same text at Stop");
+    for msg in agy_msgs {
+        assert_eq!(msg.reply_to.as_deref(), Some(in_b.id.as_str()));
+        assert_eq!(msg.from_session.as_deref(), Some("conv-agy-b"));
+    }
 }
 
 #[tokio::test]
