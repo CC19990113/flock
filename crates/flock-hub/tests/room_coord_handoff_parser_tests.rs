@@ -81,6 +81,10 @@ fn room(members: &[&str]) -> Room {
         worktree_id: None,
         peer_sessions: Default::default(),
         peer_models: Default::default(),
+        summary: None,
+        summary_rev: 0,
+        authority_hub_id: None,
+        authority_epoch: 0,
     }
 }
 

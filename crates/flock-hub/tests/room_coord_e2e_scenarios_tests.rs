@@ -8,8 +8,8 @@ use flock_core::room_context::{
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
     DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessKind,
-    HarnessRuntimeAdapter, PeerEndpoint, PeerPermissions, PeerProfile, Result, SendMessageRequest,
-    SessionFilter, SessionRef, SessionStrategy, TargetRoute,
+    HarnessRuntimeAdapter, PeerEndpoint, PeerPermissions, PeerProfile, Result, RunState,
+    SendMessageRequest, SessionFilter, SessionRef, SessionStrategy, TargetRoute, now_unix_secs,
 };
 use flock_hub::routes::{self, RoomWaitQuery};
 use flock_hub::{
@@ -41,6 +41,10 @@ const B: &str = "room-b";
 const WORKER: &str = "worker";
 const READER: &str = "reader";
 const LIMIT: Duration = Duration::from_secs(5);
+
+fn main_channel_header(room: &str) -> String {
+    format!("[Flock room={room} channel_id=main label=\"Main\"]\n")
+}
 
 struct Runtime {
     kind: HarnessKind,
@@ -93,7 +97,11 @@ impl HarnessRuntimeAdapter for Runtime {
         } else {
             req.session_key.clone()
         };
-        let answer = format!("answer to {}", req.messages[0].content);
+        let content = req.messages[0]
+            .content
+            .strip_prefix(&main_channel_header(&req.room_id))
+            .expect("dispatch must identify the room and main channel");
+        let answer = format!("answer to {content}");
         self.calls.lock().unwrap().push(req);
         self.entered.notify_one();
         timeout(LIMIT, self.permits.acquire())
@@ -167,6 +175,25 @@ impl Hub {
         }
         for room in [A, B] {
             store.ensure_room(Some(room), None).unwrap();
+            store
+                .set_room_members(room, &[WORKER.into(), READER.into()])
+                .unwrap()
+                .unwrap();
+        }
+        for session in ["S1", "S2", "S3", "shared"] {
+            store
+                .upsert_session(&SessionRef {
+                    peer_id: WORKER.into(),
+                    session_id: session.into(),
+                    run_state: RunState::Idle,
+                    updated_at: now_unix_secs(),
+                    title: None,
+                    workspace_path: None,
+                    summary: None,
+                    stalled: false,
+                    busy_since: None,
+                })
+                .unwrap();
         }
         Self::attach(store, kind)
     }
@@ -388,7 +415,10 @@ async fn round_trips(shared: bool) {
         let request = &call.messages[0];
         assert_eq!(request.id, d.message_id);
         assert_eq!(request.room_id, room);
-        assert_eq!(request.content, content);
+        assert_eq!(
+            request.content,
+            format!("{}{content}", main_channel_header(room))
+        );
 
         let done = h.row(&d);
         assert_eq!(done.status, DeliveryStatus::Delivered);
@@ -397,6 +427,7 @@ async fn round_trips(shared: bool) {
         let messages = h.state.store.list_room_messages(room, 10).unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].id, d.message_id);
+        assert_eq!(messages[0].content, content);
         let reply = &messages[1];
         assert_eq!(reply.room_id, room);
         assert_eq!(reply.from_peer, WORKER);
@@ -433,6 +464,7 @@ async fn room_wait(h: &Hub, room: &str, session: Option<&str>, anchor: &str) -> 
     .unwrap()
     .0;
     assert_eq!(page["room_id"], room);
+    assert_eq!(page["channel_id"], "main");
     assert_eq!(page["timed_out"], false);
     page
 }
