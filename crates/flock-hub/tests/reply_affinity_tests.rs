@@ -85,6 +85,12 @@ impl Hub {
         Self::with_runtime(Runtime::default())
     }
 
+    fn without_runtime() -> Self {
+        let mut h = Self::new();
+        Arc::get_mut(&mut h.state).unwrap().runtime_adapters.clear();
+        h
+    }
+
     fn with_runtime(runtime: Runtime) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut state = HubState::new(FlockStore::open(dir.path()).unwrap());
@@ -146,11 +152,7 @@ impl Hub {
 
     async fn ask(&self) -> String {
         self.seed("binding", "room-a", AG, Some(SID));
-        let mut req = request(None, "question");
-        req.from_peer = Some(AG.into());
-        req.from_session = Some(SID.into());
-        req.targets[0].peer_id = "pi".into();
-        let id = validate_and_enqueue(&self.state, req)
+        let id = validate_and_enqueue(&self.state, to_pi(None, "question"))
             .await
             .unwrap()
             .message_id;
@@ -175,6 +177,53 @@ impl Hub {
         sent.deliveries.remove(0)
     }
 
+    async fn pull_reply(&self) -> DeliveryRecord {
+        self.seed("parent", ROOM, "pi", Some("pi-session"));
+        let mut sent = validate_and_enqueue(&self.state, to_pi(Some("parent"), "fast reply"))
+            .await
+            .unwrap();
+        let d = sent.deliveries.remove(0);
+        assert_eq!(d.status, DeliveryStatus::Delivered);
+        d
+    }
+
+    // Independent database, identical IDs, same in-memory inbox (including the MCP ACK path).
+    fn mirror(&self, d: &DeliveryRecord, status: Option<DeliveryStatus>) -> Self {
+        let mut other = Self::new();
+        Arc::get_mut(&mut other.state).unwrap().hub_inbox = self.state.hub_inbox();
+        for id in ["parent", &d.message_id] {
+            let mut message = self.state.store.get_message(id).unwrap().unwrap();
+            message.content = format!("other: {}", message.content);
+            other.state.store.insert_message(&message).unwrap();
+        }
+        if let Some(status) = status {
+            let mut copy = d.clone();
+            copy.status = status;
+            if status.is_pending() {
+                copy.delivered_at = None;
+                copy.attempts = 0;
+            }
+            other.state.store.insert_delivery(&copy).unwrap();
+        }
+        other
+    }
+
+    fn read_now(&self, peer: &str, sid: &str) -> Vec<ChatMessage> {
+        self.state
+            .hub_inbox
+            .wait_room_messages(
+                &self.state.store,
+                ROOM,
+                Some(peer),
+                Some(sid),
+                Some("parent"),
+                1,
+            )
+            .now_or_never()
+            .map(|page| page.unwrap().messages)
+            .unwrap_or_default()
+    }
+
     fn row(&self, d: &DeliveryRecord) -> DeliveryRecord {
         self.state.store.get_delivery(&d.id).unwrap().unwrap()
     }
@@ -188,6 +237,14 @@ impl Hub {
         .await
         .unwrap();
     }
+}
+
+fn to_pi(parent: Option<&str>, text: &str) -> SendMessageRequest {
+    let mut req = request(parent, text);
+    req.from_peer = Some(AG.into());
+    req.from_session = Some(SID.into());
+    req.targets[0].peer_id = "pi".into();
+    req
 }
 
 fn request(parent: Option<&str>, text: &str) -> SendMessageRequest {
@@ -355,8 +412,7 @@ async fn detached_reader_cannot_return_an_unclaimed_local_reply() {
 
 #[tokio::test]
 async fn a_waiter_on_another_store_cannot_authorize_or_hold_a_local_reply() {
-    let mut h = Hub::new();
-    Arc::get_mut(&mut h.state).unwrap().runtime_adapters.clear();
+    let h = Hub::without_runtime();
     h.seed("binding", "room-a", AG, Some(SID));
     h.seed("parent", ROOM, AG, Some(SID));
     let other = Hub::new();
@@ -425,13 +481,7 @@ async fn cancelling_a_waiter_after_enqueue_keeps_the_reply_on_the_original_sessi
 async fn pull_only_reply_is_readable_once_even_though_enqueue_already_marked_it_delivered() {
     for room_first in [true, false] {
         let h = Hub::new();
-        h.seed("parent", ROOM, "pi", Some("pi-session"));
-        let mut req = request(Some("parent"), "fast reply");
-        req.from_peer = Some(AG.into());
-        req.from_session = Some(SID.into());
-        req.targets[0].peer_id = "pi".into();
-        let sent = validate_and_enqueue(&h.state, req).await.unwrap();
-        assert_eq!(sent.deliveries[0].status, DeliveryStatus::Delivered);
+        let d = h.pull_reply().await;
         let inbox = h.state.hub_inbox();
         let room = || {
             inbox.wait_room_messages(
@@ -449,10 +499,160 @@ async fn pull_only_reply_is_readable_once_even_though_enqueue_already_marked_it_
             inbox.wait_peer_inbox("pi", 1).await
         };
         assert_eq!(page.messages.len(), 1);
-        assert_eq!(page.messages[0].id, sent.message_id);
+        assert_eq!(page.messages[0].id, d.message_id);
         assert!(futures_util::poll!(Box::pin(room())).is_pending());
         assert!(futures_util::poll!(Box::pin(inbox.wait_peer_inbox("pi", 1))).is_pending());
     }
+}
+
+async fn check_foreign_pull(status: Option<DeliveryStatus>) {
+    let a = Hub::new();
+    let d = a.pull_reply().await;
+    let b = a.mirror(&d, status);
+    let foreign = b.read_now("pi", "pi-session");
+    let own = a.read_now("pi", "pi-session");
+    assert_eq!((foreign.len(), own.len()), (0, 1));
+    assert_eq!(own[0].id, d.message_id);
+    assert_eq!(own[0].content, "fast reply");
+    assert!(a.read_now("pi", "pi-session").is_empty());
+    assert!(
+        a.state
+            .hub_inbox
+            .wait_peer_inbox("pi", 1)
+            .now_or_never()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn foreign_delivered_row_cannot_take_the_owners_pull_reply() {
+    check_foreign_pull(Some(DeliveryStatus::Delivered)).await;
+}
+
+#[tokio::test]
+async fn foreign_reply_without_a_target_row_cannot_take_the_owners_pull_reply() {
+    check_foreign_pull(None).await;
+}
+
+#[tokio::test]
+async fn foreign_queued_row_cannot_take_the_owners_pull_reply() {
+    check_foreign_pull(Some(DeliveryStatus::Queued)).await;
+}
+
+#[tokio::test]
+async fn ordinary_foreign_history_is_readable_but_cannot_drain_a_pull_copy() {
+    let a = Hub::new();
+    a.seed("parent", ROOM, "pi", Some("pi-session"));
+    let sent = validate_and_enqueue(&a.state, to_pi(None, "ordinary"))
+        .await
+        .unwrap();
+    let d = &sent.deliveries[0];
+    assert_eq!(d.status, DeliveryStatus::Delivered);
+    for status in [None, Some(DeliveryStatus::Delivered)] {
+        let b = a.mirror(d, status);
+        assert_eq!(b.read_now("pi", "pi-session")[0].content, "other: ordinary");
+    }
+    let page = a
+        .state
+        .hub_inbox
+        .wait_peer_inbox("pi", 1)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(page.messages[0].id, d.message_id);
+    assert_eq!(page.messages[0].content, "ordinary");
+}
+
+#[tokio::test]
+async fn unattached_history_reader_cannot_claim_a_standalone_peer_copy() {
+    let a = Hub::new();
+    let mut b = Hub::new();
+    Arc::get_mut(&mut b.state).unwrap().hub_inbox = a.state.hub_inbox();
+    b.seed("parent", ROOM, "pi", Some("pi-session"));
+    let mut event = b.state.store.get_message("parent").unwrap().unwrap();
+    event.id = "event".into();
+    event.from_peer = AG.into();
+    event.from_session = Some(SID.into());
+    event.created_at += 1;
+    event.content = "history".into();
+    b.state.store.insert_message(&event).unwrap();
+    event.content = "standalone push".into();
+    let inbox = a.state.hub_inbox();
+    inbox.push_peer_messages("pi", vec![event.clone()]).await;
+    assert_eq!(b.read_now("pi", "pi-session")[0].content, "history");
+    let page = inbox.wait_peer_inbox("pi", 1).now_or_never().unwrap();
+    assert_eq!(page.messages, [event]);
+}
+
+#[tokio::test]
+async fn foreign_mcp_ack_cannot_consume_the_owners_unread_pull_reply() {
+    let a = Hub::new();
+    let d = a.pull_reply().await;
+    let b = a.mirror(&d, Some(DeliveryStatus::Queued));
+    ack_consumed_room_deliveries(
+        &b.state,
+        "pi",
+        Some("pi-session"),
+        ROOM,
+        std::slice::from_ref(&d.message_id),
+    )
+    .await;
+    assert_eq!(b.row(&d).status, DeliveryStatus::Delivered);
+    assert_eq!(a.row(&d), d);
+    assert_eq!(a.read_now("pi", "pi-session")[0].id, d.message_id);
+    assert!(a.read_now("pi", "pi-session").is_empty());
+}
+
+async fn mirrored_queued_message() -> (Hub, Hub, DeliveryRecord) {
+    let a = Hub::new();
+    a.seed("parent", ROOM, AG, Some(SID));
+    let d = a.send(None, "ordinary").await;
+    assert_eq!(d.status, DeliveryStatus::Queued);
+    assert_eq!(d.target_session.as_deref(), Some(SID));
+    let b = a.mirror(&d, Some(DeliveryStatus::Queued));
+    (a, b, d)
+}
+
+#[tokio::test]
+async fn foreign_history_read_cannot_reserve_the_owners_delivery() {
+    let (a, b, d) = mirrored_queued_message().await;
+    assert_eq!(b.read_now(AG, SID)[0].content, "other: ordinary");
+    run_queue_tick(&a.state).await.unwrap();
+    assert_eq!(a.row(&d).status, DeliveryStatus::Dispatched);
+    a.wait_delivered(&d).await;
+}
+
+#[tokio::test]
+async fn foreign_mcp_ack_cannot_clear_the_owners_reservation() {
+    let (a, b, d) = mirrored_queued_message().await;
+    assert_eq!(a.read_now(AG, SID)[0].id, d.message_id);
+    let ids = std::slice::from_ref(&d.message_id);
+    ack_consumed_room_deliveries(&b.state, AG, Some(SID), ROOM, ids).await;
+    assert_eq!(b.row(&d).status, DeliveryStatus::Delivered);
+    run_queue_tick(&a.state).await.unwrap();
+    assert_eq!(a.row(&d).status, DeliveryStatus::Queued);
+    ack_consumed_room_deliveries(&a.state, AG, Some(SID), ROOM, ids).await;
+    assert_eq!(a.row(&d).status, DeliveryStatus::Delivered);
+    assert!(a.runtime.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn foreign_publisher_cannot_stage_a_pull_copy_in_the_owners_inbox() {
+    let a = Hub::new();
+    let d = a.pull_reply().await;
+    let b = a.mirror(&d, None);
+    let req = to_pi(Some("parent"), "other reply");
+    assert!(matches!(
+        validate_and_enqueue(&b.state, req).await,
+        Err(FlockError::Internal(_))
+    ));
+    assert!(matches!(
+        run_queue_tick(&b.state).await,
+        Err(FlockError::Internal(_))
+    ));
+    assert!(b.state.store.list_deliveries(None, 10).unwrap().is_empty());
+    let page = a.state.hub_inbox.wait_peer_inbox("pi", 1).await;
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, d.message_id);
 }
 
 #[tokio::test]
@@ -609,8 +809,7 @@ async fn a_failed_pinned_reply_retries_only_the_original_session() {
 
 #[tokio::test]
 async fn cross_room_reply_without_runtime_needs_ws_evidence_or_an_exact_waiter() {
-    let mut h = Hub::new();
-    Arc::get_mut(&mut h.state).unwrap().runtime_adapters.clear();
+    let h = Hub::without_runtime();
     let parent = h.ask().await;
     assert!(h.state.store.get_session(AG, SID).unwrap().is_none());
     let d = h.send(Some(&parent), "no adapter or waiter").await;
@@ -630,6 +829,93 @@ async fn cross_room_reply_without_runtime_needs_ws_evidence_or_an_exact_waiter()
     let pinned = h.send(Some(&parent), "exact waiter").await;
     assert_eq!(pinned.target_session.as_deref(), Some(SID));
     assert_eq!(wait.await.unwrap().messages[0].id, pinned.message_id);
+}
+
+// Exercise the real adapter registration path on a loopback-only ephemeral port.
+async fn reply_with_ws(h: &Hub, connected_peer: &str, sid: &str) -> DeliveryRecord {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/ws/adapter/{peer_id}",
+            axum::routing::get(flock_hub::ws::ws_adapter_handler),
+        )
+        .with_state(h.state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!("ws://{addr}/ws/adapter/{connected_peer}");
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.state.ws_bus.get_handle(connected_peer).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    h.seed("binding", "room-a", AG, Some(sid));
+    h.seed("parent", ROOM, AG, Some(sid));
+    let d = h.send(Some("parent"), "answer").await;
+    socket.close(None).await.unwrap();
+    server.abort();
+    d
+}
+
+fn idle_session(h: &Hub, sid: &str) {
+    h.state
+        .store
+        .upsert_session(&SessionRef {
+            peer_id: AG.into(),
+            session_id: sid.into(),
+            title: None,
+            workspace_path: None,
+            run_state: RunState::Idle,
+            updated_at: 1,
+            summary: None,
+            stalled: false,
+            busy_since: None,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ws_without_runtime_can_pin_a_known_live_session() {
+    let h = Hub::without_runtime();
+    idle_session(&h, SID);
+    let d = reply_with_ws(&h, AG, SID).await;
+    assert_eq!(d.target_session.as_deref(), Some(SID));
+    assert_eq!(
+        d.session_strategy,
+        SessionStrategy::Existing {
+            session_id: SID.into(),
+            fallback_to_new: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn ws_without_runtime_cannot_pin_an_unknown_session() {
+    let h = Hub::without_runtime();
+    let d = reply_with_ws(&h, AG, SID).await;
+    assert!(h.state.store.get_session(AG, SID).unwrap().is_none());
+    assert_eq!(d.target_session, None);
+    assert_eq!(d.session_strategy, SessionStrategy::Auto);
+}
+
+#[tokio::test]
+async fn ws_for_another_peer_cannot_pin_a_known_session() {
+    let h = Hub::without_runtime();
+    idle_session(&h, SID);
+    let d = reply_with_ws(&h, "pi", SID).await;
+    assert_eq!(d.target_session, None);
+    assert_eq!(d.session_strategy, SessionStrategy::Auto);
+}
+
+#[tokio::test]
+async fn ws_cannot_override_an_online_runtimes_resume_rejection() {
+    let h = Hub::new();
+    idle_session(&h, "unresumable");
+    let d = reply_with_ws(&h, AG, "unresumable").await;
+    assert_eq!(d.target_session, None);
+    assert_eq!(d.session_strategy, SessionStrategy::Auto);
 }
 
 #[tokio::test]

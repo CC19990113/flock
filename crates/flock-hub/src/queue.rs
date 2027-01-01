@@ -771,7 +771,7 @@ async fn validate_and_enqueue_inner(
     }
 
     // A reader must never infer a private message is an untargeted room event.
-    state.hub_inbox.attach_delivery_state(state);
+    state.hub_inbox.attach_delivery_state(state)?;
     {
         let publication = state.hub_inbox.publication(&room.id);
         let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
@@ -1751,7 +1751,10 @@ pub(crate) async fn describe_wait_reason(
 
 pub fn spawn_queue_worker(state: Arc<HubState>) {
     // A room reader can run before the worker first polls, even on boot.
-    state.hub_inbox.attach_delivery_state(&state);
+    if let Err(error) = state.hub_inbox.attach_delivery_state(&state) {
+        tracing::error!(%error, "cannot start queue worker");
+        return;
+    }
     tokio::spawn(async move {
         if let Ok(recovered) = state.store.recover_deliveries_on_boot() {
             for d in recovered {
@@ -1855,7 +1858,7 @@ fn allows_unscoped_auto_waiter(state: &HubState, d: &DeliveryRecord) -> bool {
 fn waiting_for_reader(state: &HubState, d: &DeliveryRecord) -> Result<bool> {
     if !state.hub_inbox.has_room_waiter(&d.room_id)
         && !state.hub_inbox.has_peer_waiter(&d.target_peer)
-        && !state.hub_inbox.awaiting_room_ack(&d.id)
+        && !state.hub_inbox.awaiting_room_ack(state, &d.id)
     {
         return Ok(false);
     }
@@ -1878,7 +1881,7 @@ fn waiting_for_reader(state: &HubState, d: &DeliveryRecord) -> Result<bool> {
 /// batch should be re-evaluated for dispatch.
 pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
     // Attach even before the first send: this tick can offer deliveries recovered on boot.
-    state.hub_inbox.attach_delivery_state(state);
+    state.hub_inbox.attach_delivery_state(state)?;
     let paused = state.store.is_paused()?;
     let reclaimed = state.store.reclaim_expired_cloud_leases(now_unix_ms())?;
     for d in reclaimed {
@@ -2870,6 +2873,7 @@ pub(crate) async fn post_direct_reply_if_missing(
         created_at: now_unix_ms(),
         token_usage,
     };
+    state.hub_inbox.attach_delivery_state(state)?;
     state.store.insert_message(&reply_msg)?;
     state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg.clone()));
     state.hub_inbox.notify_room(&reply_msg.room_id).await;

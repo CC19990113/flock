@@ -107,12 +107,31 @@ impl HubInbox {
         Self::default()
     }
 
-    pub(crate) fn attach_delivery_state(&self, state: &Arc<HubState>) {
+    // There is one store-less peer queue API per inbox. Never let a second
+    // publisher stage items (or mark them Delivered) under the first one's lock.
+    pub(crate) fn attach_delivery_state(&self, state: &Arc<HubState>) -> Result<()> {
         self.delivery_state.get_or_init(|| Arc::downgrade(state));
+        if !self.is_owner(state) {
+            return Err(FlockError::Internal(
+                "inbox already belongs to another hub state".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_owner(&self, state: &HubState) -> bool {
+        self.delivery_state
+            .get()
+            .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), state))
     }
 
     fn delivery_state(&self) -> Option<Arc<HubState>> {
         self.delivery_state.get()?.upgrade()
+    }
+
+    fn owner_for(&self, store: &FlockStore) -> Option<Arc<HubState>> {
+        self.delivery_state()
+            .filter(|state| std::ptr::eq(&state.store, store))
     }
 
     // Publishers and cursor readers share this short, synchronous section.
@@ -259,7 +278,10 @@ impl HubInbox {
             ))
     }
 
-    pub(crate) fn awaiting_room_ack(&self, id: &str) -> bool {
+    pub(crate) fn awaiting_room_ack(&self, state: &HubState, id: &str) -> bool {
+        if !self.is_owner(state) {
+            return false;
+        }
         self.room_ack_deadlines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -284,7 +306,7 @@ impl HubInbox {
                     && peer == &delivery.target_peer
                     && visible_to_waiter(self, &state.store, delivery, session.as_deref(), message)
             })
-            || self.awaiting_room_ack(&delivery.id)
+            || self.awaiting_room_ack(state, &delivery.id)
     }
 
     pub fn has_room_waiter(&self, room_id: &str) -> bool {
@@ -313,7 +335,8 @@ impl HubInbox {
         notify.notify_waiters();
     }
 
-    /// Enqueues messages into a peer's pull-inbox queue and wakes any active peer waiter.
+    /// Owner-local push, also usable with a standalone inbox. Store-backed
+    /// publishers must attach their state before publishing to this queue.
     pub async fn push_peer_messages(&self, peer_id: &str, messages: Vec<ChatMessage>) {
         self.enqueue_peer(peer_id, messages, None);
         self.notify_peer(peer_id).await;
@@ -368,7 +391,7 @@ impl HubInbox {
                     let publication = self.publication(&entry.message.room_id);
                     let _publication_guard = publication.lock().unwrap_or_else(|e| e.into_inner());
                     let _guard = state.lock_delivery_updates();
-                    if self.awaiting_room_ack(&id) {
+                    if self.awaiting_room_ack(&state, &id) {
                         return None;
                     }
                     let d = state.store.get_delivery(&id).ok()??;
@@ -394,7 +417,12 @@ impl HubInbox {
 
     // Pull-only deliveries are marked Delivered on enqueue. The live queue entry
     // is their single unread copy, shared by room and peer consumers.
-    fn take_peer_message(&self, peer_id: &str, message_id: &str) -> bool {
+    fn take_peer_message(&self, store: &FlockStore, peer_id: &str, message_id: &str) -> bool {
+        // A standalone inbox still supports direct push/drain, but a room
+        // reader cannot prove ownership of its copies before attachment.
+        if self.owner_for(store).is_none() {
+            return false;
+        }
         let mut queues = self.peer_queues.lock().unwrap_or_else(|e| e.into_inner());
         let Some(queue) = queues.get_mut(peer_id) else {
             return false;
@@ -684,9 +712,8 @@ fn collect_room_messages_after(
         && store
             .get_peer(peer)?
             .is_some_and(|p| matches!(p.endpoint, PeerEndpoint::Local));
-    let owner = inbox
-        .delivery_state()
-        .filter(|state| std::ptr::eq(&state.store, store));
+    let owner = inbox.owner_for(store);
+    let foreign = owner.is_none() && inbox.delivery_state.get().is_some();
     let mut acknowledged = false;
     let mut reserve = Vec::new();
     let page: Vec<_> = messages
@@ -694,10 +721,12 @@ fn collect_room_messages_after(
         .skip(start)
         .filter(|m| {
             let Some(rows) = by_message.get(m.id.as_str()) else {
-                if m.from_peer == peer {
+                // A missing row in a different database is not evidence that a
+                // reply is an untargeted event. Keep ordinary history readable.
+                if m.from_peer == peer || (foreign && local && m.reply_to.is_some()) {
                     return false;
                 }
-                inbox.take_peer_message(peer, &m.id);
+                inbox.take_peer_message(store, peer, &m.id);
                 return true;
             };
             let mut visible = false;
@@ -713,19 +742,19 @@ fn collect_room_messages_after(
                         delivered = true;
                         continue;
                     }
-                    if !d.status.is_pending() || inbox.awaiting_room_ack(&d.id) {
-                        continue;
-                    }
                     // Never fall back to a delayed ACK without the owning delivery lock.
                     let Some(state) = &owner else {
                         continue;
                     };
+                    if !d.status.is_pending() || inbox.awaiting_room_ack(state, &d.id) {
+                        continue;
+                    }
                     let claimed = claim_room_reply(state, &d.id, session, m);
                     acknowledged |= claimed;
                     visible |= claimed;
                     continue;
                 }
-                if d.status.is_pending() {
+                if owner.is_some() && d.status.is_pending() {
                     reserve.push(d.id.clone());
                 }
                 visible = true;
@@ -733,12 +762,17 @@ fn collect_room_messages_after(
             if !visible && !delivered {
                 return false;
             }
-            let pulled = inbox.take_peer_message(peer, &m.id);
+            let pulled = inbox.take_peer_message(store, peer, &m.id);
             visible || pulled
         })
         .take(ROOM_WAIT_PAGE)
         .collect();
-    if acknowledged && let Some(state) = owner {
+    // Only the attached store may create or expire reservations. In particular,
+    // a read before attachment must not reserve an ID for a future owner.
+    let Some(state) = owner else {
+        return Ok(page);
+    };
+    if acknowledged {
         let peer = peer.to_owned();
         tokio::spawn(async move { state.broadcast_peer_update(&peer).await });
     }
@@ -853,12 +887,14 @@ fn ack_delivery(
             Some(Some(now)),
         )
         .ok()??;
-    state
-        .hub_inbox
-        .room_ack_deadlines
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&d.id);
+    if state.hub_inbox.is_owner(state) {
+        state
+            .hub_inbox
+            .room_ack_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&d.id);
+    }
     let updated = state
         .store
         .set_delivery_wait_reason(&updated.id, None)
