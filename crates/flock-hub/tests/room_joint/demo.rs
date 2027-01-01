@@ -293,6 +293,17 @@ impl Hub {
         assert_eq!(row["room_id"], room);
         assert_eq!(row["id"], id);
         assert!(row["request_id"].is_string(), "{row}");
+        for prefix in ["request", "root_request"] {
+            let status = format!("{prefix}_status");
+            let rev = format!("{status}_rev");
+            let live = frame[&rev].as_u64().expect("WS outcome revision");
+            let current = row[&rev].as_u64().expect("HTTP outcome revision");
+            assert!(live <= current);
+            assert!(frame[&status].is_string() && row[&status].is_string());
+            if live == current {
+                assert_eq!(frame[&status], row[&status]);
+            }
+        }
         row.clone()
     }
 

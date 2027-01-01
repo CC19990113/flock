@@ -51,7 +51,7 @@ UI_FILES = ["api.humanCoordination.test.ts", "HumanComposer.test.tsx",
             "RoomControlDialog.test.tsx", "roomChannels.test.tsx",
             "roomCoordData.test.ts", "roomCoordRepro.test.tsx",
             "roomSummary.test.tsx", "roomChannelsSummaryIntegration.test.tsx",
-            "roomResilience.test.tsx", "roomGoalRequest.test.tsx"]
+            "roomResilience.test.tsx", "roomGoalRequest.test.tsx", "flowGraph.test.ts"]
 RESULT = re.compile(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 SCENARIOS = json.loads(Path(__file__).with_name("room_scenarios.json").read_text(encoding="utf-8"))
 CHECK_GROUPS = {"core", "store", "runtime", "default-lib", "default",
@@ -89,6 +89,20 @@ def check_demo(text, folder):
     local = {e["event"]: e["data"] for e in trace["events"]}
     final = local["final_delivery"]
     messages = [e["data"] for e in trace["events"] if e["event"] == "ws_history"]
+    by_id = {m["id"]: m for m in messages}
+    original = by_id[final["request_id"]]
+    review = local["review_ready"]
+    result = by_id[trace["result"]]
+    if (original["request_status"] != "pending_answer"
+            or review["request_status"] != "pending_summary" or review["request_id"] != original["id"]
+            or review["child"] != by_id[trace["review"]]["request_id"]
+            or review["session"] != result["from_session"] or review["recipient"] != result["from_peer"]
+            or result["request_status"] != "delivered" or result["root_request_status"] != "delivered"
+            or not original["request_status_rev"] < review["revision"] < result["request_status_rev"]
+            or local["partial_failure"]["request_status"] != "partial_success"
+            or not any(m["request_id"] == local["stop"]["request_id"] and m["request_status"] == "stopped"
+                       and m["request_stopped"] for m in messages)):
+        raise ValueError("inconsistent request outcomes")
     answers = [m["id"] for m in messages if m["request_id"] == final["request_id"]
                and m["purpose"] in ("answer", "final")]
     starts = [e["data"] for e in trace["events"] if e["event"] == "start"]
@@ -116,6 +130,9 @@ def check_demo(text, folder):
             or events["reconnected"]["remote_delivery_id"] != events["submit"]["remote_delivery_id"]
             or events["final"]["turn_id"] != events["submit"]["delivery_id"]
             or events["final"]["count"] != 1 or events["final"]["status"] != "delivered"
+            or events["progress"]["request_status"] != "pending_answer"
+            or events["final"]["request_status"] != "delivered"
+            or events["final"]["revision"] <= events["progress"]["revision"]
             or events["final"]["reply_to"] != events["submit"]["message_id"]
             or statuses != {"cloud-test": "delivered", "dsh": "failed", "worker:dsh": "remote_waiting"}
             or stopped.get("worker:dsh") != "unconfirmed"

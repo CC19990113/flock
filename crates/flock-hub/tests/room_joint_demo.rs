@@ -66,6 +66,10 @@ impl Trace {
             "hop_count",
             "request_id",
             "root_request_id",
+            "request_status",
+            "request_status_rev",
+            "root_request_status",
+            "root_request_status_rev",
             "parent_turn_id",
             "turn_id",
             "return_peer",
@@ -97,6 +101,7 @@ async fn success(h: &mut Hub, audit: &mut Trace) -> (String, String) {
     let root = h.message("R", ROOT).id;
     let row = h.check_message("R", &root).await;
     assert_eq!(row["request_id"], root);
+    assert_eq!(row["request_status"], "pending_answer");
     assert_eq!(row["targets"], json!(["claude"]));
     assert_eq!(row["channel_id"], "main");
     audit.message(&row);
@@ -120,6 +125,9 @@ async fn success(h: &mut Hub, audit: &mut Trace) -> (String, String) {
     assert_eq!(p["root_request_id"], root);
     assert_eq!(p["content"], PROGRESS);
     assert_eq!(p["purpose"], "progress");
+    assert_eq!(p["request_status"], "pending_answer");
+    assert_eq!(progress["request_status"], p["request_status"]);
+    assert_eq!(progress["request_status_rev"], p["request_status_rev"]);
     audit.message(&p);
     let question = h
         .tool(
@@ -205,6 +213,7 @@ async fn success(h: &mut Hub, audit: &mut Trace) -> (String, String) {
     assert_eq!(other_result.hop_count, 1);
     let s = h.check_message("S", &other_result.id).await;
     assert_eq!(s["root_request_id"], other_id);
+    assert_eq!(s["request_status"], "delivered");
     audit.message(&s);
     audit.end(&h.finish(turn, Ok(REVIEW)).await, Some(REVIEW));
     let review = h.message("R", REVIEW);
@@ -214,9 +223,16 @@ async fn success(h: &mut Hub, audit: &mut Trace) -> (String, String) {
     assert_eq!(r["channel_id"], channel);
     assert_eq!(r["reply_to"], qid);
     assert_eq!(r["from_session"], "C2");
+    assert_eq!(r["root_request_status"], "pending_summary");
     audit.message(&r);
     let back = h.next().await;
     audit.start(&back, "Claude-R", &review.id);
+    let original = h.get(&format!("rooms/R/messages?message_id={root}")).await;
+    let original = &original["messages"][0];
+    assert_eq!(original["request_status"], "pending_summary");
+    audit.event("review_ready", json!({"request_id":root,"child":qid,
+        "request_status":original["request_status"],"revision":original["request_status_rev"],
+        "recipient":back.row.target_peer,"session":back.row.target_session,"delivery_id":back.row.id}));
     let rounds = h.get("rooms/R/rounds").await;
     assert_eq!(rounds.as_array().unwrap().len(), 1, "{rounds}");
     let round = &rounds[0];
@@ -250,6 +266,14 @@ async fn success(h: &mut Hub, audit: &mut Trace) -> (String, String) {
     assert_eq!(row["reply_to"], root);
     assert_eq!(row["from_session"], "Claude-R");
     assert_eq!(row["return_peer"], "human");
+    assert_eq!(row["request_status"], "delivered");
+    assert!(
+        row["request_status_rev"].as_u64().unwrap()
+            > original["request_status_rev"].as_u64().unwrap()
+    );
+    let child = h.get(&format!("rooms/R/messages?message_id={qid}")).await;
+    assert_eq!(child["messages"][0]["request_status"], "delivered");
+    assert_eq!(child["messages"][0]["root_request_status"], "delivered");
     let page = h.get("rooms/R/messages?channel_id=main").await;
     let finals: Vec<_> = page["messages"]
         .as_array()
@@ -368,6 +392,7 @@ async fn stop(h: &mut Hub, audit: &mut Trace, id: &str) {
     );
     let row = h.check_message("R", &late.id).await;
     assert_eq!(row["request_stopped"], true);
+    assert_eq!(row["request_status"], "stopped");
     audit.message(&row);
     h.idle().await;
     let mut fresh = single("Claude-R");
@@ -420,6 +445,7 @@ async fn partial(h: &mut Hub, audit: &mut Trace) {
     assert_eq!(result.reply_to.as_deref(), Some(id));
     audit.message(&h.check_message("R", &result.id).await);
     let page = h.get(&format!("rooms/R/messages?message_id={id}")).await;
+    assert_eq!(page["messages"][0]["request_status"], "partial_success");
     let rows = page["messages"][0]["deliveries"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(
@@ -432,7 +458,8 @@ async fn partial(h: &mut Hub, audit: &mut Trace) {
     );
     audit.event(
         "partial_failure",
-        json!({"request_id":id,"deliveries":rows}),
+        json!({"request_id":id,"deliveries":rows,"request_status":page["messages"][0]["request_status"],
+            "revision":page["messages"][0]["request_status_rev"]}),
     );
     h.idle().await;
 }

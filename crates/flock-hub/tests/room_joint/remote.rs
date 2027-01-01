@@ -585,6 +585,7 @@ pub async fn demo(path: &Path) -> Value {
     let progress = frame(&mut ui, "message_created").await;
     let progress = &progress["payload"];
     assert_eq!(progress["purpose"], "progress");
+    assert_eq!(progress["request_status"], "pending_answer");
     assert_eq!(progress["reply_to"], id);
     assert_eq!(progress["content"], progress_text);
     let progress_id = value(progress, "id");
@@ -606,7 +607,8 @@ pub async fn demo(path: &Path) -> Value {
     events.push(
         json!({"event":"progress","at":now_unix_ms(),"from":TARGET,"session":"D2",
         "message_id":progress_id,"remote_message_id":sent_progress["message_id"],
-        "reply_to":id,"purpose":progress["purpose"],"human_receipts":0}),
+        "reply_to":id,"purpose":progress["purpose"],"human_receipts":0,
+        "request_status":progress["request_status"],"revision":progress["request_status_rev"]}),
     );
     let done = json!({"type":"turn_completed","peer_id":"dsh","session_id":"D2",
         "room_id":room,"message_id":mid,"request_id":turn["request_id"],
@@ -621,6 +623,11 @@ pub async fn demo(path: &Path) -> Value {
     assert_eq!(answer["from_peer"], TARGET);
     assert_eq!(answer["from_session"], "D2");
     assert_eq!(answer["content"], OUTPUT);
+    assert_eq!(answer["request_status"], "delivered");
+    assert!(
+        answer["request_status_rev"].as_u64().unwrap()
+            > progress["request_status_rev"].as_u64().unwrap()
+    );
     let page = super::mcp::tool(
         &origin.http,
         &origin.base,
@@ -648,6 +655,7 @@ pub async fn demo(path: &Path) -> Value {
     );
     assert_eq!(finals.len(), 1);
     assert_eq!(finals[0]["id"], answer["id"]);
+    assert_eq!(finals[0]["request_status"], "delivered");
     assert_eq!(finals[0]["content"], OUTPUT);
     let lineage = store
         .room_request(ROOM, value(answer, "id"))
@@ -669,7 +677,8 @@ pub async fn demo(path: &Path) -> Value {
         "recipient":lineage.return_peer,"message_id":answer["id"],"reply_to":id,"content":OUTPUT,
         "request_id":lineage.request_id,"root_request_id":lineage.root_request_id,
         "turn_id":lineage.turn_id,"source_message_id":lineage.source_message_id,"count":finals.len(),
-        "delivery_id":back[0].id,"status":back[0].status}));
+        "delivery_id":back[0].id,"status":back[0].status,"request_status":answer["request_status"],
+        "revision":answer["request_status_rev"]}));
     replay(&origin, &peer, &pending, &started).await;
     run_queue_tick(&worker.state).await.unwrap();
     assert_eq!(

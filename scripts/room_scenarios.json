@@ -53,7 +53,8 @@
       "tests/room_coord_adapter_repro.rs::t05_cli_failure_after_discovery_finishes_current_attempt_once"
     ],
     "store": [
-      "unittests src/lib.rs::audit_store::inferred_checkout_cannot_replace_a_concurrent_user_or_worktree_binding"
+      "unittests src/lib.rs::audit_store::inferred_checkout_cannot_replace_a_concurrent_user_or_worktree_binding",
+      "tests/room_requests_tests.rs::t05_outcome_rejects_an_old_attempt_and_a_provisional_session_mismatch"
     ],
     "default-lib": [
       "unittests src/lib.rs::federation::tests::dispatch_maps_foreign_workspace_by_git_remote"
@@ -75,7 +76,17 @@
     "default": [
       "tests/room_joint_api.rs::t06_second_insert_rolls_back_everything_and_same_confirmed_operation_can_retry",
       "tests/room_coord_routing_repro.rs::rc13_second_insert_failure_must_leave_no_publication_or_work",
-      "tests/room_coord_routing_repro.rs::rc13_dispatch_failure_keeps_both_committed_target_results"
+      "tests/room_coord_routing_repro.rs::rc13_dispatch_failure_keeps_both_committed_target_results",
+      "tests/room_joint_api.rs::t06_request_outcomes_follow_delivery_events_history_and_reconnect"
+    ],
+    "store": [
+      "tests/room_requests_tests.rs::t06_outcomes_count_each_target_once_and_include_authenticated_remote_returns",
+      "tests/room_requests_tests.rs::t06_a_ready_review_does_not_stand_in_for_a_second_independent_target"
+    ],
+    "vitest": [
+      "flowGraph.test.ts::distinguishes the request outcome from per-target receipts and unconfirmed stops",
+      "roomCoordData.test.ts::keeps request and root status revisions atomic across a failed target retry",
+      "roomCoordRepro.test.tsx::shows multi-target request progress on the human message in both the board and chat"
     ]
   },
   "T07": {
@@ -100,6 +111,10 @@
       "tests/room_coord_inbox_race_repro.rs::rc12_dispatch_wins_before_pause_or_cancel",
       "tests/room_joint_inbox_restart.rs::t09_room_ack_cannot_reclaim_started_or_uncertain_push",
       "tests/room_joint_scheduling.rs::t09_remote_reservation_pauses_before_rpc_and_does_not_replay_lost_receipt"
+    ],
+    "store": [
+      "tests/room_requests_tests.rs::t09_outcome_revision_survives_retry_restart_stop_and_late_answer",
+      "tests/room_requests_tests.rs::t09_retry_retires_only_its_previous_reviews_and_unstarted_returns"
     ]
   },
   "T10": {
@@ -107,7 +122,8 @@
       "tests/federation_polling_and_waiter_tests.rs::antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send"
     ],
     "store": [
-      "tests/room_joint_store_tests.rs::t10_concurrent_explicit_and_native_replies_have_one_result_and_one_receipt"
+      "tests/room_joint_store_tests.rs::t10_concurrent_explicit_and_native_replies_have_one_result_and_one_receipt",
+      "tests/room_requests_tests.rs::t10_outcome_needs_a_delivered_return_even_after_acceptance_and_progress"
     ],
     "default": [
       "tests/room_joint_return.rs::t10_progress_to_human_preserves_native_answer",
@@ -116,6 +132,9 @@
       "tests/room_joint_return.rs::t10_native_insert_failure_reopens_and_publishes_without_rerunning_adapter",
       "tests/room_coord_semantics_repro.rs::rc09_same_ack_for_two_requests_survives_but_replay_has_no_effect",
       "tests/room_joint_return.rs::t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usage_once"
+    ],
+    "vitest": [
+      "roomCoordData.test.ts::ignores invalid request revisions and does not infer final delivery from a receipt or reply"
     ]
   },
   "T11": {
@@ -154,7 +173,10 @@
     ],
     "vitest": [
       "roomChannels.test.tsx::T13 distinguishes an attributed supplement from a new quote and reports each stop result",
-      "roomResilience.test.tsx::T13 preserves the real request, embedded receipts and stop across a delayed history read"
+      "roomResilience.test.tsx::T13 preserves the real request, embedded receipts and stop across a delayed history read",
+      "roomCoordData.test.ts::does not reuse a status or revision supplied without its request identity",
+      "roomCoordRepro.test.tsx::keeps known request outcomes on conflicting equal revisions and propagates legacy stops",
+      "roomCoordRepro.test.tsx::only labels request stages backed by explicit request identity"
     ]
   },
   "T14": {
@@ -173,7 +195,8 @@
     "vitest": [
       "roomChannels.test.tsx::T15 locates an old source by ID beyond 501 unrelated main messages and scopes the search to its channel",
       "roomResilience.test.tsx::T15 keeps independent history anchors and aborts both directions on a channel switch",
-      "roomChannels.test.tsx::T15 shows attributed streams before their request page and hides unknown or conflicting frames"
+      "roomChannels.test.tsx::T15 shows attributed streams before their request page and hides unknown or conflicting frames",
+      "roomCoordRepro.test.tsx::keeps a request update received before the first historical page"
     ]
   },
   "T16": {
@@ -202,7 +225,12 @@
       "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_mixed_and_standalone_cannot_both_be_confirmed"
     ],
     "store": [
-      "tests/room_round_publication_tests.rs::t17_opposite_live_transfers_share_one_round_but_not_another_topic_or_request"
+      "tests/room_round_publication_tests.rs::t17_opposite_live_transfers_share_one_round_but_not_another_topic_or_request",
+      "tests/room_requests_tests.rs::t17_outcome_keeps_a_child_review_separate_from_the_coordinators_final",
+      "tests/room_requests_tests.rs::t17_an_earlier_review_cannot_advance_the_retried_request"
+    ],
+    "vitest": [
+      "roomCoordRepro.test.tsx::updates all messages for the same request, isolating child and other-room projections"
     ]
   },
   "T18": {
@@ -233,7 +261,13 @@
     ]
   },
   "T20": {
+    "store": [
+      "tests/room_requests_tests.rs::t20_a_legacy_ack_without_session_needs_an_authenticated_return_receipt",
+      "tests/room_requests_tests.rs::t20_a_late_v1_reply_cannot_satisfy_a_retried_turn_even_after_ack",
+      "tests/room_requests_tests.rs::t20_federated_additional_target_preserves_one_request_and_never_reopens_it"
+    ],
     "default": [
+      "tests/federation_room_sync_tests.rs::early_and_replayed_replies_only_confirm_the_persisted_source_turn",
       "tests/room_joint_federation.rs::t20_t21_paired_hubs_reconnect_and_replay_once"
     ]
   },
