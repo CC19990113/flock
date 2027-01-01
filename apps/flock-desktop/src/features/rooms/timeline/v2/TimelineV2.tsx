@@ -260,6 +260,9 @@ export function TimelineV2({
 
   const locatedRef = useRef<RouteTarget | null>(null);
   useLayoutEffect(() => {
+    // A source link can arrive while the board is still mounted. Only consume
+    // it after the chat's reading bridge has attached both DOM refs.
+    if (viewMode !== "chat" || !scroll.panel.current || !scroll.list.current) return;
     if (selectedKey && locatedRef.current !== route) {
       locatedRef.current = route;
       stopStickRef.current?.();
@@ -268,13 +271,13 @@ export function TimelineV2({
       stopStickRef.current?.();
       restore();
     }
-  }, [route, selectedKey, expanded, jump, restore, items, scroll.reading]);
+  }, [viewMode, route, selectedKey, expanded, jump, restore, items, scroll.reading, scroll.panel, scroll.list]);
 
   useEffect(() => {
     if (routeTarget) {
       setViewMode("chat");
     }
-  }, [routeTarget]);
+  }, [route, routeTarget]);
 
   useEffect(() => {
     if (viewMode === "board") {

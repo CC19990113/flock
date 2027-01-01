@@ -13,15 +13,25 @@ const list = (value: unknown, valid: Guard) => Array.isArray(value) && value.eve
 const identified = strings("id");
 const peer = (v: unknown) => identified(v) && strings("kind")(v.endpoint);
 const isString = (value: unknown) => typeof value === "string";
+const optionalString = (value: unknown) => value == null || typeof value === "string";
+const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const roomSummary = (v: unknown) => record(v) && isString(v.content) &&
+  ["completed", "open_issues", "next_steps"].every((key) => list(v[key], isString)) &&
+  isString(v.updated_by) && Number.isFinite(v.updated_at) && count(v.rev) &&
+  optionalString(v.conclusion) && optionalString(v.source_message_id) &&
+  optionalString(v.idempotency_key);
 const room = (v: unknown) => strings("id", "title")(v) &&
   (v.members === undefined || list(v.members, isString)) &&
   (v.default_cwd === undefined || isString(v.default_cwd)) &&
   (v.worktree_id === undefined || isString(v.worktree_id)) &&
   (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString))) &&
-  (v.peer_models === undefined || (record(v.peer_models) && Object.values(v.peer_models).every(isString)));
+  (v.peer_models === undefined || (record(v.peer_models) && Object.values(v.peer_models).every(isString))) &&
+  (v.summary === undefined || v.summary === null || roomSummary(v.summary)) &&
+  (v.summary_rev === undefined || count(v.summary_rev)) &&
+  optionalString(v.authority_hub_id) &&
+  (v.authority_epoch === undefined || count(v.authority_epoch));
 const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
-const optionalString = (value: unknown) => value == null || typeof value === "string";
 const tokenUsage = (value: unknown) => value == null || record(value);
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
   optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name")) &&
@@ -39,7 +49,6 @@ const roomApproval = (v: unknown) =>
   optionalString(v.scope) &&
   Number.isFinite(v.created_at);
 
-const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const runStatus = (v: unknown) =>
   v === "succeeded" || v === "partial" || v === "failed" || v === "skipped_paused";
 const trigger = (v: unknown) => record(v) && (
