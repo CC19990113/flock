@@ -239,6 +239,17 @@ export interface Room {
   peer_models?: Record<string, string>;
 }
 
+export interface RoomChannel {
+  room_id: string;
+  channel_id: string;
+  canonical_key_json: string;
+  display_label: string;
+  created_by: string;
+  created_at: number;
+  message_count: number;
+  last_at?: number | null;
+}
+
 export interface CreateRoomRequest {
   title?: string;
   members?: string[];
@@ -363,6 +374,8 @@ export interface SessionFilter {
 export interface ChatMessage {
   id: string;
   room_id: string;
+  channel_id?: string;
+  source_message_id?: string;
   from_peer: string;
   from_session?: string | null;
   content: string;

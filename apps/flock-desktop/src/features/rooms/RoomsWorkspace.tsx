@@ -1,6 +1,8 @@
 import {
   useCallback,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,8 +23,10 @@ import {
 import { TITLEBAR_CENTER_ID, TITLEBAR_RIGHT_ID } from "../../app/TitleBar";
 import type {
   ApprovalBlockedPayload,
+  ChatMessage,
   DeliveryRecord,
   GoalDetail,
+  MessageSearchHit,
   PeerModelsResponse,
   PeerStatusSummary,
   Room,
@@ -40,9 +44,17 @@ import {
   getSidebarMessages,
   type RoomApprovalLike,
 } from "./sidebar";
+import { ChannelTabsBar, messageChannelId, useRoomChannels, type ListRoomChannels } from "./channels";
+
+const noMessages: ChatMessage[] = [];
 
 export interface RoomsWorkspaceSlotContext {
   room: Room | null;
+  channelId: string;
+  channelMemberIds?: string[];
+  /** Source links supply source_message_id; search also knows the full hit. */
+  jumpToMessage: (messageId: string, hit?: MessageSearchHit) => void;
+  revealMessageChannel: (message: ChatMessage) => void;
   searchOpen: boolean;
   setSearchOpen: (open: boolean) => void;
   overviewPinned: boolean;
@@ -53,6 +65,10 @@ export interface RoomsWorkspaceSlotContext {
 export interface RoomsWorkspaceProps {
   rooms: readonly Room[];
   selectedRoomId: string;
+  messages?: readonly ChatMessage[];
+  listRoomChannels?: ListRoomChannels;
+  onLocateMessage?: (messageId: string, hit?: MessageSearchHit) => void;
+  onChannelChange?: () => void;
   peers: readonly PeerStatusSummary[];
   sessions?: readonly SessionRef[];
   deliveries?: readonly DeliveryRecord[];
@@ -109,6 +125,10 @@ export interface RoomsWorkspaceProps {
 export function RoomsWorkspace({
   rooms,
   selectedRoomId,
+  messages = noMessages,
+  listRoomChannels,
+  onLocateMessage,
+  onChannelChange,
   peers,
   sessions,
   deliveries,
@@ -180,6 +200,31 @@ export function RoomsWorkspace({
     () => rooms.find((room) => room.id === selectedRoomId) ?? null,
     [rooms, selectedRoomId],
   );
+
+  const panelId = useId();
+  const { tabs, active, members, recipients, select } = useRoomChannels(
+    currentRoom, peers, messages, canEdit ? listRoomChannels : undefined,
+  );
+  const revealMessageChannel = useCallback((message: ChatMessage) => {
+    if (message.room_id === selectedRoomId) select(messageChannelId(message));
+  }, [selectedRoomId, select]);
+
+  // Commit the target tab before asking the timeline to locate a source or search hit.
+  // For older messages the timeline can resolve the channel after expanding history.
+  const [pendingJump, setPendingJump] = useState<{
+    roomId: string; messageId: string; hit?: MessageSearchHit;
+  } | null>(null);
+  const jumpToMessage = useCallback((messageId: string, hit?: MessageSearchHit) => {
+    if (!messageId || (hit && hit.message.id !== messageId)) return;
+    const target = hit?.message ?? messages.find(m => m.room_id === selectedRoomId && m.id === messageId);
+    if (target) revealMessageChannel(target);
+    setPendingJump({ roomId: selectedRoomId, messageId, hit });
+  }, [messages, selectedRoomId, revealMessageChannel]);
+  useLayoutEffect(() => {
+    if (!pendingJump) return;
+    setPendingJump(null);
+    if (pendingJump.roomId === selectedRoomId) onLocateMessage?.(pendingJump.messageId, pendingJump.hit);
+  }, [pendingJump, selectedRoomId, onLocateMessage]);
 
   const statusIndex = useMemo(
     () =>
@@ -283,13 +328,17 @@ export function RoomsWorkspace({
   const slotContext: RoomsWorkspaceSlotContext = useMemo(
     () => ({
       room: currentRoom,
+      channelId: active.id,
+      channelMemberIds: recipients,
+      jumpToMessage,
+      revealMessageChannel,
       searchOpen,
       setSearchOpen,
       overviewPinned,
       setOverviewPinned,
       onCreateRoomInWorkspace: handleCreateInWorkspace,
     }),
-    [currentRoom, searchOpen, overviewPinned, handleCreateInWorkspace],
+    [currentRoom, active.id, recipients, jumpToMessage, revealMessageChannel, searchOpen, overviewPinned, handleCreateInWorkspace],
   );
 
   const roomDisplayTitle =
@@ -507,6 +556,18 @@ export function RoomsWorkspace({
               overviewPinned && currentRoom && "lg:pr-[332px]",
             )}
           >
+            {currentRoom && (
+              <ChannelTabsBar
+                key={currentRoom.id} tabs={tabs} activeId={active.id} members={members}
+                locale={locale} panelId={panelId}
+                onSelect={id => {
+                  if (id === active.id) return;
+                  select(id);
+                  onChannelChange?.();
+                }}
+              />
+            )}
+
             {/* Optional collapsible search strip (default hidden) */}
             {searchOpen && renderSearchBar && (
               <div className="shrink-0 border-b border-border/60 bg-background px-4 py-2">
@@ -517,7 +578,9 @@ export function RoomsWorkspace({
             )}
 
             {/* Stream / Timeline region */}
-            <div className="min-h-0 flex-1 overflow-hidden">
+            <div className="min-h-0 flex-1 overflow-hidden"
+              id={panelId} role={currentRoom ? "tabpanel" : undefined}
+              aria-labelledby={currentRoom ? `${panelId}-tab` : undefined}>
               {renderTimeline ? renderTimeline(slotContext) : children}
             </div>
 

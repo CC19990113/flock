@@ -49,6 +49,7 @@ import {
   type ResolveApprovalHandler,
   type RoomApproval,
 } from "../../approvals";
+import { messageChannelId } from "../../channels/model";
 import { useRoomItems, type RoomStore } from "../../stream/view";
 import { resolveHit } from "../model";
 import { groupDeliveries, type DeliveryActions } from "../view/DeliveryGroup";
@@ -68,6 +69,10 @@ export interface TimelineV2Props {
   room: Room;
   rooms?: Room[];
   messages: ChatMessage[];
+  channelId?: string;
+  onHistoryExpanded?: (messages: ChatMessage[]) => void;
+  onRevealMessageChannel?: (message: ChatMessage) => void;
+  onJumpToMessage?: (messageId: string) => void;
   messageRead?: ReadStatus;
   deliveries: DeliveryRecord[];
   peers: PeerStatusSummary[];
@@ -97,6 +102,10 @@ export function TimelineV2({
   room,
   rooms,
   messages,
+  channelId,
+  onHistoryExpanded,
+  onRevealMessageChannel,
+  onJumpToMessage,
   messageRead,
   deliveries,
   peers,
@@ -161,17 +170,33 @@ export function TimelineV2({
     () => (expanded ? [...expanded, ...messages] : messages),
     [expanded, messages],
   );
-  const items = useRoomItems(store, roomId, history);
+  const roomItems = useRoomItems(store, roomId, history);
 
   const messagesById = useMemo(() => {
     const byId = new Map<string, ChatMessage>();
-    for (const item of items) {
+    for (const item of roomItems) {
       if (item.kind === "message" && item.message.room_id === roomId) {
         byId.set(item.message.id, item.message);
       }
     }
     return byId;
-  }, [items, roomId]);
+  }, [roomItems, roomId]);
+
+  // Filter after merging expanded history and pending WS rows. A live stream follows its request.
+  const items = useMemo(() => channelId === undefined ? roomItems : roomItems.filter(item => {
+    const message = item.kind === "message" ? item.message : messagesById.get(item.stream.message_id ?? "");
+    return messageChannelId(message) === channelId;
+  }), [roomItems, messagesById, channelId]);
+
+  const targetMessage = routeTarget ? messagesById.get(routeTarget) ?? match?.message : undefined;
+  const revealedRoute = useRef<{ route: RouteTarget; channel: string } | null>(null);
+  useLayoutEffect(() => {
+    if (!targetMessage || !onRevealMessageChannel) return;
+    const channel = messageChannelId(targetMessage);
+    if (revealedRoute.current?.route === route && revealedRoute.current.channel === channel) return;
+    revealedRoute.current = { route, channel };
+    if (channel !== channelId) onRevealMessageChannel(targetMessage);
+  }, [route, targetMessage, channelId, onRevealMessageChannel]);
 
   const itemKeyByMessageId = useMemo(() => {
     const byId = new Map<string, string>();
@@ -226,7 +251,7 @@ export function TimelineV2({
   const loading = messageRead?.status === "loading";
   const needHistory =
     !expanded &&
-    !selected &&
+    !(routeTarget && messagesById.has(routeTarget)) &&
     !loading &&
     Boolean(roomId) &&
     (routeTarget
@@ -244,6 +269,7 @@ export function TimelineV2({
         if (!active) return;
         store.reconcile(roomId, rows);
         setExpanded(rows);
+        onHistoryExpanded?.(rows);
       })
       .catch((cause) => {
         if (active) {
@@ -256,11 +282,11 @@ export function TimelineV2({
     return () => {
       active = false;
     };
-  }, [roomId, store, needHistory, failure, canInteract, routeTarget]);
+  }, [roomId, store, needHistory, failure, canInteract, routeTarget, onHistoryExpanded]);
 
   const locatedRef = useRef<RouteTarget | null>(null);
   useLayoutEffect(() => {
-    if (selectedKey && locatedRef.current !== route) {
+    if (viewMode === "chat" && selectedKey && locatedRef.current !== route) {
       locatedRef.current = route;
       stopStickRef.current?.();
       jump(selectedKey, Boolean(expanded));
@@ -268,7 +294,7 @@ export function TimelineV2({
       stopStickRef.current?.();
       restore();
     }
-  }, [route, selectedKey, expanded, jump, restore, items, scroll.reading]);
+  }, [route, selectedKey, expanded, jump, restore, items, scroll.reading, viewMode]);
 
   useEffect(() => {
     if (routeTarget) {
@@ -331,14 +357,17 @@ export function TimelineV2({
   const handleJumpToMessage = useCallback(
     (messageId: string) => {
       const key = itemKeyByMessageId.get(messageId);
-      if (!key) return;
+      if (!key) {
+        onJumpToMessage?.(messageId);
+        return;
+      }
       stopStickRef.current?.();
       jump(key, Boolean(expanded));
       setLocalHighlight(key);
       clearTimeout(highlightTimer.current);
       highlightTimer.current = setTimeout(() => setLocalHighlight(null), 2200);
     },
-    [itemKeyByMessageId, jump, expanded],
+    [itemKeyByMessageId, jump, expanded, onJumpToMessage],
   );
 
   const handleFollow = useCallback(() => {
@@ -378,7 +407,12 @@ export function TimelineV2({
   const readError = messageRead?.status === "error" ? messageRead.error : null;
   const error = (needHistory && failure) || readError;
   const standalone =
-    !selected && resolution?.kind === "standalone" ? resolution.hit : null;
+    !selected && resolution?.kind === "standalone" &&
+    (channelId === undefined || messageChannelId(resolution.hit.message) === channelId) ? resolution.hit : null;
+  function visibleSource(message: ChatMessage) {
+    const id = message.source_message_id?.trim() || message.reply_to?.trim();
+    return id && itemKeyByMessageId.has(id) ? messagesById.get(id) : undefined;
+  }
   const allRooms = rooms ?? [room];
 
   const hasNonHumanItems = useMemo(
@@ -594,8 +628,7 @@ export function TimelineV2({
                       ? getDateBucketKey(prevTs)
                       : null;
                   const showDivider = dateKey !== null && dateKey !== prevDateKey;
-                  const replyToId =
-                    item.kind === "message" ? item.message.reply_to?.trim() : "";
+                  const replyTarget = item.kind === "message" ? visibleSource(item.message) : undefined;
 
                   return (
                     <Fragment key={item.key}>
@@ -620,9 +653,7 @@ export function TimelineV2({
                           item.key === selectedKey || item.key === localHighlight
                         }
                         expandSignal={expandSignal}
-                        replyTarget={
-                          replyToId ? messagesById.get(replyToId) : undefined
-                        }
+                        replyTarget={replyTarget}
                         deliveries={
                           item.kind === "message"
                             ? groups.get(item.message.id)
@@ -630,7 +661,7 @@ export function TimelineV2({
                         }
                         actions={actions}
                         onReply={canInteract ? onReply : undefined}
-                        onJumpToMessage={handleJumpToMessage}
+                        onJumpToMessage={onJumpToMessage || replyTarget ? handleJumpToMessage : undefined}
                         onHeightChange={restore}
                       />
                     </Fragment>
@@ -760,11 +791,8 @@ export function TimelineV2({
               sessions={sessions}
               peerAvatars={peerAvatars}
               defaultExpanded
-              replyTarget={
-                standalone.message.reply_to?.trim()
-                  ? messagesById.get(standalone.message.reply_to.trim())
-                  : undefined
-              }
+              replyTarget={visibleSource(standalone.message)}
+              onJumpToMessage={onJumpToMessage}
               deliveries={groups.get(standalone.message.id)}
               actions={actions}
               onReply={

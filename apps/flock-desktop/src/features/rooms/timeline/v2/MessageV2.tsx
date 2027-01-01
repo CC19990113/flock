@@ -231,7 +231,7 @@ export const MessageV2 = memo(function MessageV2({
   const attachments = Array.isArray(message?.attachments)
     ? message.attachments.filter((att) => att && typeof att.name === "string")
     : [];
-  const replyToId = message?.reply_to?.trim() || "";
+  const replyToId = message?.source_message_id?.trim() || message?.reply_to?.trim() || "";
   const textContent = stream?.text ?? message?.content ?? "";
   const { foldable, lines } = stream
     ? { foldable: false, lines: 0 }
@@ -306,16 +306,12 @@ export const MessageV2 = memo(function MessageV2({
   const replyQuote = replyToId ? (
     <button
       type="button"
-      onClick={() => {
-        if (replyTarget && onJumpToMessage) onJumpToMessage(replyTarget.id);
-      }}
-      disabled={!replyTarget || !onJumpToMessage}
-      title={replyTarget ? labels.searchLocate : replyToId}
+      onClick={() => onJumpToMessage?.(replyToId)}
+      disabled={!onJumpToMessage}
+      title={onJumpToMessage ? labels.searchLocate : replyToId}
       className={cn(
         "mb-1.5 inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-muted/60 px-2.5 py-1 text-left text-xs text-muted-foreground transition-colors",
-        replyTarget &&
-          onJumpToMessage &&
-          "cursor-pointer hover:bg-primary/10 hover:text-foreground",
+        onJumpToMessage && "cursor-pointer hover:bg-primary/10 hover:text-foreground",
       )}
     >
       <CornerUpLeft className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />

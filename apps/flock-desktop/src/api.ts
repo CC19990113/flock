@@ -66,6 +66,7 @@ import type {
   Room,
   RoomApproval,
   RoomApprovalStatus,
+  RoomChannel,
   RoomTokenUsageSummary,
   SendMessageRequest,
   SendMessageResponse,
@@ -575,6 +576,14 @@ export const api = {
         method: "DELETE",
       }
     ),
+  listRoomChannels: async (roomId: string, opts?: { signal?: AbortSignal }): Promise<RoomChannel[]> => {
+    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/channels`, opts);
+    const channels = decodeList<RoomChannel>(data, "channels", rows.roomChannel);
+    if (channels.some((channel) => channel.room_id !== roomId)) {
+      throw new Error("Room channels belong to a different room");
+    }
+    return channels;
+  },
   listRoomMessages: async (roomId: string, limit?: number, opts?: { signal?: AbortSignal }): Promise<ChatMessage[]> => {
     const query = limit !== undefined && Number.isFinite(limit)
       ? `?limit=${Math.max(1, Math.min(500, Math.floor(limit)))}`
