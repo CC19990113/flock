@@ -796,6 +796,7 @@ impl HubState {
             &ws_bus,
             &ui_tx,
             &queue_notify,
+            &hub_inbox,
             &approval_broker,
             &mut runtime_adapters,
         );
