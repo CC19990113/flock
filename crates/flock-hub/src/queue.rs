@@ -1301,8 +1301,9 @@ async fn validate_and_enqueue_inner(
                 .notify_local_pull(state, &delivery.target_peer)
                 .await;
         } else if local
-            && matches!(delivery.session_strategy, SessionStrategy::Auto)
-            && allows_unscoped_auto_waiter(state, delivery)
+            && state
+                .hub_inbox
+                .can_offer_auto(state, delivery, &channel_id, &message)
             && !state
                 .hub_inbox
                 .absorbs(delivery, &message, &channel_id, state)
@@ -2127,7 +2128,7 @@ async fn can_resume_target_session(
     }
 }
 
-fn workspace_paths_match(a: &str, b: &str) -> bool {
+pub(crate) fn workspace_paths_match(a: &str, b: &str) -> bool {
     fn norm(p: &str) -> String {
         let t = p.trim().replace('\\', "/");
         let t = t.trim_end_matches('/');
@@ -2323,17 +2324,6 @@ impl Drop for SessionDispatch {
     }
 }
 
-fn allows_unscoped_auto_waiter(state: &HubState, d: &DeliveryRecord) -> bool {
-    d.target_session.is_none()
-        && state.hub_inbox.has_peer_waiter(&d.target_peer)
-        && state
-            .store
-            .get_peer(&d.target_peer)
-            .ok()
-            .flatten()
-            .is_some_and(|peer| !room_scoped_auto(&peer))
-}
-
 fn waiting_for_reader(state: &HubState, d: &DeliveryRecord, channel_id: &str) -> Result<bool> {
     if !state.hub_inbox.has_room_waiter(&d.room_id)
         && !state.hub_inbox.has_peer_waiter(&d.target_peer)
@@ -2348,12 +2338,10 @@ fn waiting_for_reader(state: &HubState, d: &DeliveryRecord, channel_id: &str) ->
     {
         return Ok(false);
     }
-    Ok((matches!(d.session_strategy, SessionStrategy::Auto)
-        && allows_unscoped_auto_waiter(state, d))
-        || state
-            .store
-            .get_message(&d.message_id)?
-            .is_some_and(|m| state.hub_inbox.absorbs(d, &m, channel_id, state)))
+    Ok(state.store.get_message(&d.message_id)?.is_some_and(|m| {
+        state.hub_inbox.absorbs(d, &m, channel_id, state)
+            || state.hub_inbox.can_offer_auto(state, d, channel_id, &m)
+    }))
 }
 
 fn same_dispatch_batch(
@@ -2501,9 +2489,10 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             state.broadcast_ui(WsUiEvent::DeliveryUpdated(d.clone()));
         }
         if waiting_for_reader(state, &d, &channel_id)? {
-            if matches!(d.session_strategy, SessionStrategy::Auto)
-                && allows_unscoped_auto_waiter(state, &d)
-                && let Some(message) = state.store.get_message(&d.message_id)?
+            if let Some(message) = state.store.get_message(&d.message_id)?
+                && state
+                    .hub_inbox
+                    .can_offer_auto(state, &d, &channel_id, &message)
                 && !state.hub_inbox.absorbs(&d, &message, &channel_id, state)
             {
                 state.hub_inbox.offer_delivery(&d, message).await;

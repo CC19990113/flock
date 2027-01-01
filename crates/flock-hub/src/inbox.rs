@@ -203,12 +203,27 @@ fn project_message(
     view
 }
 
-struct WaiterGuard {
-    active_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    key: String,
+type Waiters<K> = Arc<std::sync::Mutex<HashMap<K, usize>>>;
+type PeerWaiterKey = (String, Option<String>);
+type RoomPeerWaiterKey = (usize, String, String, String, Option<String>);
+
+struct WaiterGuard<K: Eq + std::hash::Hash> {
+    active_waiters: Waiters<K>,
+    key: K,
 }
 
-impl Drop for WaiterGuard {
+impl<K: Eq + std::hash::Hash + Clone> WaiterGuard<K> {
+    fn register(active_waiters: &Waiters<K>, key: K) -> Self {
+        let mut waiters = active_waiters.lock().unwrap_or_else(|e| e.into_inner());
+        *waiters.entry(key.clone()).or_insert(0) += 1;
+        Self {
+            active_waiters: Arc::clone(active_waiters),
+            key,
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Drop for WaiterGuard<K> {
     fn drop(&mut self) {
         let mut waiters = self
             .active_waiters
@@ -229,27 +244,7 @@ fn waiter_store_id(store: &FlockStore) -> usize {
     std::ptr::from_ref(store).addr()
 }
 
-type RoomPeerWaiterKey = (usize, String, String, String, Option<String>);
-
-/// Cancel-safe RAII registration of an active `flock_wait_inbox(room_id=...)` caller,
-/// keyed by `(store, room_id, channel_id, peer_id, waiter_session_id)`.
-struct RoomPeerWaiterGuard {
-    active: Arc<std::sync::Mutex<HashMap<RoomPeerWaiterKey, usize>>>,
-    key: RoomPeerWaiterKey,
-}
-
-impl Drop for RoomPeerWaiterGuard {
-    fn drop(&mut self) {
-        let mut waiters = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = waiters.get_mut(&self.key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                waiters.remove(&self.key);
-            }
-        }
-    }
-}
-
+#[derive(Clone)]
 struct PeerMessage {
     message: ChatMessage,
     // A transient pull waiter may disappear before consuming this item.
@@ -276,9 +271,9 @@ pub struct HubInbox {
     peer_queues: std::sync::Mutex<HashMap<String, VecDeque<PeerMessage>>>,
     peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
     cloud_peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
-    active_room_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    active_peer_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    active_room_peer_waiters: Arc<std::sync::Mutex<HashMap<RoomPeerWaiterKey, usize>>>,
+    active_room_waiters: Waiters<String>,
+    active_peer_waiters: Waiters<PeerWaiterKey>,
+    active_room_peer_waiters: Waiters<RoomPeerWaiterKey>,
     room_ack_deadlines: std::sync::Mutex<HashMap<String, AckWindow>>,
 }
 
@@ -367,28 +362,8 @@ impl HubInbox {
         notify.notify_waiters();
     }
 
-    fn register_room_waiter(&self, room_id: &str) -> WaiterGuard {
-        let mut waiters = self
-            .active_room_waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *waiters.entry(room_id.to_string()).or_insert(0) += 1;
-        WaiterGuard {
-            active_waiters: Arc::clone(&self.active_room_waiters),
-            key: room_id.to_string(),
-        }
-    }
-
-    fn register_peer_waiter(&self, peer_id: &str) -> WaiterGuard {
-        let mut waiters = self
-            .active_peer_waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *waiters.entry(peer_id.to_string()).or_insert(0) += 1;
-        WaiterGuard {
-            active_waiters: Arc::clone(&self.active_peer_waiters),
-            key: peer_id.to_string(),
-        }
+    fn register_room_waiter(&self, room_id: &str) -> WaiterGuard<String> {
+        WaiterGuard::register(&self.active_room_waiters, room_id.to_string())
     }
 
     fn register_room_peer_waiter(
@@ -398,7 +373,7 @@ impl HubInbox {
         channel_id: &str,
         peer_id: &str,
         session_id: Option<&str>,
-    ) -> RoomPeerWaiterGuard {
+    ) -> WaiterGuard<RoomPeerWaiterKey> {
         let key: RoomPeerWaiterKey = (
             waiter_store_id(store),
             room_id.to_string(),
@@ -409,15 +384,7 @@ impl HubInbox {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
         );
-        let mut waiters = self
-            .active_room_peer_waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *waiters.entry(key.clone()).or_insert(0) += 1;
-        RoomPeerWaiterGuard {
-            active: Arc::clone(&self.active_room_peer_waiters),
-            key,
-        }
+        WaiterGuard::register(&self.active_room_peer_waiters, key)
     }
 
     /// True when `peer_id` is actively blocked in `flock_wait_inbox(room_id=...)` for `room_id`.
@@ -547,10 +514,40 @@ impl HubInbox {
         self.active_peer_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(peer_id)
-            .copied()
-            .unwrap_or(0)
-            > 0
+            .keys()
+            .any(|(peer, _)| peer == peer_id)
+    }
+
+    /// A registered peer listener can defer an automatic push only when it
+    /// could actually take this delivery. Check the Store outside the lock.
+    pub(crate) fn can_offer_auto(
+        &self,
+        state: &HubState,
+        delivery: &DeliveryRecord,
+        channel: &str,
+        message: &ChatMessage,
+    ) -> bool {
+        if delivery.target_session.is_some()
+            || !matches!(delivery.session_strategy, SessionStrategy::Auto)
+        {
+            return false;
+        }
+        let sessions: Vec<_> = self
+            .active_peer_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|(peer, _)| peer == &delivery.target_peer)
+            .map(|(_, sid)| sid.clone())
+            .collect();
+        !sessions.is_empty()
+            && state
+                .store
+                .get_peer(&delivery.target_peer)
+                .is_ok_and(|peer| peer.is_some_and(|p| !crate::queue::room_scoped_auto(&p)))
+            && sessions
+                .iter()
+                .any(|sid| can_claim(state, channel, delivery, sid.as_deref(), message))
     }
 
     /// Legacy publishers (including goals) write to main.
@@ -715,21 +712,35 @@ impl HubInbox {
         // Never hold the peer cache lock while acquiring a publication or
         // delivery lock. A transient push offer is only a hint. The durable
         // record and its attempt version decide whether the claim succeeds.
-        let mut batch = self
-            .peer_queues
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(peer_id)
-            .unwrap_or_default();
+        let batch = {
+            let mut queues = self.peer_queues.lock().unwrap_or_else(|e| e.into_inner());
+            let items = queues.remove(peer_id).unwrap_or_default();
+            // Standalone messages are taken immediately. Leave live offers
+            // visible until a qualified reader wins the durable claim.
+            let pending: VecDeque<_> = items
+                .iter()
+                .filter(|m| m.pending.is_some())
+                .cloned()
+                .collect();
+            if !pending.is_empty() {
+                queues.insert(peer_id.to_owned(), pending);
+            }
+            items
+        };
         let state = self.delivery_state();
         let mut receipts = WaitReceipts::default();
         let mut messages = Vec::new();
-        while let Some(entry) = batch.pop_front() {
+        let mut consumed = HashMap::new();
+        for entry in batch {
             if let Some(d) = entry.pending {
                 let Some(state) = &state else { continue };
                 let publication = self.publication(&entry.message.room_id);
                 let _publication_guard = publication.lock().unwrap_or_else(|e| e.into_inner());
                 let _guard = state.lock_delivery_updates();
+                if state.store.get_delivery(&d.id).ok().flatten().as_ref() != Some(&d) {
+                    consumed.insert(d.id, d.updated_at);
+                    continue;
+                }
                 let Ok(Some(channel)) = state.store.message_channel_id(&d.room_id, &d.message_id)
                 else {
                     continue;
@@ -743,9 +754,24 @@ impl HubInbox {
                 {
                     continue;
                 }
+                consumed.insert(d.id, d.updated_at);
                 receipts.claimed.insert(entry.message.id.clone());
             }
             messages.push(entry.message);
+        }
+        if !consumed.is_empty()
+            && let Some(queue) = self
+                .peer_queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(peer_id)
+        {
+            queue.retain(|entry| {
+                entry
+                    .pending
+                    .as_ref()
+                    .is_none_or(|d| consumed.get(&d.id) != Some(&d.updated_at))
+            });
         }
         if let Some(state) = state {
             receipts.owner = Arc::downgrade(&state);
@@ -813,7 +839,10 @@ impl HubInbox {
         timeout_secs: u64,
     ) -> HubWaitResult {
         let notify = self.peer_notify(peer_id).await;
-        let _guard = self.register_peer_waiter(peer_id);
+        let _guard = WaiterGuard::register(
+            &self.active_peer_waiters,
+            (peer_id.to_owned(), session.map(str::to_owned)),
+        );
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(timeout_secs.clamp(1, MAX_WAIT_INBOX_SECS));
 
@@ -1057,11 +1086,36 @@ pub(crate) fn can_claim(
         return false;
     };
     if !matches!(peer.endpoint, PeerEndpoint::Local)
+        || !peer.permissions.can_be_called
+        || (!peer.permissions.allow_reuse_session
+            && !matches!(d.session_strategy, SessionStrategy::New { .. }))
         || room.archived
         || (!room.members.is_empty()
             && crate::queue::require_room_member(&room, &d.target_peer).is_err())
     {
         return false;
+    }
+    // A listener is not a project binding. For unresolved Auto in a project
+    // room, require the same positive evidence as adapter fallback. A pinned
+    // session (including a validated parent) already has routing evidence.
+    if target.is_none()
+        && matches!(d.session_strategy, SessionStrategy::Auto)
+        && let Some(project) = room
+            .default_cwd
+            .as_deref()
+            .filter(|p| !flock_core::is_scratch_workspace(p))
+    {
+        let Some(sid) = session else { return false };
+        let Ok(Some(s)) = store.get_session(&peer.id, sid) else {
+            return false;
+        };
+        if !s
+            .workspace_path
+            .as_deref()
+            .is_some_and(|p| crate::queue::workspace_paths_match(p, project))
+        {
+            return false;
+        }
     }
     if channel == MAIN_CHANNEL_ID {
         return true;

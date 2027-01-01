@@ -59,6 +59,14 @@ async fn enqueue(state: &Arc<HubState>, i: usize) -> DeliveryRecord {
     sent.deliveries.into_iter().next().unwrap()
 }
 
+fn register(store: &FlockStore, sid: &str, path: &Path) {
+    let session = serde_json::from_value(serde_json::json!({
+        "peer_id":"pi", "session_id":sid, "workspace_path":path, "run_state":"idle"
+    }))
+    .unwrap();
+    store.upsert_session(&session).unwrap();
+}
+
 fn pull(state: &HubState) -> Vec<ChatMessage> {
     state
         .hub_inbox
@@ -78,6 +86,115 @@ async fn close(state: Arc<HubState>) {
     })
     .await
     .expect("previous daemon still attached");
+}
+
+#[tokio::test]
+async fn t05_unresolved_auto_pull_and_room_ack_require_the_intended_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    for room_first in [false, true] {
+        let root = tempfile::tempdir_in(dir.path()).unwrap();
+        let state = open(root.path());
+        seed(&state);
+        let store = &state.store;
+        store
+            .set_room_workspace("R", project.path().to_str(), None)
+            .unwrap();
+        register(store, "foreign", other.path());
+        let inbox = state.hub_inbox();
+        let mut reader =
+            Box::pin(inbox.wait_room_messages(store, "R", Some("pi"), Some("foreign"), None, 30));
+        if room_first {
+            assert!(poll!(&mut reader).is_pending());
+        }
+        let d = enqueue(&state, 0).await;
+        assert_eq!(d.target_session, None);
+        if room_first {
+            let mut page = reader.now_or_never().unwrap().unwrap();
+            assert_eq!(
+                page.messages.len(),
+                1,
+                "the observer still sees the room post"
+            );
+            page.acknowledge(&state, "main", Some("foreign")).await;
+            assert_eq!(page.formatted(store)[0]["claimed_now"], false);
+        }
+        let mut wrong = Box::pin(inbox.wait_peer_inbox_for_session("pi", "foreign", 30));
+        assert!(
+            poll!(&mut wrong).is_pending(),
+            "wrong project took the Pull"
+        );
+        assert!(pull(&state).is_empty(), "unscoped waiter took the Pull");
+        assert_eq!(store.get_delivery(&d.id).unwrap().unwrap(), d);
+        register(store, "right", project.path());
+        let mut peer = store.get_peer("pi").unwrap().unwrap();
+        peer.permissions.allow_reuse_session = false;
+        store.upsert_peer(&peer).unwrap();
+        let mut right = Box::pin(inbox.wait_peer_inbox_for_session("pi", "right", 30));
+        assert!(
+            poll!(&mut right).is_pending(),
+            "disabled reuse bypassed by Pull"
+        );
+        peer.permissions.allow_reuse_session = true;
+        store.upsert_peer(&peer).unwrap();
+        let result = inbox
+            .wait_peer_inbox_for_session("pi", "right", 30)
+            .now_or_never()
+            .unwrap();
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].id, d.message_id);
+        let taken = store.get_delivery(&d.id).unwrap().unwrap();
+        assert_eq!(taken.target_session.as_deref(), Some("right"));
+        assert_eq!(taken.attempts, 1);
+        assert!(poll!(&mut wrong).is_pending());
+        assert!(poll!(&mut right).is_pending());
+    }
+}
+
+#[tokio::test]
+async fn t05_wrong_peer_reader_neither_blocks_resolution_nor_steals_a_live_offer() {
+    for matching_first in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let state = open(root.path());
+        seed(&state);
+        let store = &state.store;
+        let mut peer = store.get_peer("pi").unwrap().unwrap();
+        peer.permissions.dispatch_preference = flock_core::DispatchPreference::CliOnly;
+        store.upsert_peer(&peer).unwrap();
+        store
+            .set_room_workspace("R", project.path().to_str(), None)
+            .unwrap();
+        register(store, "foreign", root.path());
+        let inbox = state.hub_inbox();
+        let mut wrong = Box::pin(inbox.wait_peer_inbox_for_session("pi", "foreign", 30));
+        assert!(poll!(&mut wrong).is_pending());
+        let d = enqueue(&state, 1).await;
+        assert_eq!(d.target_session, None);
+        register(store, "right", project.path());
+        let mut right = Box::pin(inbox.wait_peer_inbox_for_session("pi", "right", 30));
+        if matching_first {
+            assert!(poll!(&mut right).is_pending());
+        }
+        run_queue_tick(&state).await.unwrap();
+        assert!(poll!(&mut wrong).is_pending());
+        if matching_first {
+            let page = right
+                .now_or_never()
+                .expect("wrong reader consumed the offer");
+            assert_eq!(page.messages.len(), 1);
+            assert_eq!(page.messages[0].id, d.message_id);
+        }
+        let row = store.get_delivery(&d.id).unwrap().unwrap();
+        assert_eq!(row.target_session.as_deref(), Some("right"));
+        if matching_first {
+            assert_eq!(row.status, DeliveryStatus::Delivered);
+        } else {
+            assert!(row.status.is_pending());
+            assert!(row.delivered_at.is_none());
+        }
+    }
 }
 
 #[tokio::test]
