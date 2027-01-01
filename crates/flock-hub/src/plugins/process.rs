@@ -26,6 +26,8 @@ use tokio::{
 #[derive(Clone)]
 pub(crate) struct Hooks {
     pub ws: Arc<dyn WsAdapterTransport>,
+    pub store: flock_store::FlockStore,
+    pub active_sessions: crate::state::ActiveRoomPeerSessions,
     pub approval: InteractiveApprovalCallback,
     pub events: broadcast::Sender<WsUiEvent>,
     pub notify: Arc<Notify>,
@@ -33,7 +35,7 @@ pub(crate) struct Hooks {
 }
 
 impl Hooks {
-    async fn callback(&self, spec: Spec, cb: Callback) -> Result<Value> {
+    async fn callback(&self, spec: Spec, cb: Callback, created: bool) -> Result<Value> {
         let dsh =
             |peer: &str| spec.kind == HarnessKind::DshDesktop && peer == spec.descriptor.peer_id;
         Ok(match cb {
@@ -41,6 +43,20 @@ impl Hooks {
                 Value::Bool(self.ws.is_connected(&peer).await)
             }
             Callback::Rpc(peer, method, params, timeout) if dsh(&peer) => {
+                if created
+                    && !crate::queue::auto_session_is_available(
+                        &self.store,
+                        &self.active_sessions,
+                        params["room_id"].as_str().unwrap_or_default(),
+                        &peer,
+                        params["session_id"].as_str().unwrap_or_default(),
+                    )
+                {
+                    return Err(FlockError::InvalidRequest(
+                        "DSH create_session returned a session unavailable for this delivery"
+                            .into(),
+                    ));
+                }
                 self.ws.send_rpc(&peer, &method, params, timeout).await?
             }
             Callback::Message(peer, msg) if dsh(&peer) => {
@@ -60,6 +76,89 @@ impl Hooks {
             }
         })
     }
+}
+
+// Worker callbacks have independent RPC IDs. Match the first message, which
+// DSH echoes in inject_prompt, to avoid restricting explicit Existing routes.
+struct DshCreation {
+    room: String,
+    message: String,
+}
+
+impl DshCreation {
+    fn capture(spec: Spec, op: &Op) -> Option<Self> {
+        let Op::Dispatch(req) = op else { return None };
+        if spec.kind != HarnessKind::DshDesktop
+            || !(req.is_new_session || is_new_session_key(&req.session_key))
+        {
+            return None;
+        }
+        Some(Self {
+            room: req.room_id.clone(),
+            message: req
+                .messages
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_default(),
+        })
+    }
+
+    fn matches(&self, callback: &Callback) -> bool {
+        matches!(callback, Callback::Rpc(_, method, params, _)
+            if method == "inject_prompt"
+                && params["room_id"] == self.room
+                && params["message_id"] == self.message)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dsh_creation_matches_only_the_original_new_dispatch() {
+    use serde_json::json;
+
+    let spec = super::specs()
+        .find(|s| s.kind == HarnessKind::DshDesktop)
+        .unwrap();
+    let req = AdapterDispatchRequest {
+        peer: flock_store::FlockStore::open_in_memory()
+            .unwrap()
+            .get_peer("dsh")
+            .unwrap()
+            .unwrap(),
+        room_id: "room".into(),
+        session_key: "__new__:room".into(),
+        strategy: SessionStrategy::Auto,
+        messages: vec![serde_json::from_value(json!({
+            "room_id":"room", "id":"ask", "from_peer":"human", "content":"review", "created_at":1
+        })).unwrap()],
+        caller_workspace: None,
+        is_new_session: true,
+        timeout_secs: None,
+        model: None,
+    };
+    let mut op = Op::Dispatch(Box::new(req));
+    let key = DshCreation::capture(spec, &op).unwrap();
+    let inject = |room: &str, message: &str| {
+        Callback::Rpc(
+            "dsh".into(),
+            "inject_prompt".into(),
+            json!({"room_id":room, "message_id":message, "session_id":"native"}),
+            Duration::from_secs(1),
+        )
+    };
+    assert!(key.matches(&inject("room", "ask")));
+    assert!(!key.matches(&inject("other", "ask")));
+    assert!(!key.matches(&inject("room", "concurrent")));
+    let Op::Dispatch(req) = &mut op else {
+        unreachable!()
+    };
+    req.session_key = "native".into();
+    req.is_new_session = false;
+    req.strategy = SessionStrategy::Existing {
+        session_id: "native".into(),
+        fallback_to_new: false,
+    };
+    assert!(DshCreation::capture(spec, &op).is_none());
 }
 
 enum Return {
@@ -310,7 +409,9 @@ async fn connection(
         tokio::select! {
             request = requests.recv() => {
                 let Some((input, ret)) = request else { break };
-                if let (Input::Request(id, _), Some(ret)) = (&input, ret) { waiting.insert(*id, ret); }
+                if let (Input::Request(id, op), Some(ret)) = (&input, ret) {
+                    waiting.insert(*id, (ret, DshCreation::capture(spec, op)));
+                }
                 if let Input::Abort(id) = &input { waiting.remove(id); }
                 send(&mut stdin, &input).await?;
             }
@@ -318,14 +419,16 @@ async fn connection(
             frame = frames.recv() => match frame {
                 None => break,
                 Some(Output::Reply(id, reply)) => {
-                    if let Some(ret) = waiting.remove(&id) { ret.complete(reply); }
+                    if let Some((ret, _)) = waiting.remove(&id) { ret.complete(reply); }
                 }
                 Some(Output::Callback(id, cb)) => {
+                    let created = spec.kind == HarnessKind::DshDesktop && waiting.values()
+                        .any(|(_, key)| key.as_ref().is_some_and(|key| key.matches(&cb)));
                     let hooks = hooks.clone();
                     let tx = responses.clone();
                     tokio::spawn(async move {
                         let reply = match hooks {
-                            Some(hooks) => hooks.callback(spec, *cb).await.map_err(Failure::from),
+                            Some(hooks) => hooks.callback(spec, *cb, created).await.map_err(Failure::from),
                             None => Err(Failure::Denied("no runtime attached".into())),
                         };
                         let _ = tx.send(Input::Callback(id, reply)).await;

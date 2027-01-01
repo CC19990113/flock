@@ -618,6 +618,7 @@ async fn validate_and_enqueue_inner(
         if let Some(room) = restricted_room {
             require_room_member(room, &target_peer.id)?;
         }
+        validate_local_checkout(&target_peer, &mut target.session_strategy)?;
         // The v1 federation and CloudPull wire formats have no channel identity.
         // Never silently turn a channel delivery into a main-room wakeup there.
         if !channel.is_main() && !matches!(target_peer.endpoint, PeerEndpoint::Local) {
@@ -804,13 +805,6 @@ async fn validate_and_enqueue_inner(
                 // A reply from before the binding must not resurrect an old session.
                 reply_to = None;
             }
-        }
-        if matches!(target_peer.endpoint, PeerEndpoint::Local)
-            && uses_local_checkout(&target_peer)
-            && let SessionStrategy::New { cwd, .. } = &mut strategy
-        {
-            *cwd =
-                resolve_inbound_workspace(state, &canonical_target_id, cwd.as_deref(), None).await;
         }
         // Pin only the exact reply that needs to cross a room boundary. Persisting
         // Existing also keeps the Auto rechecks and adapter fallback from turning
@@ -1263,6 +1257,9 @@ async fn validate_and_enqueue_inner(
     // Federated bootstrap already committed its members with the message.
     // An autonomous send must never re-add a peer removed by the room owner.
     if origin.is_none()
+        && idempotency
+            .as_ref()
+            .is_none_or(|op| op.confirmation.is_none())
         && (!autonomous || bootstrap)
         && !target_peer_ids.is_empty()
         && let Some(updated_room) = state.store.add_room_members(&room.id, &target_peer_ids)?
@@ -1271,7 +1268,7 @@ async fn validate_and_enqueue_inner(
         room = updated_room;
     }
     drop(room_guard);
-    if origin.is_none() && room.default_cwd.is_none() {
+    if origin.is_none() && room.default_cwd.is_none() && room.worktree_id.is_none() {
         let inferred_cwd = resolve_inferred_cwd(
             state,
             &from_peer,
@@ -1280,10 +1277,7 @@ async fn validate_and_enqueue_inner(
         )
         .await;
         if let Some(ref cwd) = inferred_cwd
-            && let Some(updated_room) =
-                state
-                    .store
-                    .set_room_workspace(&room.id, Some(cwd), room.worktree_id.as_deref())?
+            && let Some(updated_room) = state.store.set_room_workspace_if_unset(&room.id, cwd)?
         {
             room_changed |= updated_room.default_cwd != room.default_cwd;
             room = updated_room;
@@ -1706,6 +1700,34 @@ fn uses_local_checkout(peer: &PeerProfile) -> bool {
     )
 }
 
+/// Federation maps a remote checkout at ingress. A local CLI's explicit
+/// checkout must never turn into an implicit request for a different session.
+/// A WebSocket adapter owns its filesystem and receives the given path intact.
+pub(crate) fn validate_local_checkout(
+    peer: &PeerProfile,
+    strategy: &mut SessionStrategy,
+) -> Result<()> {
+    if let SessionStrategy::New { cwd: Some(cwd), .. } = strategy {
+        *cwd = cwd.trim().to_owned();
+        if !cwd.is_empty()
+            && matches!(peer.endpoint, PeerEndpoint::Local)
+            && !matches!(
+                peer.harness_kind,
+                flock_core::HarnessKind::DshDesktop
+                    | flock_core::HarnessKind::Remote
+                    | flock_core::HarnessKind::Cloud
+            )
+            && flock_core::local_workspace_dir(cwd).is_none()
+        {
+            return Err(FlockError::InvalidRequest(format!(
+                "explicit workspace for '{}' is not an accessible local directory",
+                peer.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn room_scoped_auto(peer: &PeerProfile) -> bool {
     uses_local_checkout(peer) && peer.permissions.allow_new_session
 }
@@ -1738,7 +1760,7 @@ pub(crate) fn valid_reply_session(
 
 // Only a validated parent at publication can authorize cross-room reuse. History,
 // unbound waiters and subsequent Auto retries still use the isolation predicate.
-async fn cross_room_reply_session(
+pub(crate) async fn cross_room_reply_session(
     state: &Arc<HubState>,
     peer: &PeerProfile,
     room_id: &str,
@@ -1940,9 +1962,13 @@ pub(crate) async fn resolve_initial_session(
             if room_scoped_auto(peer) || matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
                 return Ok(None);
             }
-            let caller_workspace = resolve_caller_workspace(state, from_peer, from_session)
-                .await
-                .or(fallback_room_workspace);
+            let caller_workspace = match state.store.get_room(room_id)?.and_then(|r| r.default_cwd)
+            {
+                Some(cwd) => Some(cwd),
+                None => resolve_caller_workspace(state, from_peer, from_session)
+                    .await
+                    .or(fallback_room_workspace),
+            };
             let caller_workspace = if uses_local_checkout(peer) {
                 resolve_inbound_workspace(state, &peer.id, caller_workspace.as_deref(), None).await
             } else {
@@ -3287,6 +3313,12 @@ pub(crate) async fn dispatch_ws_adapter(
         if track_completion {
             cwd = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             if cwd.is_none() {
+                cwd = state
+                    .store
+                    .get_room(&first_msg.room_id)?
+                    .and_then(|r| r.default_cwd);
+            }
+            if cwd.is_none() {
                 cwd = resolve_caller_workspace(
                     state,
                     &first_msg.from_peer,
@@ -3314,7 +3346,7 @@ pub(crate) async fn dispatch_ws_adapter(
             })?;
         // Completion may precede the injection ACK. Give its reply a real
         // parent session before the adapter can emit the first frame.
-        state.bind_discovered_session(first_delivery, &sid)?;
+        state.bind_created_session(first_delivery, &sid)?;
         if track_completion {
             let session = SessionRef {
                 peer_id: peer_id.into(),
@@ -3426,7 +3458,28 @@ async fn prepare_runtime_request(
     let first_msg = &messages[0];
     let room = state.store.get_room(&first_msg.room_id)?;
     let room_cwd = room.as_ref().and_then(|r| r.default_cwd.as_deref());
-    let caller_workspace = if !uses_local_checkout(peer) {
+    let explicit_session_workspace = if is_new_session_key(session_key) {
+        None
+    } else {
+        state
+            .store
+            .get_session(&peer.id, session_key)?
+            .and_then(|s| s.workspace_path)
+            .filter(|path| flock_core::local_workspace_dir(path).is_some())
+    };
+    let mut strategy = first_delivery.session_strategy.clone();
+    validate_local_checkout(peer, &mut strategy)?;
+    let explicit_cwd = match &strategy {
+        SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|s| !s.is_empty()),
+        _ => None,
+    };
+    let caller_workspace = if let Some(cwd) = explicit_cwd {
+        Some(cwd.to_owned())
+    } else if explicit_session_workspace.is_some() {
+        explicit_session_workspace
+    } else if !uses_local_checkout(peer) && room_cwd.is_some() {
+        room_cwd.map(str::to_owned)
+    } else if !uses_local_checkout(peer) {
         resolve_caller_workspace(
             state,
             &first_msg.from_peer,
@@ -3471,12 +3524,6 @@ async fn prepare_runtime_request(
         None
     };
 
-    let mut strategy = first_delivery.session_strategy.clone();
-    if uses_local_checkout(peer)
-        && let SessionStrategy::New { cwd, .. } = &mut strategy
-    {
-        *cwd = resolve_inbound_workspace(state, &peer.id, cwd.as_deref(), None).await;
-    }
     Ok(AdapterDispatchRequest {
         peer: peer.clone(),
         room_id: first_msg.room_id.clone(),
@@ -4191,7 +4238,7 @@ fn lost_adapter_receipt(error: &FlockError) -> bool {
 
 fn can_retry_dispatch(error: &FlockError) -> bool {
     // Reissuing an unconfirmed command with a new ID risks double execution.
-    if lost_adapter_receipt(error) {
+    if lost_adapter_receipt(error) || matches!(error, FlockError::InvalidRequest(_)) {
         return false;
     }
     let FlockError::Internal(reason) = error else {
@@ -5674,6 +5721,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_override_validation_and_persistence() {
+        let checkout = tempfile::tempdir().unwrap();
         let store = flock_store::FlockStore::open_in_memory().unwrap();
         let state = HubState::new(store);
         state
@@ -5743,7 +5791,7 @@ mod tests {
                     peer_id: "codex-test".to_string(),
                     session_strategy: SessionStrategy::New {
                         title: None,
-                        cwd: Some("/tmp/repo".to_string()),
+                        cwd: Some(checkout.path().display().to_string()),
                     },
                     model: Some("  custom-model-1  ".to_string()),
                 }],
@@ -5777,7 +5825,7 @@ mod tests {
                     peer_id: "codex-test".to_string(),
                     session_strategy: SessionStrategy::New {
                         title: None,
-                        cwd: Some("/tmp/repo".to_string()),
+                        cwd: Some(checkout.path().display().to_string()),
                     },
                     model: Some("   ".to_string()),
                 }],
@@ -5803,7 +5851,7 @@ mod tests {
                         peer_id: peer.to_string(),
                         session_strategy: SessionStrategy::New {
                             title: None,
-                            cwd: Some("/tmp/repo".to_string()),
+                            cwd: Some(checkout.path().display().to_string()),
                         },
                         model: Some("custom-model-1".to_string()),
                     }],
@@ -5832,7 +5880,7 @@ mod tests {
                     peer_id: "codex-test".to_string(),
                     session_strategy: SessionStrategy::New {
                         title: None,
-                        cwd: Some("/tmp/repo".to_string()),
+                        cwd: Some(checkout.path().display().to_string()),
                     },
                     model: Some("--config=x".to_string()),
                 }],
@@ -5947,7 +5995,8 @@ mod tests {
     #[tokio::test]
     async fn unmatched_foreign_cwd_does_not_become_a_local_room_default() {
         let state = HubState::new(FlockStore::open_in_memory().unwrap());
-        let sent = validate_and_enqueue(
+        let before = state.store.list_rooms().unwrap();
+        let result = validate_and_enqueue(
             &state,
             SendMessageRequest {
                 from_peer: Some("human".into()),
@@ -5967,21 +6016,12 @@ mod tests {
                 attachments: None,
             },
         )
-        .await
-        .unwrap();
-        assert_eq!(
-            state
-                .store
-                .get_room(&sent.room_id)
-                .unwrap()
-                .unwrap()
-                .default_cwd,
-            None
+        .await;
+        assert!(
+            matches!(result, Err(FlockError::InvalidRequest(reason)) if reason.contains("workspace"))
         );
-        assert!(matches!(
-            sent.deliveries[0].session_strategy,
-            SessionStrategy::New { cwd: None, .. }
-        ));
+        assert_eq!(state.store.list_rooms().unwrap(), before);
+        assert!(state.store.list_deliveries(None, 1).unwrap().is_empty());
     }
 
     #[tokio::test]

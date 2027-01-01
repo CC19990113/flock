@@ -432,6 +432,18 @@ pub async fn resolve_human_channel(
         )?;
         let member_tree = store.peer_worktree_id(room_id, id)?;
         let tree = member_tree.as_ref().or(room.worktree_id.as_ref());
+        if tree.is_none()
+            && matches!(target.session_strategy, SessionStrategy::Auto)
+            && let Some(parent) = request.reply_to.as_deref()
+            && let Some(message) = store.get_message(parent)?
+            && let Some(sid) =
+                crate::queue::cross_room_reply_session(state, &peer, room_id, &message).await?
+        {
+            target.session_strategy = SessionStrategy::Existing {
+                session_id: sid,
+                fallback_to_new: false,
+            };
+        }
         // Freeze a known Auto route or a legacy cwd-less New reply before preview.
         // An explicit worktree takes precedence over historical affinity.
         if tree.is_none()
@@ -473,6 +485,33 @@ pub async fn resolve_human_channel(
                 _ => {}
             }
         }
+        // A confirmed push that needs a new session must keep the displayed
+        // checkout through queue delays. Pull-only Auto stays claimable by its
+        // qualified listener and does not acquire a synthetic new-session key.
+        if let Some(cwd) = room.default_cwd.as_deref()
+            && tree.is_none()
+            && matches!(peer.endpoint, PeerEndpoint::Local)
+            && peer.permissions.allow_new_session
+            && !matches!(target.session_strategy, SessionStrategy::Existing { .. })
+            && (peer.permissions.dispatch_preference == flock_core::DispatchPreference::CliOnly
+                || state.can_peer_push_inbound(&peer).await)
+        {
+            match &mut target.session_strategy {
+                SessionStrategy::Auto => {
+                    target.session_strategy = SessionStrategy::New {
+                        title: None,
+                        cwd: Some(cwd.to_owned()),
+                    };
+                }
+                SessionStrategy::New { cwd: path, .. }
+                    if path.as_deref().is_none_or(|s| s.trim().is_empty()) =>
+                {
+                    *path = Some(cwd.to_owned());
+                }
+                _ => {}
+            }
+        }
+        crate::queue::validate_local_checkout(&peer, &mut target.session_strategy)?;
         let workspace = match &mut target.session_strategy {
             SessionStrategy::Existing {
                 session_id,

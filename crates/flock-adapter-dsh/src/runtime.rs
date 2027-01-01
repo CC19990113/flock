@@ -38,7 +38,7 @@ const LIST_CACHE_TTL: Duration = Duration::from_secs(5);
 
 tokio::task_local! {
     /// Bind a created session before the plugin can call a tool or finish.
-    pub static SESSION_DISCOVERED: Arc<dyn Fn(&str) + Send + Sync>;
+    pub static SESSION_DISCOVERED: Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 }
 
 /// Normalizes a DSH session timestamp into Unix seconds.
@@ -606,11 +606,13 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     CREATE_SESSION_RPC_TIMEOUT,
                 )
                 .await?;
-            let sid = extract_session_id(&created).ok_or_else(|| {
-                FlockError::Internal(
-                    "DSH create_session RPC response missing session_id".to_string(),
-                )
-            })?;
+            let sid = extract_session_id(&created)
+                .filter(|sid| !is_new_session_key(sid))
+                .ok_or_else(|| {
+                    FlockError::InvalidRequest(
+                        "DSH create_session RPC response missing a valid session_id".to_string(),
+                    )
+                })?;
             let resp_title = created
                 .get("title")
                 .and_then(Value::as_str)
@@ -639,7 +641,18 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
         };
 
         if is_new {
-            let _ = SESSION_DISCOVERED.try_with(|report| report(&target_session));
+            if let Ok(result) = SESSION_DISCOVERED.try_with(|bind| bind(&target_session)) {
+                result?;
+            } else if let Some(store) = &self.store
+                && !store
+                    .other_active_rooms_for_session(&req.room_id, &req.peer.id, &target_session)?
+                    .is_empty()
+            {
+                // A direct dispatch can run outside the Hub queue's task-local scope.
+                return Err(FlockError::InvalidRequest(
+                    "DSH create_session returned a session active in another room".into(),
+                ));
+            }
         }
         let first_msg = req.messages.first();
         let channel_id = match (&self.store, first_msg) {
@@ -1142,8 +1155,11 @@ mod tests {
             true
         }
         async fn send_rpc(&self, _: &str, method: &str, _: Value, _: Duration) -> Result<Value> {
-            assert_eq!(method, "cancel_session");
-            Err(FlockError::Internal("cancel rejected".into()))
+            match method {
+                "cancel_session" => Err(FlockError::Internal("cancel rejected".into())),
+                "create_session" => Ok(json!({"session_id": "foreign"})),
+                _ => panic!("unexpected RPC {method}"),
+            }
         }
     }
 
@@ -1236,31 +1252,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_create_rejects_foreign_session_and_releases_both_reservations() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("other"), None).unwrap();
+        let mut req = dispatch_request();
+        req.session_key = "__new__:room-1".into();
+        req.is_new_session = true;
+        let prior = serde_json::from_value(json!({
+            "id": "prior", "room_id": "other", "from_peer": req.peer.id,
+            "from_session": "foreign", "content": "Earlier turn", "created_at": 1
+        }))
+        .unwrap();
+        store.insert_message(&prior).unwrap();
+        let adapter = DshRuntimeAdapter::new(DshLayout::from_dsh_home("unused"), Arc::new(MockWs))
+            .with_store(store);
+        let err = adapter.dispatch(req).await.unwrap_err();
+        assert!(
+            matches!(err, FlockError::InvalidRequest(reason) if reason.contains("another room"))
+        );
+        assert!(adapter.inflight.lock().unwrap().is_empty());
+        assert!(adapter.active_dispatches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn dispatch_rejects_explicit_model_override() {
         let adapter = DshRuntimeAdapter::new(DshLayout::from_dsh_home("unused"), Arc::new(MockWs));
-        let err = adapter
-            .dispatch(AdapterDispatchRequest {
-                peer: PeerProfile {
-                    id: "dsh".to_string(),
-                    display_name: "DSH".to_string(),
-                    aliases: vec![],
-                    harness_kind: HarnessKind::DshDesktop,
-                    capabilities: vec![],
-                    description: String::new(),
-                    endpoint: flock_core::PeerEndpoint::Local,
-                    permissions: flock_core::PeerPermissions::default(),
-                },
-                room_id: "room-1".to_string(),
-                session_key: "sess-1".to_string(),
-                strategy: SessionStrategy::Auto,
-                messages: vec![],
-                caller_workspace: None,
-                is_new_session: false,
-                timeout_secs: None,
-                model: Some("my-model-1".to_string()),
-            })
-            .await
-            .unwrap_err();
+        let mut req = dispatch_request();
+        req.model = Some("my-model-1".to_string());
+        let err = adapter.dispatch(req).await.unwrap_err();
         assert!(matches!(err, FlockError::InvalidRequest(_)));
+    }
+
+    fn dispatch_request() -> AdapterDispatchRequest {
+        AdapterDispatchRequest {
+            peer: PeerProfile {
+                id: "dsh".to_string(),
+                display_name: "DSH".to_string(),
+                aliases: vec![],
+                harness_kind: HarnessKind::DshDesktop,
+                capabilities: vec![],
+                description: String::new(),
+                endpoint: flock_core::PeerEndpoint::Local,
+                permissions: flock_core::PeerPermissions::default(),
+            },
+            room_id: "room-1".to_string(),
+            session_key: "sess-1".to_string(),
+            strategy: SessionStrategy::Auto,
+            messages: vec![],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+            model: None,
+        }
     }
 }

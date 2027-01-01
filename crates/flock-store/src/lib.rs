@@ -1656,6 +1656,22 @@ impl FlockStore {
         default_cwd: Option<&str>,
         worktree_id: Option<&str>,
     ) -> Result<Option<Room>> {
+        self.update_room_workspace(id, default_cwd, worktree_id, false)
+    }
+
+    /// A lookup may finish after a user linked a checkout or another message
+    /// selected one. Never replace either binding with a stale inference.
+    pub fn set_room_workspace_if_unset(&self, id: &str, cwd: &str) -> Result<Option<Room>> {
+        self.update_room_workspace(id, Some(cwd), None, true)
+    }
+
+    fn update_room_workspace(
+        &self,
+        id: &str,
+        default_cwd: Option<&str>,
+        worktree_id: Option<&str>,
+        only_if_unset: bool,
+    ) -> Result<Option<Room>> {
         let default_cwd = normalize_optional_room_text(default_cwd);
         let worktree_id = normalize_optional_room_text(worktree_id);
         let mut conn = self.lock_conn()?;
@@ -1670,7 +1686,9 @@ impl FlockStore {
         else {
             return Ok(None);
         };
-        if cur.default_cwd != default_cwd || cur.worktree_id != worktree_id {
+        if (!only_if_unset || (cur.default_cwd.is_none() && cur.worktree_id.is_none()))
+            && (cur.default_cwd != default_cwd || cur.worktree_id != worktree_id)
+        {
             cur.default_cwd = default_cwd;
             cur.worktree_id = worktree_id;
             cur.updated_at = now_unix_ms();
@@ -4280,6 +4298,32 @@ mod audit_store {
         let room = store.get_room("r").unwrap().unwrap();
         assert_eq!(room.peer_sessions.len(), 1);
         assert_eq!(room.peer_sessions["peer"], "actual");
+    }
+
+    #[test]
+    fn inferred_checkout_cannot_replace_a_concurrent_user_or_worktree_binding() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("r"), None).unwrap();
+        for (cwd, tree) in [
+            (Some("/explicit"), None),
+            (None, Some("wt")),
+            (Some("/linked"), Some("wt")),
+        ] {
+            let current = store.set_room_workspace("r", cwd, tree).unwrap();
+            let observed = store.set_room_workspace_if_unset("r", "/inferred").unwrap();
+            assert_eq!(observed, current);
+            assert_eq!(store.get_room("r").unwrap(), current);
+        }
+        store.set_room_workspace("r", None, None).unwrap();
+        let first = store
+            .set_room_workspace_if_unset("r", "/first")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.default_cwd.as_deref(), Some("/first"));
+        assert_eq!(
+            store.set_room_workspace_if_unset("r", "/later").unwrap(),
+            Some(first)
+        );
     }
 
     #[test]

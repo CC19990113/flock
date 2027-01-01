@@ -272,6 +272,83 @@ fn request(parent: Option<&str>, text: &str) -> SendMessageRequest {
 }
 
 #[tokio::test]
+async fn t05_human_preview_freezes_only_an_authorized_cross_room_reply() {
+    use flock_hub::room_policy::{HumanChannelMessageRequest, resolve_human_channel};
+    let h = Hub::new();
+    let parent = h.ask().await;
+    let mut request: HumanChannelMessageRequest = serde_json::from_value(serde_json::json!({
+        "op_id":"reconfirm", "content":"continue", "targets":[AG], "reply_to":parent
+    }))
+    .unwrap();
+    let plan = resolve_human_channel(&h.state, ROOM, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.plan.targets[0].session_strategy,
+        SessionStrategy::Existing {
+            session_id: SID.into(),
+            fallback_to_new: false
+        }
+    );
+    request.message.reply_to = None;
+    let fresh = resolve_human_channel(&h.state, ROOM, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.plan.targets[0].session_strategy,
+        SessionStrategy::Auto
+    );
+    assert_ne!(fresh.plan.fingerprint, plan.plan.fingerprint);
+}
+
+#[tokio::test]
+async fn t05_missing_explicit_checkout_never_reuses_the_quoted_session() {
+    let h = Hub::new();
+    h.seed("parent", ROOM, AG, Some(SID));
+    let mut req = request(Some("parent"), "new project");
+    req.targets[0].session_strategy = SessionStrategy::New {
+        title: None,
+        cwd: Some(h.dir.path().join("missing").display().to_string()),
+    };
+    let result = validate_and_enqueue(&h.state, req).await;
+    assert!(
+        matches!(result, Err(FlockError::InvalidRequest(_))),
+        "{result:?}"
+    );
+    assert!(h.state.store.list_deliveries(None, 1).unwrap().is_empty());
+    assert_eq!(h.state.store.list_room_messages(ROOM, 10).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn t05_removed_checkout_does_not_start_in_an_alternate_directory() {
+    let h = Hub::new();
+    h.state
+        .store
+        .set_room_workspace(ROOM, h.dir.path().to_str(), None)
+        .unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let mut req = request(None, "must run here");
+    req.targets[0].session_strategy = SessionStrategy::New {
+        title: None,
+        cwd: Some(checkout.path().display().to_string()),
+    };
+    let mut sent = validate_and_enqueue(&h.state, req).await.unwrap();
+    let d = sent.deliveries.remove(0);
+    checkout.close().unwrap();
+    run_queue_tick(&h.state).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !h.row(&d).status.is_terminal() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(h.runtime.calls.lock().unwrap().is_empty());
+    assert_eq!(h.row(&d).status, DeliveryStatus::Failed);
+    assert!(h.row(&d).last_error.unwrap().contains("workspace"));
+}
+
+#[tokio::test]
 async fn cross_room_reply_dispatches_to_the_sender_without_a_new_session() {
     let h = Hub::new();
     let parent = h.ask().await;

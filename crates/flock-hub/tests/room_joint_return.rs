@@ -393,6 +393,104 @@ async fn t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usa
 }
 
 #[tokio::test]
+async fn t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance() {
+    use axum::{
+        Extension, Json,
+        extract::{Path, State},
+    };
+    use flock_hub::{
+        auth::AuthRole, room_policy::resolve_human_channel, routes::post_human_channel_message,
+    };
+
+    for remove in [false, true] {
+        let mut h = Hub::new();
+        let room = tempfile::tempdir().unwrap();
+        let later = tempfile::tempdir().unwrap();
+        let confirmed = room.path().display().to_string();
+        h.state
+            .store
+            .set_room_workspace(ROOM, Some(&confirmed), None)
+            .unwrap();
+        let mut draft = serde_json::from_value(serde_json::json!({
+            "op_id":"confirm-workspace", "content":"inspect", "targets":[AUTHOR],
+        }))
+        .unwrap();
+        let preview = resolve_human_channel(&h.state, ROOM, &draft).await.unwrap();
+        assert_eq!(preview.workspaces[AUTHOR].as_ref(), Some(&confirmed));
+        draft.preview_fingerprint = Some(preview.plan.fingerprint);
+        let Json(sent) = post_human_channel_message(
+            Path(ROOM.into()),
+            State(h.state.clone()),
+            Extension(AuthRole::Admin),
+            Default::default(),
+            Json(draft),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.0));
+        let id = sent["deliveries"][0]["id"].as_str().unwrap();
+        let d = h.state.store.get_delivery(id).unwrap().unwrap();
+        h.state
+            .store
+            .set_room_workspace(ROOM, later.path().to_str(), None)
+            .unwrap();
+        if remove {
+            room.close().unwrap();
+            run_queue_tick(&h.state).await.unwrap();
+            timeout(LIMIT, async {
+                loop {
+                    assert!(
+                        h.starts.try_recv().is_err(),
+                        "must not fall back to the later checkout"
+                    );
+                    let current = h.state.store.get_delivery(id).unwrap().unwrap();
+                    if current.status == DeliveryStatus::Failed {
+                        assert!(current.last_error.as_deref().unwrap().contains("workspace"));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            let turn = h.start(&d).await;
+            assert_eq!(turn.input.caller_workspace.as_ref(), Some(&confirmed));
+            assert_eq!(
+                turn.input.strategy,
+                SessionStrategy::New {
+                    title: None,
+                    cwd: Some(confirmed)
+                }
+            );
+            h.finish(&d, turn, "fresh").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn t05_auto_uses_project_directory_when_the_caller_has_another_checkout() {
+    let mut h = Hub::new();
+    let room = tempfile::tempdir().unwrap();
+    let caller = tempfile::tempdir().unwrap();
+    let mut session = h.state.store.get_session(AUTHOR, SID).unwrap().unwrap();
+    session.workspace_path = Some(caller.path().display().to_string());
+    h.state.store.upsert_session(&session).unwrap();
+    h.state
+        .store
+        .set_room_workspace(ROOM, room.path().to_str(), None)
+        .unwrap();
+    let d = h
+        .send(OTHER, SessionStrategy::Auto, "review this project", None)
+        .await;
+    run_queue_tick(&h.state).await.unwrap();
+    let turn = timeout(LIMIT, h.starts.recv()).await.unwrap().unwrap();
+    assert_eq!(turn.input.messages[0].id, d.message_id);
+    assert!(turn.input.is_new_session);
+    assert_eq!(turn.input.caller_workspace.as_deref(), room.path().to_str());
+    turn.finish.send(()).unwrap();
+}
+
+#[tokio::test]
 async fn t05_new_with_cwd_overrides_resumable_parent() {
     let mut h = Hub::new();
     let parent = h

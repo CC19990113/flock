@@ -807,6 +807,8 @@ impl HubState {
                 &mut asset_paths,
                 crate::plugins::Hooks {
                     ws: ws_bus.clone(),
+                    store: store.clone(),
+                    active_sessions: Arc::clone(&hub_inbox.active_room_peer_sessions),
                     approval: crate::approvals::build_codex_interactive_callback(
                         approval_broker.clone(),
                         store.clone(),
@@ -1397,38 +1399,58 @@ impl HubState {
             .cloned()
     }
 
-    /// Bind only the original, already started reservation. CLI discovery,
-    /// WS creation and the final adapter outcome may arrive in any order.
-    pub(crate) fn bind_discovered_session(&self, claim: &DeliveryRecord, sid: &str) -> Result<()> {
+    /// Creation is synchronous. Refuse injection if the session is unavailable
+    /// or the original queue reservation is no longer ours.
+    pub(crate) fn bind_created_session(&self, claim: &DeliveryRecord, sid: &str) -> Result<()> {
+        if !self.bind_discovered_session(claim, sid)? {
+            return Err(FlockError::InvalidRequest(
+                "create_session returned a session unavailable for this delivery".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bind only the original, already started reservation. CLI discovery
+    /// and final outcomes may ignore a late or conflicting report.
+    pub(crate) fn bind_discovered_session(
+        &self,
+        claim: &DeliveryRecord,
+        sid: &str,
+    ) -> Result<bool> {
         let guard = self.lock_delivery_updates();
+        if !crate::queue::auto_session_is_available(
+            &self.store,
+            &self.active_room_peer_sessions,
+            &claim.room_id,
+            &claim.target_peer,
+            sid,
+        ) {
+            return Ok(false);
+        }
+        // Goal and federated worker dispatches can use ephemeral deliveries.
+        // They must pass the same room check even without a row to update.
         let Some(row) = self.store.get_delivery(&claim.id)? else {
-            return Ok(());
+            return Ok(true);
         };
         if &row != claim
             || row.status != DeliveryStatus::Dispatched
             || row.wait_reason.is_some()
             || row.target_session.as_deref().is_some_and(|s| !flock_core::is_new_session_key(s))
             || matches!(row.session_strategy, SessionStrategy::Existing { .. })
-            || !crate::queue::auto_session_is_available(
-                &self.store,
-                &self.active_room_peer_sessions,
-                &row.room_id,
-                &row.target_peer,
-                sid,
-            )
         {
-            return Ok(());
+            return Ok(false);
         }
 
         // Binding alone never confirms delivery.
         let mut next = row.clone();
         next.target_session = Some(sid.to_owned());
-        if let Some(updated) = self.store.update_delivery_if_current(&row, &next, false)? {
-            self.record_active_room_peer_session(&row.room_id, &row.target_peer, sid);
-            drop(guard);
-            self.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
-        }
-        Ok(())
+        let Some(updated) = self.store.update_delivery_if_current(&row, &next, false)? else {
+            return Ok(false);
+        };
+        self.record_active_room_peer_session(&row.room_id, &row.target_peer, sid);
+        drop(guard);
+        self.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+        Ok(true)
     }
 
     pub fn broadcast_message_created(&self, message: ChatMessage) {

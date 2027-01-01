@@ -449,7 +449,20 @@ impl HubState {
             HarnessKind::CodeBuddyCn => &flock_adapter_codebuddy::runtime::SESSION_DISCOVERED,
             HarnessKind::Pi => &flock_adapter_pi::runtime::SESSION_DISCOVERED,
             HarnessKind::Kimi => &flock_adapter_kimi::runtime::SESSION_DISCOVERED,
-            HarnessKind::DshDesktop => &flock_adapter_dsh::runtime::SESSION_DISCOVERED,
+            HarnessKind::DshDesktop => {
+                // DSH can still abort before sending the prompt. Propagate a
+                // failed binding to the transport instead of logging it late.
+                let claims = batch.to_vec();
+                let state = Arc::clone(self);
+                let bind = move |sid: &str| {
+                    claims
+                        .iter()
+                        .try_for_each(|claim| state.bind_created_session(claim, sid))
+                };
+                return flock_adapter_dsh::runtime::SESSION_DISCOVERED
+                    .scope(Arc::new(bind), dispatch)
+                    .await;
+            }
             _ => return dispatch.await,
         };
         // Capture the actual claims. Looking up a recent delivery by peer or room

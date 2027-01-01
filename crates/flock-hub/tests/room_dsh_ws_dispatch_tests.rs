@@ -1,7 +1,7 @@
-//! Out-of-process DSH must bind a newly created session before injection.
+//! Both DSH transports must bind a newly created session before injection.
 use flock_core::{
     ChatMessage, DeliveryRecord, DeliveryStatus, HarnessKind, PeerEndpoint, PeerPermissions,
-    PeerProfile, RunState, WsAdapterMessage,
+    PeerProfile, RunState, SessionRef, WsAdapterMessage,
 };
 use flock_hub::{HubState, queue::run_queue_tick, ws::ws_adapter_handler};
 use flock_store::FlockStore;
@@ -9,11 +9,21 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::time::{Duration, sleep, timeout};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-#[tokio::test]
-async fn test_dsh_new_session_completion_before_ack_preserves_session_and_original_request() {
-    let store = FlockStore::open_in_memory().unwrap();
+fn ws_hub() -> Arc<HubState> {
+    let mut state = HubState::new(FlockStore::open_in_memory().unwrap());
+    Arc::get_mut(&mut state).unwrap().runtime_adapters.clear();
+    state
+}
+
+async fn connect_dsh(
+    state: &Arc<HubState>,
+) -> (
+    WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let store = &state.store;
     store
         .upsert_peer(&PeerProfile {
             id: "dsh".into(),
@@ -54,8 +64,6 @@ async fn test_dsh_new_session_completion_before_ack_preserves_session_and_origin
             &Default::default(),
         )
         .unwrap();
-    let mut state = HubState::new(store);
-    Arc::get_mut(&mut state).unwrap().runtime_adapters.clear();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new()
@@ -65,13 +73,24 @@ async fn test_dsh_new_session_completion_before_ack_preserves_session_and_origin
         )
         .with_state(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (mut socket, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
+    let (socket, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
         .await
         .unwrap();
     timeout(Duration::from_secs(8), async {
         while state.ws_bus.get_handle("dsh").await.is_none() {
             tokio::task::yield_now().await;
         }
+    })
+    .await
+    .unwrap();
+    (socket, server)
+}
+
+#[tokio::test]
+async fn test_dsh_new_session_completion_before_ack_preserves_session_and_original_request() {
+    let state = ws_hub();
+    let (mut socket, server) = connect_dsh(&state).await;
+    timeout(Duration::from_secs(8), async {
         let tick = async {
             loop {
                 run_queue_tick(&state).await.unwrap();
@@ -176,4 +195,154 @@ async fn test_dsh_new_session_completion_before_ack_preserves_session_and_origin
     );
     socket.close(None).await.unwrap();
     server.abort();
+}
+
+async fn reject_foreign_session(state: Arc<HubState>, streaming: bool) {
+    let (mut socket, server) = connect_dsh(&state).await;
+    state.store.ensure_room(Some("other"), None).unwrap();
+    let original: SessionRef = serde_json::from_value(json!({
+        "peer_id":"dsh", "session_id":"native", "workspace_path":"/work/other",
+        "run_state":"busy", "busy_since":10, "updated_at":10
+    }))
+    .unwrap();
+    state.store.upsert_session(&original).unwrap();
+    if streaming {
+        state.record_active_room_peer_session("other", "dsh", "native");
+    } else {
+        let previous: ChatMessage = serde_json::from_value(json!({
+            "room_id":"other", "id":"prior", "from_peer":"dsh", "from_session":"native",
+            "content":"Previous reply", "created_at":10
+        }))
+        .unwrap();
+        state.store.insert_message(&previous).unwrap();
+    }
+    let mut created = false;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            run_queue_tick(&state).await.unwrap();
+            let delivery = state.store.get_delivery("del-ask").unwrap().unwrap();
+            if delivery.status.is_terminal() {
+                assert!(created, "{delivery:?}");
+                assert_eq!(delivery.status, DeliveryStatus::Failed, "{delivery:?}");
+                assert_ne!(delivery.target_session.as_deref(), Some("native"));
+                assert!(
+                    delivery
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("create_session") && e.contains("unavailable")),
+                    "{delivery:?}"
+                );
+                break;
+            }
+            let frame = tokio::select! {
+                frame = socket.next() => frame.unwrap().unwrap(),
+                _ = sleep(Duration::from_millis(5)) => continue,
+            };
+            let response = match serde_json::from_str(frame.to_text().unwrap()).unwrap() {
+                WsAdapterMessage::Ping { ts } => WsAdapterMessage::Pong { ts },
+                WsAdapterMessage::RpcRequest { id, method, .. } => {
+                    let result = match method.as_str() {
+                        "list_sessions" => json!([]),
+                        "create_session" => {
+                            assert!(!created);
+                            created = true;
+                            json!({"session_id":"native", "workspace_path":"/work/wrong"})
+                        }
+                        "inject_prompt" => panic!("injected into another room's session"),
+                        _ => panic!("unexpected RPC {method}"),
+                    };
+                    WsAdapterMessage::RpcResponse {
+                        id,
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    }
+                }
+                other => panic!("unexpected frame {other:?}"),
+            };
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&response).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        state.store.get_session("dsh", "native").unwrap().unwrap(),
+        original
+    );
+    assert_eq!(state.latest_active_room_peer_session("room", "dsh"), None);
+    socket.close(None).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_dsh_ws_create_session_rejects_another_rooms_session() {
+    reject_foreign_session(ws_hub(), false).await;
+    reject_foreign_session(ws_hub(), true).await;
+}
+
+#[cfg(feature = "bundled-adapters")]
+#[tokio::test]
+async fn test_dsh_bundled_create_session_rejects_another_rooms_session() {
+    for streaming in [false, true] {
+        let state = HubState::new(FlockStore::open_in_memory().unwrap());
+        assert!(state.runtime_adapter(HarnessKind::DshDesktop).is_some());
+        reject_foreign_session(state, streaming).await;
+    }
+}
+
+#[cfg(not(feature = "bundled-adapters"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a local flock-adapter-dsh build in FLOCK_TEST_DSH_WORKER"]
+async fn test_dsh_plugin_create_session_rejects_streaming_session_in_another_room() {
+    use flock_assets::AssetPaths;
+    use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+    use std::{env, fs};
+
+    // The real worker uses its own SQLite connection. Only the Hub can see
+    // sessions whose first stream delta arrived before any persisted reply.
+    assert!(env::var_os("FLOCK_ADAPTER_PREFIX").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let package = home.join("adapters/node_modules/@flock-hub/adapter-dsh");
+    let bin = package
+        .join("bin")
+        .join(format!("{}-{}", env::consts::OS, env::consts::ARCH));
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        package.join("package.json"),
+        json!({"name":"@flock-hub/adapter-dsh","flockAdapter":flock_plugin::PROTOCOL,
+               "version":flock_plugin::VERSION})
+        .to_string(),
+    )
+    .unwrap();
+    fs::copy(
+        env::var_os("FLOCK_TEST_DSH_WORKER").unwrap(),
+        bin.join(format!("flock-adapter-dsh{}", env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    let mut paths = AssetPaths::for_sandbox(
+        home.into(),
+        home.into(),
+        home.join("dsh"),
+        home.join("gemini"),
+        home.join("repo"),
+    );
+    paths.installer.path_env = Some(String::new());
+    let state = HubState::with_all_options_and_assets(
+        FlockStore::open(home).unwrap(),
+        None,
+        Arc::new(SessionGraphEngine::new(SessionGraphConfig::isolated(
+            home.join("index.db"),
+        ))),
+        home.join("sg.json"),
+        Arc::new(flock_hub::state::LiveHarnessManager),
+        paths,
+    );
+    assert!(state.runtime_adapter(HarnessKind::DshDesktop).is_some());
+    reject_foreign_session(state, true).await;
 }
