@@ -355,7 +355,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               rooms={rooms}
               messages={history}
               messageRead={messageRead}
-              deliveries={deliveries}
+              roomHistory={model.roomHistory}
+              deliveries={model.roomDeliveries ?? deliveries}
               peers={peers}
               sessions={sessions}
               peerAvatars={peerAvatars}

@@ -22,7 +22,7 @@ import { useUpdates } from "../runtime/updates";
 import { initialSyncRun, reduceSyncRun } from "../features/sessiongraph/sync/model";
 import { useSyncPoll } from "../runtime/polling";
 import type {
-  ApprovalBlockedPayload, ChatMessage, DeliveryRecord, FederationStatusResponse,
+  ApprovalBlockedPayload, ChatMessage, RoomMessagePage, DeliveryRecord, FederationStatusResponse,
   CreateRoomRequest, CreateWorktreeRequest, GoalControlRequest, GoalDetail,
   CreateScheduleRequest, ScheduledTask, ScheduleRunRecord, UpdateScheduleRequest,
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
@@ -45,17 +45,39 @@ const DELIVERY_PROGRESS: Record<DeliveryRecord["status"], number> = {
   delivered: 3, failed: 3, cancelled: 3,
 };
 
-function mergeDeliverySnapshot(previous: DeliveryRecord[], snapshot: DeliveryRecord[]) {
-  const known = new Map(previous.map(row => [row.id, row]));
-  const merged = new Map<string, DeliveryRecord>();
-  // Keep snapshot membership and order, but take the newest version of each ID.
-  for (const row of snapshot) {
-    const current = merged.get(row.id) ?? known.get(row.id);
-    const stale = current && (current.updated_at > row.updated_at ||
-      (current.updated_at === row.updated_at && DELIVERY_PROGRESS[current.status] > DELIVERY_PROGRESS[row.status]));
-    merged.set(row.id, stale ? current : row);
-  }
-  return [...merged.values()];
+function newerDelivery(current: DeliveryRecord | undefined, row: DeliveryRecord) {
+  if (!current) return row;
+  if (!Number.isFinite(row.updated_at)) return current;
+  if (!Number.isFinite(current.updated_at)) return row;
+  if (current.updated_at !== row.updated_at) return current.updated_at > row.updated_at ? current : row;
+  if (current.attempts !== row.attempts) return current.attempts > row.attempts ? current : row;
+  return DELIVERY_PROGRESS[current.status] > DELIVERY_PROGRESS[row.status] ? current : row;
+}
+
+interface HistoryWindow {
+  first?: string;
+  last?: string;
+  hasOlder: boolean;
+  expanded: boolean;
+  legacyLimit?: 100 | 500;
+}
+
+type PageDirection = "latest" | "before" | "after";
+
+// SQLite breaks timestamp ties by insertion order. Splice at the confirmed
+// boundary, moving any WS copies into their authoritative page positions.
+function mergeRoomPage(previous: ChatMessage[], roomId: string, page: ChatMessage[],
+  direction: PageDirection, anchor?: string) {
+  const room = previous.filter(m => m.room_id === roomId);
+  const known = new Map(room.map(m => [m.id, m]));
+  const rows = new Map(page.map(m => [m.id, { ...known.get(m.id), ...m }]));
+  const overlap = direction === "latest" ? room.findIndex(m => rows.has(m.id)) : -1;
+  const index = room.findIndex(m => m.id === anchor);
+  const split = overlap >= 0 ? overlap : index < 0 ? 0 : index + (direction === "before" ? 0 : 1);
+  const keep = (m: ChatMessage) => !rows.has(m.id);
+  const merged = [...room.slice(0, split).filter(keep), ...rows.values(), ...room.slice(split).filter(keep)];
+  merged.sort((a, b) => a.created_at - b.created_at);
+  return [...previous.filter(m => m.room_id !== roomId), ...merged];
 }
 
 // Both a timeout and an explicit retirement must settle the caller, even
@@ -175,7 +197,13 @@ export function useDesktopController(scopeId: number) {
   }, []);
   const [roomStore] = useState(() => createRoomStore());
   useLayoutEffect(() => bindRoomStore(roomStore), [roomStore]);
-  const history = useRef<{ id: string; refresh: () => void; cancel: () => void } | null>(null);
+  const history = useRef<{
+    id: string; refresh: () => void; cancel: () => void; loadOlder: () => Promise<void>;
+  } | null>(null);
+  const windows = useRef(new Map<string, { bounds: HistoryWindow; confirmed: Set<string> }>());
+  const [pageState, setPageState] = useState<(HistoryWindow & {
+    roomId: string; loadingOlder: boolean; olderError?: Error;
+  }) | null>(null);
   const [historyVersion, renewHistory] = useReducer((version: number) => version + 1, 0);
   // Invalidate synchronously: React can batch both legs of A -> B -> A.
   const leaveRoom = useCallback(() => {
@@ -196,6 +224,36 @@ export function useDesktopController(scopeId: number) {
     async () => { throw new Error("No room selected"); }
   ));
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
+  // Queue tracks snapshot membership. Keep receipts for loaded history even
+  // when the global delivery window no longer contains those IDs.
+  const receipts = useRef(new Map<string, DeliveryRecord>());
+  const mergeDeliveries = useCallback((rows: DeliveryRecord[], snapshot: boolean) => {
+    const updates = new Map<string, DeliveryRecord>();
+    for (const row of rows) {
+      const latest = newerDelivery(receipts.current.get(row.id), row);
+      receipts.current.set(row.id, latest);
+      updates.set(row.id, latest);
+    }
+    setDeliveries(prev => {
+      if (snapshot) return [...updates.values()];
+      const existing = new Set(prev.map(row => row.id));
+      return [
+        ...[...updates.values()].filter(row => !existing.has(row.id)),
+        ...prev.map(d => updates.get(d.id) ?? d),
+      ];
+    });
+  }, []);
+  const roomDeliveries = useMemo(() => {
+    const ids = new Set(messages.filter(m => m.room_id === selectedRoomId).map(m => m.id));
+    return [...receipts.current.values()].filter(d => d.room_id === selectedRoomId && ids.has(d.message_id));
+  }, [deliveries, messages, selectedRoomId]);
+  useLayoutEffect(() => {
+    const loaded = new Set(messages.map(m => m.id));
+    const listed = new Set(deliveries.map(d => d.id));
+    for (const [id, row] of receipts.current) {
+      if (!listed.has(id) && !loaded.has(row.message_id)) receipts.current.delete(id);
+    }
+  }, [messages, deliveries]);
   const [goalSync] = useState(createGoalSync);
   const [goals, setGoals] = useState<GoalDetail[]>([]);
   const [schedules, setSchedules] = useState<ScheduledTask[]>([]);
@@ -230,6 +288,10 @@ export function useDesktopController(scopeId: number) {
       }
     }
     if (removed.size) {
+      for (const id of removed) windows.current.delete(id);
+      for (const [id, row] of receipts.current) {
+        if (removed.has(row.room_id)) receipts.current.delete(id);
+      }
       setMessages(prev => prev.filter(message => !removed.has(message.room_id)));
       setApprovalAlerts(prev => prev.filter(alert => !alert.room_id || !removed.has(alert.room_id)));
     }
@@ -584,7 +646,9 @@ export function useDesktopController(scopeId: number) {
           setIdleSleepMinutes(st.idle_sleep_minutes);
         }
         if (rms) replaceRooms(rms);
-        if (delivs && current("deliveries")) setDeliveries(prev => mergeDeliverySnapshot(prev, delivs));
+        // An intervening WS update invalidates list membership, not the
+        // per-ID evidence for other targets in that HTTP response.
+        if (delivs) mergeDeliveries(delivs, current("deliveries"));
         if (gls && current("goals")) setGoals(goalSync.snapshot(gls));
         if (pendingApprovals && current("approvals")) setApprovals(pendingApprovals);
         setOnline(true);
@@ -646,7 +710,7 @@ export function useDesktopController(scopeId: number) {
         }
       }
     },
-    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, refreshModules, goalSync]
+    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, refreshModules, goalSync, mergeDeliveries]
   );
 
   // An initial WS snapshot can retire the bootstrap poll before it supplied
@@ -670,58 +734,123 @@ export function useDesktopController(scopeId: number) {
   useLayoutEffect(() => {
     markRead("messages", false);
     if (!readingRoom || !selectedRoomId || scopeId !== getScopeId()) return;
+    const id = selectedRoomId;
     let active = true;
     let pending: AbortController | undefined;
-    const reads = createResourceStore(async (id) => {
-      if (!active || id !== selectedRoomId) throw new Error("Room selection changed");
-      pending = new AbortController();
-      const items = await readWithDeadline(pending, signal => api.listRoomMessages(id, undefined, { signal }));
+    let older: AbortController | undefined;
+    let olderError: Error | undefined;
+    const current = () => active && selectedRoomRef.current === id && scopeId === getScopeId();
+    const cache = windows.current.get(id) ?? {
+      bounds: { hasOlder: false, expanded: false }, confirmed: new Set<string>(),
+    };
+    windows.current.set(id, cache);
+    const { bounds, confirmed } = cache;
+    const publish = () => {
+      if (current()) setPageState({ ...bounds, roomId: id, loadingOlder: !!older, olderError });
+    };
+    publish();
+
+    function commit(page: RoomMessagePage, direction: PageDirection, limit: 100 | 500) {
+      const anchor = direction === "before" ? bounds.first : bounds.last;
+      const first = page[0]?.id;
+      const last = page.at(-1)?.id;
+      const next = direction === "before" ? first : last;
+      if (page.some(m => !m.id.trim() || m.room_id !== id) || (page.has_more && !next) ||
+          (direction !== "latest" && next && confirmed.has(next))) {
+        throw new Error("Invalid or repeated room history cursor");
+      }
+      if (page.length) {
+        for (const row of page) confirmed.add(row.id);
+        roomStore.reconcile(id, page);
+        setMessages(prev => mergeRoomPage(prev, id, page, direction, anchor));
+      }
+      // A short legacy poll can finish after the user expanded to 500.
+      if (limit === 100 && bounds.legacyLimit === 500 && page.has_more === undefined) return;
+      if (direction !== "after") {
+        bounds.first = first ?? bounds.first;
+        bounds.hasOlder = page.has_more ?? (limit === 100 && page.length >= limit);
+        bounds.legacyLimit = page.has_more === undefined ? limit : undefined;
+        bounds.expanded ||= direction === "before" || limit === 500;
+      }
+      if (direction !== "before") bounds.last = last ?? bounds.last;
+      publish();
+    }
+
+    const reads = createResourceStore(async (key) => {
+      if (!current() || key !== id) throw new Error("Room selection changed");
+      const items: ChatMessage[] = [];
+      do {
+        const tail = bounds.last;
+        const after = bounds.legacyLimit ? undefined : tail;
+        pending = new AbortController();
+        const limit = bounds.legacyLimit === 500 ? 500 : undefined;
+        const page = await readWithDeadline(pending, signal =>
+          api.listRoomMessages(id, limit, { signal, after_message_id: after }));
+        if (!current()) throw new Error("Room selection changed");
+        // A Hub downgrade can silently ignore cursor parameters.
+        const advancing = !!after && page.has_more !== undefined;
+        commit(page, advancing ? "after" : "latest", limit ?? 100);
+        items.push(...page);
+        if (!limit && page.has_more === undefined && page.length >= 100 && tail &&
+            !page.some(m => m.id === tail)) {
+          // Missing overlap on an old Hub. Keep this window even if the
+          // single bounded recovery read fails or still leaves a gap.
+          await loadOlder();
+        }
+        if (!advancing || !page.has_more) break;
+      } while (current());
+      roomStore.expireBefore(Date.now() - ROOM_STREAM_IDLE_MS);
       return { items };
     }, snapshot => snapshot.items.length === 0);
     setMessageReads(reads);
-    const accept = () => {
-      if (!active || selectedRoomRef.current !== selectedRoomId || scopeId !== getScopeId()) return;
-      const { status, data, refreshing } = reads.getSnapshot(selectedRoomId);
-      if (refreshing || status === "loading") return;
-      markRead("messages", status === "error");
-      if (status === "error" || !data) return;
-      roomStore.reconcile(selectedRoomId, data.items);
-      roomStore.expireBefore(Date.now() - ROOM_STREAM_IDLE_MS);
-      // A history page can lag pushes seen even before the read started.
-      // Keep missing IDs from this room, including pushes batched with this update.
-      const fetched = new Map(data.items.map((m) => [m.id, m]));
-      setMessages((prev) => [
-        ...prev.filter((m) => m.room_id !== selectedRoomId),
-        ...fetched.values(),
-        ...prev.filter((m) => m.room_id === selectedRoomId && !fetched.has(m.id)),
-      ]);
-    };
-    const unsubscribe = reads.subscribe(selectedRoomId, accept);
-    const refresh = () => { void reads.refresh(selectedRoomId); };
+    const unsubscribe = reads.subscribe(id, () => {
+      if (!current()) return;
+      const { status, refreshing } = reads.getSnapshot(id);
+      if (!refreshing && status !== "loading") markRead("messages", status === "error");
+    });
+    async function loadOlder() {
+      if (!current() || older || !bounds.hasOlder || !bounds.first) return;
+      const before = bounds.legacyLimit ? undefined : bounds.first;
+      older = new AbortController();
+      olderError = undefined;
+      publish();
+      try {
+        const page = await readWithDeadline(older, signal =>
+          api.listRoomMessages(id, before ? 100 : 500, { signal, before_message_id: before }));
+        if (!current()) return;
+        commit(page, before && page.has_more !== undefined ? "before" : "latest", before ? 100 : 500);
+      } catch (cause) {
+        olderError = cause instanceof Error ? cause : new Error(String(cause));
+      } finally {
+        older = undefined;
+        publish();
+      }
+    }
+    const refresh = () => { void reads.refresh(id); };
     const cancel = () => {
       if (!active) return;
       active = false;
       history.current = null;
       unsubscribe();
       pending?.abort();
+      older?.abort();
       reads.dispose();
     };
-    history.current = { id: selectedRoomId, refresh, cancel };
+    history.current = { id, refresh, cancel, loadOlder };
     const detach = subscribeScope(cancel);
     refresh();
     return () => { detach(); cancel(); };
   }, [readingRoom, selectedRoomId, historyVersion, scopeId, roomStore, markRead]);
 
+  const loadOlder = useCallback(async () => {
+    if (history.current?.id === selectedRoomId) await history.current.loadOlder();
+  }, [selectedRoomId]);
+  const roomHistory = readingRoom && pageState?.roomId === selectedRoomId
+    ? { ...pageState, loadOlder } : undefined;
+
   function applyDelivery(delivery: DeliveryRecord) {
     revision.current.deliveries++;
-    setDeliveries(prev => {
-      const idx = prev.findIndex(d => d.id === delivery.id);
-      if (idx === -1) return [delivery, ...prev];
-      if (prev[idx].updated_at > delivery.updated_at) return prev;
-      const next = [...prev];
-      next[idx] = delivery;
-      return next;
-    });
+    mergeDeliveries([delivery], false);
   }
 
   // A control response and its WS echo can arrive in either order.
@@ -789,7 +918,7 @@ export function useDesktopController(scopeId: number) {
         setSessions(snap.sessions);
         replaceRooms(snap.rooms);
         setRoomRead({ status: snap.rooms.length ? "ready" : "empty", refreshing: false, error: null });
-        setDeliveries(prev => mergeDeliverySnapshot(prev, snap.deliveries));
+        mergeDeliveries(snap.deliveries, true);
         if (snap.schedules) {
           rev.schedules++;
           scheduleRequest.current?.controller.abort();
@@ -1462,7 +1591,7 @@ export function useDesktopController(scopeId: number) {
     handleInstallModule, handleUpdateModule, handleUninstallModule, handleToggleModuleEnabled,
     peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
-    roomRead: { ...roomRead, retry: refreshAll }, messageReads,
+    roomRead: { ...roomRead, retry: refreshAll }, messageReads, roomHistory, roomDeliveries,
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
     handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,

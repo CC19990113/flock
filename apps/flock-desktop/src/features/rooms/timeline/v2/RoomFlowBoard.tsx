@@ -38,11 +38,14 @@ import {
   type RoomFlowGraph,
 } from "./flowGraph";
 import type { TimelineV2Labels } from "./labels";
+import type { ChatMessage } from "@/types";
+import { requestStage } from "./roomCoord";
 import { resolveAvatarUrl } from "./sender";
 import { formatCompactTokens } from "./tokenUsage";
 
 export interface RoomFlowBoardProps {
   graph: RoomFlowGraph;
+  messagesById?: ReadonlyMap<string, ChatMessage>;
   peerAvatars?: Record<string, string>;
   locale: string;
   labels: TimelineV2Labels;
@@ -103,6 +106,7 @@ const STATUS_ICON_CLASS: Record<FlowNodeStatus, string> = {
 
 export function RoomFlowBoard({
   graph,
+  messagesById,
   peerAvatars,
   locale,
   labels,
@@ -528,6 +532,11 @@ export function RoomFlowBoard({
                 const formattedTime =
                   node.timestamp > 0 ? formatTimestamp(node.timestamp, locale) : "";
                 const statusText = statusLabel(node.status);
+                // A node can contain several turns. Label only its jump target.
+                const message = node.messageId && node.kind !== "delivery" && !node.hasStreaming
+                  ? messagesById?.get(node.messageId) : undefined;
+                const stage = message && requestStage(message);
+                const stageText = stage && labels.direction.stage[stage];
                 const first = idx === 0;
                 const displayName = node.sender.peer?.display_name?.trim() || node.sender.label;
                 const handle = displayName === node.sender.label ? "" : node.sender.label;
@@ -545,6 +554,7 @@ export function RoomFlowBoard({
                     : "",
                   turnCount,
                   statusText,
+                  stageText,
                   node.snippet,
                   labels.board.jumpHint,
                 ]
@@ -560,6 +570,7 @@ export function RoomFlowBoard({
                     data-message-ids={node.messageIds.join(",")}
                     data-turn-count={node.turnCount}
                     data-status={node.status}
+                    data-request-stage={stage}
                     data-streaming={node.hasStreaming ? "true" : undefined}
                     data-node-index={idx}
                     ref={(el) => {
@@ -641,6 +652,7 @@ export function RoomFlowBoard({
                     </span>
 
                     <span className="mt-2 line-clamp-2 min-w-0 break-words text-[13px] leading-[1.35] text-foreground/85">
+                      {stageText && <span className="text-xs text-muted-foreground">{stageText} · </span>}
                       {node.snippet || node.model || "…"}
                     </span>
 

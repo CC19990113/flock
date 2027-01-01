@@ -18,7 +18,6 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "@heroui/react";
-import { api } from "@/api";
 import {
   Conversation,
   ConversationContent,
@@ -50,7 +49,6 @@ import {
   type RoomApproval,
 } from "../../approvals";
 import { useRoomItems, type RoomStore } from "../../stream/view";
-import { resolveHit } from "../model";
 import { groupDeliveries, type DeliveryActions } from "../view/DeliveryGroup";
 import { useReadingPosition } from "../view/reading";
 import { openSession } from "../view/session";
@@ -69,6 +67,14 @@ export interface TimelineV2Props {
   rooms?: Room[];
   messages: ChatMessage[];
   messageRead?: ReadStatus;
+  roomHistory?: {
+    hasOlder: boolean;
+    expanded: boolean;
+    legacyLimit?: 100 | 500;
+    loadingOlder: boolean;
+    olderError?: Error;
+    loadOlder: () => Promise<void>;
+  };
   deliveries: DeliveryRecord[];
   peers: PeerStatusSummary[];
   sessions: SessionRef[];
@@ -98,6 +104,7 @@ export function TimelineV2({
   rooms,
   messages,
   messageRead,
+  roomHistory,
   deliveries,
   peers,
   sessions,
@@ -122,11 +129,8 @@ export function TimelineV2({
   const labels = getTimelineV2Labels(resolvedLocale);
   const canInteract = online && !sleeping;
 
-  const [expanded, setExpanded] = useState<ChatMessage[] | null>(null);
-  const [failedRead, setFailedRead] = useState<{
-    target?: string;
-    error: Error;
-  } | null>(null);
+  const expanded = !!roomHistory?.expanded;
+  const prependAnchor = useRef<{ row: HTMLElement; top: number } | null>(null);
   const [localHighlight, setLocalHighlight] = useState<string | null>(null);
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
@@ -138,7 +142,7 @@ export function TimelineV2({
     null,
   );
   const allExpanded = expandSignal?.expanded ?? false;
-  const scroll = useReadingPosition(roomId, expanded !== null);
+  const scroll = useReadingPosition(roomId, expanded);
   const { restore, jump } = scroll;
   const stopStickRef = useRef<(() => void) | null>(null);
 
@@ -154,14 +158,7 @@ export function TimelineV2({
     hit?.message.room_id === roomId && hit.message.id === routeTarget
       ? hit
       : null;
-  const failure =
-    failedRead && failedRead.target === routeTarget ? failedRead.error : null;
-
-  const history = useMemo(
-    () => (expanded ? [...expanded, ...messages] : messages),
-    [expanded, messages],
-  );
-  const items = useRoomItems(store, roomId, history);
+  const items = useRoomItems(store, roomId, messages);
 
   const messagesById = useMemo(() => {
     const byId = new Map<string, ChatMessage>();
@@ -188,7 +185,7 @@ export function TimelineV2({
     [roomId, deliveries],
   );
   const roomDeliveries = useMemo(
-    () => deliveries.filter((d) => !d.room_id || d.room_id === roomId),
+    () => deliveries.filter((d) => d.room_id === roomId),
     [deliveries, roomId],
   );
   const flowGraph = useMemo(
@@ -197,70 +194,52 @@ export function TimelineV2({
     [items, roomDeliveries, peers, labels, t.rooms.humanSender],
   );
 
-  // Track new messages arriving while reader is scrolled up
-  const prevCountRef = useRef(items.length);
+  // Count appends only. Loading an older page does not create unread messages.
+  const previousTail = useRef(items.at(-1)?.key);
   useEffect(() => {
-    const prev = prevCountRef.current;
-    prevCountRef.current = items.length;
-    if (!scroll.reading) {
-      setNewMessageCount(0);
-    } else if (items.length > prev) {
-      setNewMessageCount((count) => count + (items.length - prev));
+    const tail = previousTail.current;
+    previousTail.current = items.at(-1)?.key;
+    if (!scroll.reading) setNewMessageCount(0);
+    else if (tail && tail !== previousTail.current) {
+      const index = items.findIndex(item => item.key === tail);
+      if (index >= 0) setNewMessageCount(count => count + items.length - index - 1);
     }
-  }, [items.length, scroll.reading]);
+  }, [items, scroll.reading]);
 
-  const selected =
-    routeTarget &&
-    items.find(
-      (item) => item.kind === "message" && item.message.id === routeTarget,
-    );
-  const selectedKey = selected ? selected.key : undefined;
-  const resolution =
-    match &&
-    resolveHit(match, {
-      roomId,
-      messages: history,
-      limit: expanded ? 500 : 100,
-      error: failure,
-    });
+  const selectedKey = routeTarget && itemKeyByMessageId.get(routeTarget);
+  const selected = !!selectedKey;
   const loading = messageRead?.status === "loading";
-  const needHistory =
-    !expanded &&
-    !selected &&
-    !loading &&
-    Boolean(roomId) &&
-    (routeTarget
-      ? !resolution ||
-        resolution.kind === "expand" ||
-        resolution.kind === "error"
-      : Boolean(scroll.saved?.expanded));
+  const savedKey = scroll.saved?.row?.id;
+  const needHistory = !!roomHistory?.hasOlder && !loading && (routeTarget
+    ? !selected : !!scroll.saved?.expanded && !!savedKey && !items.some(item => item.key === savedKey));
+  const readError = messageRead?.status === "error" ? messageRead.error : null;
+  const error = roomHistory?.olderError || readError;
+  const standalone = !selected && !loading && !needHistory && !error ? match : null;
 
   useEffect(() => {
-    if (!needHistory || failure || !canInteract) return;
-    let active = true;
-    void api
-      .listRoomMessages(roomId, 500)
-      .then((rows) => {
-        if (!active) return;
-        store.reconcile(roomId, rows);
-        setExpanded(rows);
-      })
-      .catch((cause) => {
-        if (active) {
-          setFailedRead({
-            target: routeTarget,
-            error: cause instanceof Error ? cause : new Error(String(cause)),
-          });
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [roomId, store, needHistory, failure, canInteract, routeTarget]);
+    if (needHistory && !error && canInteract && roomHistory && !roomHistory.loadingOlder) {
+      void roomHistory.loadOlder();
+    }
+  }, [needHistory, error, canInteract, roomHistory]);
+
+  function prepend() {
+    if (!canInteract || !roomHistory?.hasOlder || roomHistory.loadingOlder) return;
+    stopStickRef.current?.();
+    const row = scroll.list.current?.querySelector<HTMLElement>("[data-row-key]");
+    if (row) prependAnchor.current = { row, top: row.getBoundingClientRect().top };
+    void roomHistory.loadOlder();
+  }
 
   const locatedRef = useRef<RouteTarget | null>(null);
   useLayoutEffect(() => {
-    if (selectedKey && locatedRef.current !== route) {
+    if (prependAnchor.current && !roomHistory?.loadingOlder) {
+      const { row, top } = prependAnchor.current;
+      prependAnchor.current = null;
+      if (row.isConnected && scroll.panel.current) {
+        scroll.panel.current.scrollTop += row.getBoundingClientRect().top - top;
+        scroll.remember();
+      }
+    } else if (selectedKey && locatedRef.current !== route) {
       locatedRef.current = route;
       stopStickRef.current?.();
       jump(selectedKey, Boolean(expanded));
@@ -268,7 +247,7 @@ export function TimelineV2({
       stopStickRef.current?.();
       restore();
     }
-  }, [route, selectedKey, expanded, jump, restore, items, scroll.reading]);
+  }, [route, selectedKey, expanded, jump, restore, items, scroll.reading, roomHistory?.loadingOlder]);
 
   useEffect(() => {
     if (routeTarget) {
@@ -375,10 +354,6 @@ export function TimelineV2({
     [peers, sessions, t.rooms, labels.copyFailed],
   );
 
-  const readError = messageRead?.status === "error" ? messageRead.error : null;
-  const error = (needHistory && failure) || readError;
-  const standalone =
-    !selected && resolution?.kind === "standalone" ? resolution.hit : null;
   const allRooms = rooms ?? [room];
 
   const hasNonHumanItems = useMemo(
@@ -476,6 +451,12 @@ export function TimelineV2({
         </div>
       )}
 
+      {roomHistory?.legacyLimit && (
+        <div data-history-limit={roomHistory.legacyLimit} className="px-4 py-1 text-center text-xs text-muted-foreground">
+          {labels.historyRange.replace("{limit}", String(roomHistory.legacyLimit))}
+        </div>
+      )}
+
       {/* Main pane: default Flow Board OR full Chat Conversation */}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {hasBanner && (
@@ -492,7 +473,7 @@ export function TimelineV2({
                     variant="outline"
                     isDisabled={!canInteract}
                     onPress={() => {
-                      if (failure && needHistory) setFailedRead(null);
+                      if (roomHistory?.olderError) void roomHistory.loadOlder();
                       else void messageRead?.retry();
                     }}
                     className="h-6 px-2 text-[11px]"
@@ -513,7 +494,7 @@ export function TimelineV2({
                       ? canInteract
                         ? labels.loading
                         : labels.offline
-                      : routeTarget && !selected && expanded
+                      : routeTarget && !selected
                         ? labels.missing
                         : selected
                           ? labels.located
@@ -541,6 +522,7 @@ export function TimelineV2({
         {viewMode === "board" ? (
           <RoomFlowBoard
             graph={flowGraph}
+            messagesById={messagesById}
             peerAvatars={peerAvatars}
             locale={resolvedLocale}
             labels={labels}
@@ -574,6 +556,12 @@ export function TimelineV2({
                 scrollClassName="px-4"
                 className="max-w-[800px] gap-3.5 px-0 pb-12 pt-11"
               >
+                {roomHistory?.hasOlder && (
+                  <button type="button" className="mx-auto text-xs text-primary hover:underline"
+                    disabled={!canInteract || roomHistory.loadingOlder} onClick={prepend}>
+                    {roomHistory.loadingOlder ? labels.loading : labels.older}
+                  </button>
+                )}
                 {items.map((item, index) => {
                   const currentTs =
                     item.kind === "message"
@@ -683,7 +671,12 @@ export function TimelineV2({
                 ariaLabel={labels.messages}
                 reading={scroll.reading}
                 itemCount={items.length}
-                onScroll={scroll.onScroll}
+                onScroll={() => {
+                  scroll.onScroll();
+                  const panel = scroll.panel.current;
+                  if (panel && panel.scrollTop <= 1 && panel.scrollHeight > panel.clientHeight &&
+                      !error && !loading && !needHistory) prepend();
+                }}
                 onRemember={scroll.remember}
                 stopStickRef={stopStickRef}
               />

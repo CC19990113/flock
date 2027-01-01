@@ -8,12 +8,15 @@ import { PreferencesProvider } from "../../../src/PreferencesContext";
 import { DesktopProvider } from "../../../src/runtime";
 import { getScopeId, resetScope } from "../../../src/runtime/scope";
 import type { ChatMessage, DeliveryRecord, WsUiEvent } from "../../../src/types";
-import { federation, message, room, status } from "../shared/data";
+import { federation, message, peer, room, status } from "../shared/data";
 import { keyboardHost } from "../shared/keyboardHost";
 
 vi.mock("../../../src/runtime/notifications", () => ({ useNotifications: () => ({}) }));
 vi.mock("../../../src/runtime/updates", () => ({ useUpdates: () => ({}) }));
 vi.mock("../../../src/app/SettingsCenter", () => ({ useSettingsCenter: () => ({ openSettings: vi.fn() }) }));
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 const { api } = backend;
 const other = { ...room, id: "room-b", title: "Room B" };
@@ -55,11 +58,12 @@ afterEach(async () => {
   await act(async () => { resetScope(); });
   vi.useRealTimers();
   for (const key of writes) expect(vi.mocked(api[key]).mock.calls.length, key).toBe(0);
-  expect(vi.mocked(fetch).mock.calls.length, "unmocked HTTP calls").toBe(0);
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).pathname), "unmocked HTTP calls").toEqual([]);
 });
 
 async function mount(firstHistory: Promise<ChatMessage[]> = Promise.resolve([request])) {
   vi.useFakeTimers();
+  invoke.mockReset();
   const ui = await keyboardHost();
   // React Aria checks the window's element types. The board treats zero size as unmeasured.
   Object.assign(window, { HTMLElement: ui.container.constructor });
@@ -126,7 +130,9 @@ async function mount(firstHistory: Promise<ChatMessage[]> = Promise.resolve([req
       board: nodes().map(node => node.getAttribute("data-status")).sort(),
     };
   }
-  return { get model() { return model; }, sockets, first, read, list, select, deliveryState, visibleIds };
+  const orderedIds = () => nodes().flatMap(node => node.getAttribute("data-message-ids")?.split(",") ?? [])
+    .filter(Boolean);
+  return { get model() { return model; }, ui, sockets, first, read, list, select, deliveryState, visibleIds, orderedIds };
 }
 
 it.each(["HTTP first", "WS first"])("RC-14 merges one history page and duplicate pushes once (%s)", async order => {
@@ -245,4 +251,229 @@ it.each(["current", "stale"])("RC-14 keeps the latest delivery across a %s recon
   await act(async () => recovery.resolve([queued]));
   expect(app.deliveryState()).toEqual(atSnapshot);
   expect(atSnapshot).toEqual(completed);
+});
+
+const page = (messages: ChatMessage[], has_more: boolean) => Object.assign([...messages], { has_more });
+
+it("keeps the Hub's tied order across older pages, a reconnect gap and a concurrent duplicate push", async () => {
+  const rows = Array.from({ length: 506 }, (_, i) => ({ ...request, id: String(999 - i) }));
+  const app = await mount(Promise.resolve(page(rows.slice(2, 5), true)));
+  expect(app.orderedIds()).toEqual(["997", "996", "995"]);
+  app.read.mockResolvedValueOnce(page(rows.slice(0, 2), false));
+  await act(async () => { await app.model.roomHistory?.loadOlder(); });
+  expect(app.read.mock.calls[1][2]?.before_message_id).toBe("997");
+  expect(app.orderedIds()).toEqual(rows.slice(0, 5).map(m => m.id));
+
+  await app.first.frame({ type: "message_created", payload: rows[505] });
+  const delayed = Promise.withResolvers<ChatMessage[]>();
+  app.read.mockReturnValueOnce(delayed.promise);
+  for (let i = 105; i < rows.length; i += 100) {
+    app.read.mockResolvedValueOnce(page(rows.slice(i, i + 100), i + 100 < rows.length));
+  }
+  await app.first.snapshot([queued]);
+  await app.first.frame({ type: "message_created", payload: rows[105] });
+  await act(async () => delayed.resolve(page(rows.slice(5, 105), true)));
+  expect(app.read.mock.calls.slice(2).map(args => args[2]?.after_message_id))
+    .toEqual([4, 104, 204, 304, 404, 504].map(i => rows[i].id));
+  expect(app.model.messages.map(m => m.id)).toEqual(rows.map(m => m.id));
+  expect(app.orderedIds()).toEqual(rows.map(m => m.id));
+});
+
+it("aborts an older page on a room change, even if transport resolves afterwards", async () => {
+  const app = await mount(Promise.resolve(page([request], true)));
+  const delayed = Promise.withResolvers<ChatMessage[]>();
+  app.read.mockReturnValueOnce(delayed.promise);
+  await act(async () => { void app.model.roomHistory?.loadOlder(); });
+  await app.select(other.id);
+  expect(app.read.mock.calls[1][2]?.signal?.aborted).toBe(true);
+  await act(async () => delayed.resolve(page([incoming], false)));
+  expect(app.visibleIds()).toEqual([inB.id]);
+  expect(app.model.messages).not.toContainEqual(incoming);
+});
+
+it("stops a looping cursor, keeps committed pages and retries the last confirmed anchor", async () => {
+  const app = await mount(Promise.resolve(page([request], false)));
+  app.read.mockResolvedValueOnce(page([incoming], true)).mockResolvedValueOnce(page([incoming], true));
+  await app.first.snapshot([queued]);
+  expect(app.model.failedReads).toContain("messages");
+  expect(app.orderedIds()).toEqual([request.id, incoming.id]);
+  app.read.mockResolvedValueOnce(page([], false));
+  await act(async () => app.model.refreshAll());
+  expect(app.read.mock.calls.at(-1)?.[2]?.after_message_id).toBe(incoming.id);
+  expect(app.model.failedReads).not.toContain("messages");
+});
+
+it("uses a single bounded expansion on a legacy Hub", async () => {
+  const rows = Array.from({ length: 500 }, (_, i) => ({ ...request, id: String(i) }));
+  const app = await mount(Promise.resolve(rows.slice(-100)));
+  app.read.mockResolvedValueOnce(rows);
+  await act(async () => { await app.model.roomHistory?.loadOlder(); });
+  expect(app.read.mock.calls.map(args => args[1])).toEqual([undefined, 500]);
+  expect(app.model.roomHistory).toMatchObject({ hasOlder: false, legacyLimit: 500 });
+  expect(app.orderedIds()).toEqual(rows.map(m => m.id));
+});
+
+it("keeps a terminal receipt through tied events and a truncated list but honors a real retry", async () => {
+  const app = await mount();
+  await completeDelivery(app);
+  const replay = { ...queued, updated_at: delivered.updated_at, attempts: delivered.attempts };
+  await app.first.frame({ type: "delivery_updated", payload: replay });
+  expect(app.model.deliveries).toEqual([delivered]);
+  await app.first.snapshot([]);
+  expect(app.model.deliveries).toEqual([]);
+  expect(app.deliveryState().board).toEqual(["completed", "sent"]);
+  await app.first.snapshot([replay]);
+  expect(app.deliveryState().board).toEqual(["completed", "sent"]);
+  await app.first.frame({ type: "delivery_updated", payload: { ...queued, updated_at: delivered.updated_at + 1 } });
+  expect(app.deliveryState().board).toContain("delivering");
+});
+
+async function openChat(app: Mounted) {
+  Object.assign(app.ui.container.querySelector("[data-timeline-v2]")!.style, { removeProperty: vi.fn() });
+  const chat = app.ui.nodes("button").find(b => b.getAttribute("data-view-mode") === "chat")!;
+  await app.ui.fire(chat, "click");
+}
+
+it("shows explicit RC-07 direction, separate receipts and unknown legacy values in chat without consuming", async () => {
+  const directed = {
+    ...request, actor: "author", targets: ["reviewer", "writer"], expected_reply_to: "lead",
+    requires_action_for: [], action_required: false,
+  };
+  const app = await mount(Promise.resolve([directed, { ...incoming, content: "@writer" }]));
+  app.read.mockResolvedValueOnce([directed, { ...incoming, content: "@writer" }]);
+  await app.first.snapshot([delivered, { ...delivered, id: "second", target_peer: "writer", status: "failed" }]);
+  await openChat(app);
+  const panels = app.ui.container.querySelectorAll("[data-room-direction]");
+  expect(panels).toHaveLength(2);
+  expect(panels[0].textContent).toContain("author");
+  expect(panels[0].textContent).toContain("lead");
+  expect(panels[0].getAttribute("data-action-required")).toBe("false");
+  expect(panels[0].getAttribute("data-request-stage")).toBe("unknown");
+  expect(panels[0].querySelectorAll("[data-target-status]").map(n => n.getAttribute("data-target-status")))
+    .toEqual(["delivered", "failed"]);
+  expect(panels[1].getAttribute("data-action-required")).toBe("unknown");
+  expect(panels[1].textContent).not.toContain("writer");
+});
+
+it("offers bounded history in chat and loads the older page on the scroll surface", async () => {
+  const app = await mount(Promise.resolve(page([incoming], true)));
+  app.read.mockResolvedValueOnce(page([request], false));
+  await openChat(app);
+  const viewport = app.ui.container.querySelector("[data-room-timeline]")!;
+  // keyboardHost uses arrays instead of a browser's HTMLCollection.
+  for (const el of viewport.all()) Object.assign(el.children, { item: (i: number) => el.children[i] ?? null });
+  const anchor = viewport.querySelector("[data-message-id]")!;
+  vi.spyOn(anchor, "getBoundingClientRect").mockImplementation(() => ({
+    height: 80, top: viewport.querySelectorAll("[data-message-id]").indexOf(anchor) * 80,
+  }));
+  Object.assign(viewport, { scrollTop: 0, clientHeight: 200, scrollHeight: 600 });
+  await act(async () => { viewport.dispatchEvent(new Event("scroll")); });
+  expect(app.read.mock.calls[1]?.[2]?.before_message_id).toBe(incoming.id);
+  expect(viewport.scrollTop).toBe(80);
+  expect(app.ui.container.querySelectorAll("[data-message-id]").map(n => n.getAttribute("data-message-id")))
+    .toEqual([request.id, incoming.id]);
+});
+
+it("only labels request stages backed by explicit request and turn identity", async () => {
+  const stages = ["pending_answer", "pending_summary", "delivered"] as const;
+  const rows = stages.map((request_status, i) => ({
+    ...request, id: "stage-" + i, request_id: "req-" + i, turn_id: "turn-" + i, request_status,
+  }));
+  const malformed = { ...incoming, actor: {}, targets: [42], action_required: "false",
+    request_status: "delivered", reply_to: request.id } as unknown as ChatMessage;
+  const app = await mount(Promise.resolve([...rows, malformed]));
+  expect(app.ui.container.querySelector("[data-flow-node-id]")?.getAttribute("data-request-stage"))
+    .toBe("unknown");
+  await openChat(app);
+  const panels = app.ui.container.querySelectorAll("[data-room-direction]");
+  expect(panels.map(p => p.getAttribute("data-request-stage"))).toEqual([...stages, "unknown"]);
+  expect(panels[3].getAttribute("data-action-required")).toBe("unknown");
+  expect(panels[3].textContent).not.toContain("42");
+});
+
+it("never reshuffles confirmed ties during a pending stream handoff", async () => {
+  const confirmed = ["z", "b", "a"].map(id => ({ ...request, id }));
+  const app = await mount(Promise.resolve(page(confirmed, false)));
+  const { orderedRoomMessages } = await import("../../../src/features/rooms/stream/view");
+  const pending = { ...incoming, id: "aa" };
+  expect(orderedRoomMessages(room.id, app.model.messages, [pending]).map(m => m.id)).toEqual(["z", "b", "a", "aa"]);
+  expect(orderedRoomMessages(room.id, confirmed, [confirmed[1]])).toEqual(confirmed);
+});
+
+it("rejects a cyclic older page and resumes from the same cursor after retry", async () => {
+  const middle = { ...request, id: "middle" };
+  const app = await mount(Promise.resolve(page([incoming], true)));
+  app.read.mockResolvedValueOnce(page([middle], true))
+    .mockResolvedValueOnce(page([incoming], true)).mockResolvedValueOnce(page([request], false));
+  await act(async () => { await app.model.roomHistory?.loadOlder(); });
+  await act(async () => { await app.model.roomHistory?.loadOlder(); });
+  expect(app.model.roomHistory?.olderError).toBeInstanceOf(Error);
+  expect(app.orderedIds()).toEqual([middle.id, incoming.id]);
+  await act(async () => { await app.model.roomHistory?.loadOlder(); });
+  expect(app.read.mock.calls.at(-1)?.[2]?.before_message_id).toBe(middle.id);
+  expect(app.orderedIds()).toEqual([request.id, middle.id, incoming.id]);
+});
+
+it("keeps an expanded legacy window if a slower short poll completes afterwards", async () => {
+  const rows = Array.from({ length: 500 }, (_, i) => ({ ...request, id: "row-" + i }));
+  const app = await mount(Promise.resolve(rows.slice(-100)));
+  const delayed = Promise.withResolvers<ChatMessage[]>();
+  app.read.mockReturnValueOnce(delayed.promise).mockResolvedValueOnce(rows);
+  await act(async () => { void app.model.refreshAll(); });
+  await act(async () => { await app.model.roomHistory?.loadOlder(); });
+  await act(async () => delayed.resolve(rows.slice(-100)));
+  expect(app.model.roomHistory).toMatchObject({ hasOlder: false, legacyLimit: 500 });
+  expect(app.ui.container.querySelector("[data-history-limit]")?.textContent).toContain("500");
+  expect(app.orderedIds()).toEqual(rows.map(m => m.id));
+});
+
+it("widens a legacy reconnect once when the previous tail fell outside the latest 100", async () => {
+  const app = await mount();
+  const missed = Array.from({ length: 125 }, (_, i) => ({ ...request, id: "missed-" + i }));
+  app.read.mockResolvedValueOnce(missed.slice(-100)).mockResolvedValueOnce([request, ...missed]);
+  await app.first.snapshot([queued]);
+  expect(app.read.mock.calls.map(call => call[1])).toEqual([undefined, undefined, 500]);
+  expect(app.orderedIds()).toEqual([request, ...missed].map(m => m.id));
+});
+
+it("keeps a second target from a slow list when WS advanced another target", async () => {
+  const app = await mount();
+  const slow = Promise.withResolvers<DeliveryRecord[]>();
+  app.list.mockReturnValueOnce(slow.promise);
+  let refreshing!: Promise<void>;
+  await act(async () => { refreshing = app.model.refreshAll(); });
+  await completeDelivery(app);
+  const second = { ...queued, id: "other-delivery", target_peer: "writer", status: "failed" as const };
+  await act(async () => {
+    slow.resolve([queued, second]);
+    await refreshing;
+  });
+  expect(app.model.roomDeliveries).toHaveLength(2);
+  expect(app.model.roomDeliveries).toEqual(expect.arrayContaining([delivered, second]));
+  expect(app.deliveryState().board).toContain("failed");
+});
+
+it("only invokes the bound native session after an explicit message action", async () => {
+  const session = { peer_id: peer.id, session_id: "bound", run_state: "idle" as const, updated_at: 1 };
+  const app = await mount(Promise.resolve([
+    { ...message, from_session: session.session_id }, { ...message, id: "unbound" },
+  ]));
+  invoke.mockResolvedValue({ mode: "terminal_session", target: "Terminal" });
+  vi.spyOn(api, "getPeerModels").mockRejectedValue(new Error("No models available"));
+  await app.first.frame({ type: "peer_updated", payload: peer });
+  await app.first.frame({ type: "session_updated", payload: session });
+  await openChat(app);
+  for (const toggle of app.ui.container.querySelectorAll("[data-ai-card-toggle]")) {
+    await app.ui.fire(toggle, "click");
+  }
+  const buttons = app.ui.nodes("button").filter(b => ["Open in app", "打开原端"].includes(b.getAttribute("aria-label")!));
+  expect(buttons).toHaveLength(1);
+  expect(invoke.mock.calls.some(([command]) => command === "open_in_harness")).toBe(false);
+  invoke.mockClear();
+  const click = Object.assign(new Event("click", { bubbles: true, cancelable: true }), { detail: 0, button: 0 });
+  Object.defineProperty(click, "target", { value: buttons[0] });
+  await act(async () => { app.ui.container.dispatchEvent(click); });
+  expect(invoke.mock.calls).toEqual([["open_in_harness", {
+    harnessKind: peer.harness_kind, sessionId: session.session_id, workspacePath: null, dispatchPreference: null,
+  }]]);
 });
