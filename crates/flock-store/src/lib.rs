@@ -33,6 +33,11 @@ const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id
 const MESSAGE_COLUMNS: &str = "id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at, token_usage_json";
 const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason, model";
+// Local delivery phases. Keep the wire status and existing databases compatible.
+pub const LOCAL_PULL_PENDING: &str = "local_pull_pending";
+pub const LOCAL_PULL_TAKEN: &str = "local_pull_taken";
+pub const AWAITING_DISPATCH_START: &str = "awaiting_dispatch_start";
+
 const DEPRECATED_PEER_IDS: [&str; 15] = [
     "workbuddy",
     "workbuddy_ai",
@@ -2541,6 +2546,119 @@ impl FlockStore {
         Ok(rows)
     }
 
+    /// A wakeup can be lost or the daemon restarted before the first poll.
+    pub fn pending_local_pull(&self, peer: &str) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS} FROM deliveries
+             WHERE status = ?1 AND target_peer = ?2 AND wait_reason = ?3
+             ORDER BY created_at, rowid"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    serde_json::to_string(&DeliveryStatus::Queued)?,
+                    peer,
+                    LOCAL_PULL_PENDING,
+                ],
+                row_to_delivery,
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// Publish a transition only if its snapshot still owns this attempt.
+    /// New work also checks the kill switch in the write itself. A receipt for
+    /// an already started attempt is still allowed while paused.
+    pub fn update_delivery_if_current(
+        &self,
+        expected: &DeliveryRecord,
+        next: &DeliveryRecord,
+        require_unpaused: bool,
+    ) -> Result<Option<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        Self::update_current_on(&conn, expected, next, require_unpaused)
+    }
+
+    /// Either the prepared prompt still describes every reserved item, or
+    /// roll back the entire start and let the caller rebuild the prompt.
+    pub fn start_reserved_deliveries(
+        &self,
+        reserved: &[DeliveryRecord],
+    ) -> Result<Option<Vec<DeliveryRecord>>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut started = Vec::with_capacity(reserved.len());
+        for d in reserved {
+            if d.status != DeliveryStatus::Dispatched
+                || d.wait_reason.as_deref() != Some(AWAITING_DISPATCH_START)
+            {
+                return Ok(None);
+            }
+            let next = DeliveryRecord {
+                attempts: d.attempts + 1,
+                wait_reason: None,
+                ..d.clone()
+            };
+            let Some(row) = Self::update_current_on(&tx, d, &next, true)? else {
+                return Ok(None);
+            };
+            started.push(row);
+        }
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(started))
+    }
+
+    fn update_current_on(
+        conn: &Connection,
+        expected: &DeliveryRecord,
+        next: &DeliveryRecord,
+        require_unpaused: bool,
+    ) -> Result<Option<DeliveryRecord>> {
+        let sql = format!(
+            "UPDATE deliveries
+             SET status = ?7, attempts = ?8, target_session = ?9, wait_reason = ?10,
+                 last_error = ?11, debounce_until = ?12, next_retry_at = ?13,
+                 delivered_at = ?14, updated_at = MAX(updated_at + 1, ?15)
+             WHERE id = ?1 AND status = ?2 AND attempts = ?3 AND updated_at = ?4
+               AND target_session IS ?5 AND wait_reason IS ?6
+               AND (NOT ?16 OR NOT EXISTS (
+                    SELECT 1 FROM meta WHERE key = 'global_paused' AND value IN ('1','true')))
+             RETURNING {DELIVERY_COLUMNS}"
+        );
+        conn.query_row(
+            &sql,
+            params![
+                expected.id,
+                serde_json::to_string(&expected.status)?,
+                expected.attempts,
+                expected.updated_at,
+                expected.target_session,
+                expected.wait_reason,
+                serde_json::to_string(&next.status)?,
+                next.attempts,
+                next.target_session,
+                next.wait_reason,
+                next.last_error,
+                next.debounce_until,
+                next.next_retry_at,
+                next.delivered_at,
+                now_unix_ms(),
+                require_unpaused,
+            ],
+            row_to_delivery,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     pub fn list_pending_deliveries(&self) -> Result<Vec<DeliveryRecord>> {
         let conn = self.lock_conn()?;
         let q = serde_json::to_string(&DeliveryStatus::Queued)?;
@@ -2704,14 +2822,20 @@ impl FlockStore {
         else {
             return Ok(None);
         };
-        if !eligible(serde_json::from_str(&prior)?) {
+        let reserved = current.status == DeliveryStatus::Dispatched
+            && current.wait_reason.as_deref() == Some(AWAITING_DISPATCH_START);
+        if !eligible(serde_json::from_str(&prior)?)
+            && !(next == DeliveryStatus::Cancelled && reserved)
+        {
             return Ok(Some(current));
         }
         let sql = format!(
             "UPDATE deliveries
-            SET status = ?2, debounce_until = NULL, next_retry_at = NULL, updated_at = ?3,
+            SET status = ?2, debounce_until = NULL, next_retry_at = NULL,
+                updated_at = MAX(updated_at + 1, ?3),
+                wait_reason = CASE WHEN ?7 THEN NULL ELSE wait_reason END,
                 last_error = CASE WHEN ?4 THEN NULL ELSE last_error END
-            WHERE id = ?1 AND status = ?5 RETURNING {DELIVERY_COLUMNS}"
+            WHERE id = ?1 AND status = ?5 AND attempts = ?6 RETURNING {DELIVERY_COLUMNS}"
         );
         let updated = tx
             .query_row(
@@ -2721,7 +2845,9 @@ impl FlockStore {
                     serde_json::to_string(&next)?,
                     now_unix_ms(),
                     next == DeliveryStatus::Queued,
-                    prior
+                    prior,
+                    current.attempts,
+                    reserved
                 ],
                 row_to_delivery,
             )
@@ -2731,7 +2857,7 @@ impl FlockStore {
         Ok(Some(updated))
     }
 
-    /// Recovers deliveries after daemon restart: resets in-flight `Debouncing`/`Dispatched` back to `Queued`.
+    /// A taken local pull may already have executed. It has no replay lease.
     pub fn recover_deliveries_on_boot(&self) -> Result<Vec<DeliveryRecord>> {
         let queued = serde_json::to_string(&DeliveryStatus::Queued)?;
         let waiting = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
@@ -2742,9 +2868,17 @@ impl FlockStore {
             let conn = self.lock_conn()?;
             conn.execute(
                 "UPDATE deliveries
-                 SET status = ?1, debounce_until = NULL, lease_until = NULL, updated_at = ?2
-                 WHERE status IN (?3, ?4)",
-                params![queued, now, debouncing, dispatched],
+                 SET status = ?1, debounce_until = NULL, lease_until = NULL, updated_at = ?2,
+                     wait_reason = NULLIF(wait_reason, ?5)
+                 WHERE status = ?3 OR (status = ?4 AND wait_reason IS NOT ?6)",
+                params![
+                    queued,
+                    now,
+                    debouncing,
+                    dispatched,
+                    AWAITING_DISPATCH_START,
+                    LOCAL_PULL_TAKEN,
+                ],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
 

@@ -3,7 +3,7 @@ use flock_core::{
     ChatMessage, DeliveryRecord, DeliveryStatus, FlockError, GoalDetail, GoalTaskStatus,
     PeerEndpoint, Result, RunState, SessionStrategy, WsUiEvent, now_unix_ms,
 };
-use flock_store::FlockStore;
+use flock_store::{FlockStore, LOCAL_PULL_PENDING, LOCAL_PULL_TAKEN};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -85,6 +85,8 @@ pub struct HubInbox {
     publications: std::sync::Mutex<HashMap<String, std::sync::Weak<std::sync::Mutex<()>>>>,
     room_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
     peer_queues: Mutex<HashMap<String, VecDeque<PeerMessage>>>,
+    // Legacy direct wait_peer_inbox calls don't receive a HubState argument.
+    pull_owner: std::sync::OnceLock<std::sync::Weak<HubState>>,
     peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
     cloud_peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
     active_room_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
@@ -197,8 +199,7 @@ impl HubInbox {
     }
 
     /// True when `peer_id` is actively blocked in `flock_wait_inbox(room_id=...)` for `room_id`.
-    /// With `explicit_session`, only waiters that are session-agnostic or registered for that
-    /// exact session count.
+    /// With `explicit_session`, only waiters registered for that exact session count.
     pub fn has_room_peer_waiter(
         &self,
         room_id: &str,
@@ -214,7 +215,7 @@ impl HubInbox {
                 *count > 0
                     && r == room_id
                     && p == peer_id
-                    && (explicit.is_none() || wsid.is_none() || wsid.as_deref() == explicit)
+                    && (explicit.is_none() || wsid.as_deref() == explicit)
             })
     }
 
@@ -240,7 +241,7 @@ impl HubInbox {
                 *count > 0
                     && room == &delivery.room_id
                     && peer == &delivery.target_peer
-                    && visible_to_waiter(self, &state.store, delivery, session.as_deref(), message)
+                    && can_claim(self, &state.store, delivery, session.as_deref(), message)
             })
             || self.awaiting_room_ack(&delivery.id)
     }
@@ -318,36 +319,92 @@ impl HubInbox {
         notify.notify_waiters();
     }
 
-    async fn try_drain_peer(&self, peer_id: &str) -> Vec<ChatMessage> {
-        let batch = self
-            .peer_queues
-            .lock()
-            .await
-            .remove(peer_id)
-            .unwrap_or_default();
-        batch
-            .into_iter()
-            .filter_map(|entry| {
-                if let Some((state, id)) = entry.pending {
-                    let state = state.upgrade()?;
+    pub(crate) async fn notify_local_pull(&self, state: &Arc<HubState>, peer: &str) {
+        self.pull_owner.get_or_init(|| Arc::downgrade(state));
+        self.peer_notify(peer).await.notify_waiters();
+    }
+
+    fn take_local_pull(
+        &self,
+        state: &Arc<HubState>,
+        peer: &str,
+        session: Option<&str>,
+        messages: &mut Vec<ChatMessage>,
+    ) {
+        if !state.store.get_peer(peer).is_ok_and(|profile| {
+            profile.is_some_and(|p| matches!(p.endpoint, PeerEndpoint::Local))
+        }) || !matches!(state.store.is_paused(), Ok(false)) {
+            return;
+        }
+        let Ok(pending) = state.store.pending_local_pull(peer) else {
+            return;
+        };
+        for d in pending {
+            if messages.len() >= ROOM_WAIT_PAGE {
+                break;
+            }
+            let Ok(Some(message)) = state.store.get_message(&d.message_id) else {
+                continue;
+            };
+            let _guard = state.lock_delivery_updates();
+            if self.absorbs(&d, &message, state)
+                || !can_claim(self, &state.store, &d, session, &message)
+            {
+                continue;
+            }
+            // A successful pull writes evidence before the response. There is
+            // no confirmation protocol or expiry that justifies replay.
+            let next = DeliveryRecord {
+                status: DeliveryStatus::Dispatched,
+                attempts: d.attempts + 1,
+                target_session: session.map(str::to_owned).or_else(|| d.target_session.clone()),
+                wait_reason: Some(LOCAL_PULL_TAKEN.into()),
+                ..d.clone()
+            };
+            if let Ok(Some(taken)) = state.store.update_delivery_if_current(&d, &next, true) {
+                crate::queue::notify_origin_delivery_status(state, &taken);
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(taken));
+                messages.push(message);
+            }
+        }
+    }
+
+    async fn try_drain_peer(&self, peer_id: &str, session: Option<&str>) -> Vec<ChatMessage> {
+        let mut messages = Vec::new();
+        let mut queues = self.peer_queues.lock().await;
+        if let Some(batch) = queues.get_mut(peer_id) {
+            batch.retain(|entry| {
+                if let Some((state, id)) = &entry.pending {
+                    let Some(state) = state.upgrade() else {
+                        return false;
+                    };
                     let _guard = state.lock_delivery_updates();
-                    if self.awaiting_room_ack(&id) {
-                        return None;
+                    let d = match state.store.get_delivery(id) {
+                        Ok(Some(d)) => d,
+                        Ok(None) => return false,
+                        Err(_) => return true,
+                    };
+                    if !d.status.is_pending()
+                        || d.wait_reason.as_deref() == Some(LOCAL_PULL_PENDING)
+                    {
+                        return false;
                     }
-                    let d = state.store.get_delivery(&id).ok()??;
-                    if !matches!(
-                        d.status,
-                        DeliveryStatus::Queued
-                            | DeliveryStatus::Debouncing
-                            | DeliveryStatus::WaitingIdle
-                    ) {
-                        return None;
+                    if self.absorbs(&d, &entry.message, &state)
+                        || !can_claim(self, &state.store, &d, session, &entry.message)
+                        || ack_delivery(&state, &d, session, now_unix_ms()).is_none()
+                    {
+                        return true;
                     }
-                    ack_delivery(&state, &d, None, now_unix_ms())?;
                 }
-                Some(entry.message)
-            })
-            .collect()
+                messages.push(entry.message.clone());
+                false
+            });
+        }
+        drop(queues);
+        if let Some(state) = self.pull_owner.get().and_then(std::sync::Weak::upgrade) {
+            self.take_local_pull(&state, peer_id, session, &mut messages);
+        }
+        messages
     }
 
     async fn remove_room_messages_from_peer_queue(&self, peer_id: &str, msg_ids: &[String]) {
@@ -362,16 +419,27 @@ impl HubInbox {
 
     /// Long-polls a peer's pull-inbox queue until messages addressed to `peer_id` arrive or timeout elapses.
     pub async fn wait_peer_inbox(&self, peer_id: &str, timeout_secs: u64) -> HubWaitResult {
-        let immediate = self.try_drain_peer(peer_id).await;
-        if !immediate.is_empty() {
-            return HubWaitResult {
-                room_id: None,
-                peer_id: Some(peer_id.to_string()),
-                messages: immediate,
-                timed_out: false,
-            };
-        }
+        self.wait_peer_messages(peer_id, None, timeout_secs).await
+    }
 
+    pub(crate) async fn wait_local_pull(
+        &self,
+        state: &Arc<HubState>,
+        peer_id: &str,
+        session: Option<&str>,
+        timeout_secs: u64,
+    ) -> HubWaitResult {
+        self.pull_owner.get_or_init(|| Arc::downgrade(state));
+        let session = session.map(str::trim).filter(|s| !s.is_empty());
+        self.wait_peer_messages(peer_id, session, timeout_secs).await
+    }
+
+    async fn wait_peer_messages(
+        &self,
+        peer_id: &str,
+        session: Option<&str>,
+        timeout_secs: u64,
+    ) -> HubWaitResult {
         let notify = self.peer_notify(peer_id).await;
         let _guard = self.register_peer_waiter(peer_id);
         let deadline = tokio::time::Instant::now()
@@ -382,7 +450,7 @@ impl HubInbox {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let drained = self.try_drain_peer(peer_id).await;
+            let drained = self.try_drain_peer(peer_id, session).await;
             if !drained.is_empty() {
                 return HubWaitResult {
                     room_id: None,
@@ -395,7 +463,7 @@ impl HubInbox {
             tokio::select! {
                 _ = &mut notified => {}
                 _ = tokio::time::sleep_until(deadline) => {
-                    let final_check = self.try_drain_peer(peer_id).await;
+                    let final_check = self.try_drain_peer(peer_id, session).await;
                     return HubWaitResult {
                         room_id: None,
                         peer_id: Some(peer_id.to_string()),
@@ -464,12 +532,6 @@ impl HubInbox {
                 )?
             };
             if expired || !messages.is_empty() {
-                if let Some(peer) = exclude_peer
-                    && !messages.is_empty()
-                {
-                    let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
-                    self.remove_room_messages_from_peer_queue(peer, &ids).await;
-                }
                 return Ok(HubWaitResult {
                     room_id: Some(room_id.to_string()),
                     peer_id: exclude_peer.map(str::to_string),
@@ -534,6 +596,23 @@ fn visible_to_waiter(
             || (session.is_some()
                 && d.target_session.is_some()
                 && message.from_session.as_deref() != session))
+}
+
+// A legacy room listener may observe other senders without owning the
+// session. Only a qualified reader may suppress dispatch or write a receipt.
+fn can_claim(
+    inbox: &HubInbox,
+    store: &FlockStore,
+    d: &DeliveryRecord,
+    session: Option<&str>,
+    message: &ChatMessage,
+) -> bool {
+    let target = d.target_session.as_deref().or_else(|| match &d.session_strategy {
+        SessionStrategy::Existing { session_id, .. } => Some(session_id.as_str()),
+        _ => None,
+    });
+    target.is_none_or(|sid| session == Some(sid))
+        && visible_to_waiter(inbox, store, d, session, message)
 }
 
 const ROOM_WAIT_PAGE: usize = 200;
@@ -615,6 +694,9 @@ fn collect_room_messages_after(
         })
         .take(ROOM_WAIT_PAGE)
         .collect();
+    if store.is_paused()? {
+        return Ok(page);
+    }
     // The caller ACKs separately. Bridge the gap before dropping the waiter
     // guard, but let the queue recover if the request is abandoned.
     let now = tokio::time::Instant::now();
@@ -625,7 +707,7 @@ fn collect_room_messages_after(
     deadlines.retain(|_, until| *until > now);
     for message in &page {
         for d in by_message.get(message.id.as_str()).into_iter().flatten() {
-            if visible_to_waiter(inbox, store, d, session, message)
+            if can_claim(inbox, store, d, session, message)
                 && matches!(
                     d.status,
                     DeliveryStatus::Queued | DeliveryStatus::Debouncing | DeliveryStatus::WaitingIdle
@@ -726,30 +808,23 @@ fn ack_delivery(
     session: Option<&str>,
     now: i64,
 ) -> Option<()> {
-    let updated = state
-        .store
-        .update_delivery(
-            &d.id,
-            DeliveryStatus::Delivered,
-            session.or(d.target_session.as_deref()),
-            None,
-            Some(None),
-            Some(None),
-            Some(Some(now)),
-        )
-        .ok()??;
+    let next = DeliveryRecord {
+        status: DeliveryStatus::Delivered,
+        target_session: session.map(str::to_owned).or_else(|| d.target_session.clone()),
+        wait_reason: None,
+        last_error: None,
+        debounce_until: None,
+        next_retry_at: None,
+        delivered_at: Some(now),
+        ..d.clone()
+    };
+    let updated = state.store.update_delivery_if_current(d, &next, true).ok()??;
     state
         .hub_inbox
         .room_ack_deadlines
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&d.id);
-    let updated = state
-        .store
-        .set_delivery_wait_reason(&updated.id, None)
-        .ok()
-        .flatten()
-        .unwrap_or(updated);
     crate::queue::notify_origin_delivery_status(state, &updated);
     state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
     Some(())
@@ -777,10 +852,13 @@ pub async fn ack_consumed_room_deliveries(
     let trimmed_peer = peer.id.as_str();
     let session_opt = session_id.map(str::trim).filter(|s| !s.is_empty());
     let id_set: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
-    let mut updated_any = false;
+    let mut consumed = Vec::new();
 
     {
         let _guard = state.lock_delivery_updates();
+        if !matches!(state.store.is_paused(), Ok(false)) {
+            return;
+        }
         // The adapter may still be awaiting its response when the room reader consumes
         // the message. Include in-flight local claims, never completed or remote deliveries.
         let pending = state.store.list_pending_deliveries().unwrap_or_default();
@@ -802,24 +880,34 @@ pub async fn ack_consumed_room_deliveries(
             if !id_set.contains(d.message_id.as_str()) {
                 continue;
             }
-            if !matches_waiter(&state.hub_inbox, &state.store, &d, session_opt) {
+            if d.wait_reason.as_deref() == Some(LOCAL_PULL_TAKEN) {
                 continue;
             }
-            updated_any |= ack_delivery(state, &d, session_opt, now).is_some();
+            if let Ok(Some(msg)) = state.store.get_message(&d.message_id)
+                && can_claim(&state.hub_inbox, &state.store, &d, session_opt, &msg)
+                && ack_delivery(state, &d, session_opt, now).is_some()
+            {
+                consumed.push(d.message_id);
+            }
         }
     }
 
+    if consumed.is_empty() {
+        return;
+    }
+    state
+        .hub_inbox
+        .remove_room_messages_from_peer_queue(trimmed_peer, &consumed)
+        .await;
     if trimmed_peer == "antigravity" {
         state
             .antigravity_adapter()
             .inbox()
-            .remove_messages_by_id(session_opt, message_ids)
+            .remove_messages_by_id(session_opt, &consumed)
             .await;
     }
 
-    if updated_any {
-        state.broadcast_peer_update(trimmed_peer).await;
-    }
+    state.broadcast_peer_update(trimmed_peer).await;
 }
 
 async fn refresh_peer_session_state(

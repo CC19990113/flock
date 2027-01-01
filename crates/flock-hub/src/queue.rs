@@ -7,6 +7,7 @@ use flock_core::{
     SessionRef, SessionStrategy, TargetRoute, TokenUsage, WsAdapterTransport, WsUiEvent,
     now_unix_ms, now_unix_secs,
 };
+use flock_store::{AWAITING_DISPATCH_START, LOCAL_PULL_PENDING};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
 const ECHO_GUARD_WINDOW_MS: i64 = 60_000;
+const PAUSED_REASON: &str = "global_paused: Flock global kill switch is active";
 
 /// Quiet gap (90s) after which a new top-level (`reply_to: None`) peer message in a room
 /// starts a fresh round (`hop_count = 1`) instead of inheriting hops from finished earlier rounds.
@@ -762,7 +764,7 @@ async fn validate_and_enqueue_inner(
         let publication = state.hub_inbox.publication(&room.id);
         let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
         let _delivery_guard = state.lock_delivery_updates();
-        for (delivery, &(human, _, local, pull_only)) in deliveries.iter_mut().zip(&routes) {
+        for (delivery, &(human, _, _, pull_only)) in deliveries.iter_mut().zip(&routes) {
             if matches!(delivery.session_strategy, SessionStrategy::Auto)
                 && delivery.target_session.as_deref().is_some_and(|sid| {
                     !auto_candidate_is_available(state, &room.id, &delivery.target_peer, sid)
@@ -770,11 +772,12 @@ async fn validate_and_enqueue_inner(
             {
                 delivery.target_session = None;
             }
-            let room_wait = local && state.hub_inbox.absorbs(delivery, &message, state);
-            if human || (pull_only && !room_wait) {
+            if human {
                 delivery.status = DeliveryStatus::Delivered;
                 delivery.attempts = 1;
                 delivery.delivered_at = Some(now_ms);
+            } else if pull_only {
+                delivery.wait_reason = Some(LOCAL_PULL_PENDING.into());
             } else {
                 has_queued = true;
             }
@@ -843,11 +846,8 @@ async fn validate_and_enqueue_inner(
                 .hub_inbox
                 .notify_cloud_peer(&delivery.target_peer)
                 .await;
-        } else if pull_only && delivery.status == DeliveryStatus::Delivered {
-            state
-                .hub_inbox
-                .push_peer_messages(&delivery.target_peer, vec![message.clone()])
-                .await;
+        } else if pull_only {
+            state.hub_inbox.notify_local_pull(state, &delivery.target_peer).await;
         } else if local
             && matches!(delivery.session_strategy, SessionStrategy::Auto)
             && allows_unscoped_auto_waiter(state, delivery)
@@ -1608,7 +1608,7 @@ pub(crate) async fn describe_wait_reason(
     session_key: &str,
 ) -> String {
     if state.store.is_paused().unwrap_or(false) {
-        return "global_paused: Flock global kill switch is active".to_string();
+        return PAUSED_REASON.to_string();
     }
     if matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
         return "remote_peer_offline: remote hub/peer is currently offline".to_string();
@@ -1803,9 +1803,9 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             state.queue_notify.notify_one();
             return Ok(None);
         }
-        let paused_reason = "global_paused: Flock global kill switch is active";
         for d in pending {
             if delivery_targets_cloud_pull(state, &d)
+                || d.wait_reason.as_deref() == Some(LOCAL_PULL_PENDING)
                 || state.store.get_delivery(&d.id)?.as_ref() != Some(&d)
             {
                 continue;
@@ -1814,7 +1814,7 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                 d.status,
                 DeliveryStatus::Debouncing | DeliveryStatus::Queued
             ) || (d.status == DeliveryStatus::WaitingIdle
-                && d.wait_reason.as_deref() != Some(paused_reason));
+                && d.wait_reason.as_deref() != Some(PAUSED_REASON));
             if needs_update
                 && let Some(updated) = state.store.update_delivery(
                     &d.id,
@@ -1828,7 +1828,7 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             {
                 let updated = state
                     .store
-                    .set_delivery_wait_reason(&updated.id, Some(paused_reason))?
+                    .set_delivery_wait_reason(&updated.id, Some(PAUSED_REASON))?
                     .unwrap_or(updated);
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
                 notify_origin_delivery_status(state, &updated);
@@ -1837,7 +1837,16 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         return Ok(None);
     }
 
-    // Best-effort refresh of runtime adapter session states for pending deliveries
+    // Persistent local pulls have their own reader. Even an idle runtime must
+    // not dispatch them while no listener is connected.
+    let (pulls, pending): (Vec<_>, Vec<_>) = pending.into_iter()
+        .partition(|d| d.wait_reason.as_deref() == Some(LOCAL_PULL_PENDING));
+    let mut notified = HashSet::new();
+    for d in &pulls {
+        if notified.insert(&d.target_peer) {
+            state.hub_inbox.notify_local_pull(state, &d.target_peer).await;
+        }
+    }
     refresh_runtime_adapter_states(state, &pending).await;
 
     let now_ms = now_unix_ms();
@@ -2107,15 +2116,16 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                     Some(earliest_deadline_ms.map_or(deadline, |m| m.min(deadline)));
                 continue;
             }
-            if let Some(updated) = state.store.update_delivery(
-                &d.id,
-                DeliveryStatus::Dispatched,
-                None,
-                Some(d.attempts + 1),
-                None,
-                Some(None),
-                None,
-            )? {
+            let local = matches!(peer.endpoint, PeerEndpoint::Local);
+            let reserved = DeliveryRecord {
+                status: DeliveryStatus::Dispatched,
+                attempts: d.attempts + u32::from(!local),
+                wait_reason: local.then(|| AWAITING_DISPATCH_START.to_owned()),
+                debounce_until: None,
+                next_retry_at: None,
+                ..d.clone()
+            };
+            if let Some(updated) = state.store.update_delivery_if_current(d, &reserved, true)? {
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
                 dispatched.push(updated);
             }
@@ -2345,36 +2355,97 @@ async fn dispatch_batch(
         return;
     }
 
-    let result: Result<Option<String>> = {
-        let prompt_text = format_batched_prompt(&messages);
-        if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-            let dispatch = dispatch_runtime_adapter(
-                &state,
-                &adapter,
-                &peer,
-                &session_key,
-                first_delivery,
-                &messages,
-            );
+    let adapter = state.runtime_adapter(peer.harness_kind);
+    let mut reserved = batch.to_vec();
+    let (started, request, ws_connected) = loop {
+        // Async preparation may outlive a cancellation. If even one item
+        // changed, rebuild the prompt and workspace from the remaining rows.
+        let request = if adapter.is_some() {
+            Some(
+                prepare_runtime_request(
+                    &state, &peer, &session_key, &reserved[0], &messages, None,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let connected = adapter.is_none() && state.ws_bus.is_connected(&peer.id).await;
+        let _guard = state.lock_delivery_updates();
+        match state.store.start_reserved_deliveries(&reserved) {
+            Ok(Some(started)) => {
+                for d in &started {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(d.clone()));
+                }
+                break (started, request, connected);
+            }
+            Ok(None) if matches!(state.store.is_paused(), Ok(false)) => {
+                let count = reserved.len();
+                (reserved, messages) = reserved
+                    .into_iter()
+                    .zip(messages)
+                    .filter(|(d, _)| {
+                        matches!(state.store.get_delivery(&d.id), Ok(Some(row)) if &row == d)
+                    })
+                    .unzip();
+                if reserved.is_empty() {
+                    return;
+                }
+                if reserved.len() < count {
+                    continue;
+                }
+            }
+            Err(error) => tracing::warn!(%error, "failed to start reserved deliveries"),
+            _ => {}
+        }
+        // No adapter call was made. Relinquish only our own reservations.
+        let paused = matches!(state.store.is_paused(), Ok(true));
+        for d in &reserved {
+            let held = DeliveryRecord {
+                status: if paused { DeliveryStatus::WaitingIdle } else { DeliveryStatus::Queued },
+                wait_reason: paused.then(|| PAUSED_REASON.to_owned()),
+                ..d.clone()
+            };
+            if let Ok(Some(row)) = state.store.update_delivery_if_current(d, &held, false) {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(row.clone()));
+                notify_origin_delivery_status(&state, &row);
+            }
+        }
+        return;
+    };
+    let batch = started.as_slice();
+    let first_msg = &messages[0];
+    let result = match (adapter, request) {
+        (Some(adapter), Some(Ok(req))) => {
+            let dispatch = async {
+                match send_runtime_request(&state, &adapter, &peer, &messages, req).await {
+                    Ok(RuntimeDispatchResult::Delivered { session_id, .. }) => Ok(session_id),
+                    Ok(RuntimeDispatchResult::DeferredBusy(reason)) => {
+                        Err(FlockError::Internal(reason))
+                    }
+                    Err(error) => Err(error),
+                }
+            };
             #[cfg(feature = "bundled-adapters")]
             let dispatch = state.with_cli_session_discovery(&peer, &session_key, batch, dispatch);
             dispatch.await
-        } else if state.ws_bus.is_connected(&peer.id).await {
+        }
+        (_, Some(Err(error))) => Err(error),
+        _ if ws_connected => {
             dispatch_ws_adapter(
                 &state,
                 &peer.id,
                 &session_key,
-                first_delivery,
+                &batch[0],
                 first_msg,
-                &prompt_text,
+                &format_batched_prompt(&messages),
             )
             .await
-        } else {
-            Err(FlockError::Internal(format!(
-                "peer '{}' has no active runtime adapter or WebSocket channel",
-                peer.id
-            )))
         }
+        _ => Err(FlockError::Internal(format!(
+            "peer '{}' has no active runtime adapter or WebSocket channel",
+            peer.id
+        ))),
     };
 
     let mut event = flock_store::Diagnostic::new(
@@ -2393,21 +2464,14 @@ async fn dispatch_batch(
                 if !still_dispatched(&state, d) {
                     continue;
                 }
-                if let Ok(Some(updated)) = state.store.update_delivery(
-                    &d.id,
-                    DeliveryStatus::Delivered,
-                    delivered_session.as_deref(),
-                    None,
-                    Some(None),
-                    Some(None),
-                    Some(Some(now)),
-                ) {
-                    let updated = state
-                        .store
-                        .set_delivery_wait_reason(&updated.id, None)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(updated);
+                let next = DeliveryRecord {
+                    status: DeliveryStatus::Delivered,
+                    target_session: delivered_session.clone().or_else(|| d.target_session.clone()),
+                    last_error: None,
+                    delivered_at: Some(now),
+                    ..d.clone()
+                };
+                if let Ok(Some(updated)) = state.store.update_delivery_if_current(d, &next, false) {
                     state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
                     notify_origin_delivery_status(&state, &updated);
                 }
@@ -2474,45 +2538,7 @@ pub(crate) async fn dispatch_ws_adapter(
     Ok(Some(target_session))
 }
 
-async fn dispatch_runtime_adapter(
-    state: &Arc<HubState>,
-    adapter: &Arc<dyn HarnessRuntimeAdapter>,
-    peer: &PeerProfile,
-    session_key: &str,
-    first_delivery: &DeliveryRecord,
-    messages: &[ChatMessage],
-) -> Result<Option<String>> {
-    let (delivered_session, _channel) = dispatch_runtime_adapter_detailed(
-        state,
-        adapter,
-        peer,
-        session_key,
-        first_delivery,
-        messages,
-    )
-    .await?;
-    Ok(delivered_session)
-}
 
-pub(crate) async fn dispatch_runtime_adapter_detailed(
-    state: &Arc<HubState>,
-    adapter: &Arc<dyn HarnessRuntimeAdapter>,
-    peer: &PeerProfile,
-    session_key: &str,
-    first_delivery: &DeliveryRecord,
-    messages: &[ChatMessage],
-) -> Result<(Option<String>, String)> {
-    dispatch_runtime_adapter_with_timeout(
-        state,
-        adapter,
-        peer,
-        session_key,
-        first_delivery,
-        messages,
-        None,
-    )
-    .await
-}
 
 pub(crate) enum RuntimeDispatchResult {
     Delivered {
@@ -2529,33 +2555,6 @@ fn is_transient_busy_defer(reason: &str) -> bool {
         || lower.contains("is busy")
 }
 
-pub(crate) async fn dispatch_runtime_adapter_with_timeout(
-    state: &Arc<HubState>,
-    adapter: &Arc<dyn HarnessRuntimeAdapter>,
-    peer: &PeerProfile,
-    session_key: &str,
-    first_delivery: &DeliveryRecord,
-    messages: &[ChatMessage],
-    timeout_secs: Option<u64>,
-) -> Result<(Option<String>, String)> {
-    match dispatch_runtime_adapter_with_timeout_or_busy(
-        state,
-        adapter,
-        peer,
-        session_key,
-        first_delivery,
-        messages,
-        timeout_secs,
-    )
-    .await?
-    {
-        RuntimeDispatchResult::Delivered {
-            session_id,
-            channel,
-        } => Ok((session_id, channel)),
-        RuntimeDispatchResult::DeferredBusy(reason) => Err(FlockError::Internal(reason)),
-    }
-}
 
 pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
     state: &Arc<HubState>,
@@ -2566,6 +2565,26 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
     messages: &[ChatMessage],
     timeout_secs: Option<u64>,
 ) -> Result<RuntimeDispatchResult> {
+    let request = prepare_runtime_request(
+        state,
+        peer,
+        session_key,
+        first_delivery,
+        messages,
+        timeout_secs,
+    )
+    .await?;
+    send_runtime_request(state, adapter, peer, messages, request).await
+}
+
+async fn prepare_runtime_request(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    session_key: &str,
+    first_delivery: &DeliveryRecord,
+    messages: &[ChatMessage],
+    timeout_secs: Option<u64>,
+) -> Result<AdapterDispatchRequest> {
     let first_msg = &messages[0];
     let room = state.store.get_room(&first_msg.room_id)?;
     let room_cwd = room.as_ref().and_then(|r| r.default_cwd.as_deref());
@@ -2588,7 +2607,6 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
         resolve_inbound_workspace(state, &peer.id, caller.as_deref(), None).await
     };
     let is_new_session = is_new_session_key(session_key);
-    let dispatch_started_at = now_unix_ms();
 
     let effective_model = if first_delivery
         .model
@@ -2621,19 +2639,29 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
     {
         *cwd = resolve_inbound_workspace(state, &peer.id, cwd.as_deref(), None).await;
     }
-    let outcome = adapter
-        .dispatch(AdapterDispatchRequest {
-            peer: peer.clone(),
-            room_id: first_msg.room_id.clone(),
-            session_key: session_key.to_string(),
-            strategy,
-            messages: messages.to_vec(),
-            caller_workspace,
-            is_new_session,
-            timeout_secs,
-            model: effective_model,
-        })
-        .await?;
+    Ok(AdapterDispatchRequest {
+        peer: peer.clone(),
+        room_id: first_msg.room_id.clone(),
+        session_key: session_key.to_string(),
+        strategy,
+        messages: messages.to_vec(),
+        caller_workspace,
+        is_new_session,
+        timeout_secs,
+        model: effective_model,
+    })
+}
+
+async fn send_runtime_request(
+    state: &Arc<HubState>,
+    adapter: &Arc<dyn HarnessRuntimeAdapter>,
+    peer: &PeerProfile,
+    messages: &[ChatMessage],
+    request: AdapterDispatchRequest,
+) -> Result<RuntimeDispatchResult> {
+    let first_msg = &messages[0];
+    let dispatch_started_at = now_unix_ms();
+    let outcome = adapter.dispatch(request).await?;
 
     if !outcome.delivered {
         let reason = outcome.defer_reason.unwrap_or_else(|| {
@@ -2897,33 +2925,34 @@ async fn handle_batch_failure(
         if !still_dispatched(state, d) {
             continue;
         }
-        if retryable
-            && let Some(backoff_ms) = retry_delay_ms(
+        let backoff = if retryable {
+            retry_delay_ms(
                 u64::from(d.attempts),
                 u64::from(peer.permissions.max_retries),
                 peer.permissions.retry_backoff_ms,
             )
-        {
-            let next_retry_at = now_ms.saturating_add(backoff_ms as i64);
-            if let Ok(Some(updated)) =
-                state
-                    .store
-                    .schedule_delivery_retry(&d.id, d.attempts, err, next_retry_at)
-            {
-                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
-                scheduled_retry = true;
-            }
-        } else if let Ok(Some(updated)) = state.store.update_delivery(
-            &d.id,
-            DeliveryStatus::Failed,
-            None,
-            None,
-            Some(Some(err)),
-            Some(None),
-            None,
-        ) {
+        } else {
+            None
+        };
+        let next = DeliveryRecord {
+            status: if backoff.is_some() {
+                DeliveryStatus::Queued
+            } else {
+                DeliveryStatus::Failed
+            },
+            last_error: Some(err.clone()),
+            wait_reason: None,
+            debounce_until: None,
+            next_retry_at: backoff.map(|ms| now_ms.saturating_add(ms as i64)),
+            ..d.clone()
+        };
+        if let Ok(Some(updated)) = state.store.update_delivery_if_current(d, &next, false) {
             state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
-            notify_origin_delivery_status(state, &updated);
+            if backoff.is_some() {
+                scheduled_retry = true;
+            } else {
+                notify_origin_delivery_status(state, &updated);
+            }
         }
     }
     if scheduled_retry {
