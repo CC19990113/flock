@@ -4,6 +4,7 @@ import { getChannelMessages } from "./channels";
 import { defaultUploadRoomAttachment, extractClipboardFiles } from "./composer/v2/model";
 import { getTimelineV2Labels } from "./timeline/v2/labels";
 import { memberKey, type ChannelInteraction } from "./timeline/v2/roomCoord";
+import { isConcreteSessionId } from "@/runtime/decode";
 
 interface Props {
   room: Room;
@@ -118,7 +119,9 @@ function Editor(props: Props & { draft: HumanMessageRequest }) {
     await interaction.send(draft, async () => {
       const result = await onSend(room.id, { ...payload, preview_fingerprint: plan.fingerprint }, members, signal);
       if (!result) return;
+      const acknowledged = new Set(result.deliveries.map(row => row.target_peer));
       if (result.room_id !== room.id || !result.channel_id ||
+          result.deliveries.length !== targets.length || targets.some(id => !acknowledged.has(id)) ||
           (payload.channel_peers ? result.channel_id === "main" : result.channel_id !== (payload.channel_id ?? "main"))) {
         throw new Error(t.changed);
       }
@@ -261,11 +264,13 @@ function RouteOptions({ room, draft, interaction, locale, participants, disabled
           const profile = peerModelsById?.[id];
           const route = selected.find(item => item.peer_id === id);
           const strategy = route?.session_strategy ?? { kind: "auto" };
-          const pool = new Map(sessions.filter(s => s.peer_id === id && s.session_id &&
-            !s.session_id.startsWith("__new__:")).map(s => [s.session_id, s.title]));
+          const pool = new Map(sessions.filter(s => s.peer_id === id && isConcreteSessionId(s.session_id))
+            .map(s => [s.session_id, s.title]));
           const remembered = room.peer_sessions?.[id];
-          if (remembered && !remembered.startsWith("__new__:") && !pool.has(remembered)) pool.set(remembered, undefined);
-          if (strategy.kind === "existing" && !pool.has(strategy.session_id)) pool.set(strategy.session_id, undefined);
+          if (isConcreteSessionId(remembered) && !pool.has(remembered)) pool.set(remembered, undefined);
+          if (strategy.kind === "existing" && isConcreteSessionId(strategy.session_id) && !pool.has(strategy.session_id)) {
+            pool.set(strategy.session_id, undefined);
+          }
           const model = route?.model ?? "";
           const baseModel = room.peer_models?.[id] || profile?.default_model || (zh ? "默认模型" : "Default model");
           return (
@@ -281,7 +286,7 @@ function RouteOptions({ room, draft, interaction, locale, participants, disabled
                     : { kind: "existing", session_id: value.slice(3), fallback_to_new: false };
                   setRoute(id, { session_strategy });
                 }}>
-                <option value="auto">{zh ? "自动" : "Auto"}{remembered && !remembered.startsWith("__new__:") ? " · " + remembered : ""}</option>
+                <option value="auto">{zh ? "自动" : "Auto"}{isConcreteSessionId(remembered) ? " · " + remembered : ""}</option>
                 <option value="new">{zh ? "新会话" : "New session"}</option>
                 {[...pool].map(([sid, title]) =>
                   <option key={sid} value={"id:" + sid}>{title ? title + " · " : ""}{sid}</option>)}

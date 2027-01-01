@@ -58,7 +58,8 @@ vi.mock("@/components/ai-elements", () => {
     useStickToBottomContext: () => ({
       scrollRef: { current: document.body }, contentRef: { current: document.body }, stopScroll: vi.fn(),
     }),
-    Message: (props: React.HTMLAttributes<HTMLDivElement>) => <div {...props} />,
+    Message: ({ isStreaming, ...props }: React.HTMLAttributes<HTMLDivElement> & { isStreaming?: boolean }) =>
+      <div {...props} data-streaming={isStreaming || undefined} />,
     MessageResponse: pass, MessageContent: pass, MessageHeader: pass, MessageFooter: pass,
   };
 });
@@ -85,6 +86,12 @@ function channel(id: string, count: number, key = ab): RoomChannel {
 function message(id: string, channel_id?: string): ChatMessage {
   return { id, room_id: room.id, from_peer: "human", content: `body ${id}`, hop_count: 0,
     created_at: 1, attachments: [], ...(channel_id === undefined ? {} : { channel_id }) };
+}
+function acknowledged(message_id: string, channel_id = "ch-ab", target_peer = "alice"): SendMessageResponse {
+  return { room_id: room.id, message_id, channel_id, deliveries: [{
+    id: "delivery-" + message_id, room_id: room.id, message_id, from_peer: "human", target_peer,
+    session_strategy: { kind: "auto" }, status: "queued", attempts: 0, created_at: 1, updated_at: 1,
+  }] };
 }
 function workspace(props: Partial<RoomsWorkspaceProps> = {}) {
   return <RoomsWorkspace rooms={[room, other]} selectedRoomId={room.id} peers={[]} locale="en"
@@ -355,7 +362,7 @@ describe("connected channel sends", () => {
 
   it("posts the whole draft subset, adopts the returned ID before the echo, then sends by ID only", async () => {
     const read = vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
-    const result = { room_id: room.id, message_id: "first", deliveries: [], channel_id: "ch-ab" };
+    const result = acknowledged("first");
     const fetcher = vi.fn().mockResolvedValueOnce(Response.json(result))
       .mockResolvedValueOnce(Response.json({ ...result, message_id: "second" }))
       .mockResolvedValueOnce(Response.json({ ...result, message_id: "third", channel_id: "main" }));
@@ -387,7 +394,7 @@ describe("connected channel sends", () => {
       const ack = Promise.withResolvers<Awaited<ReturnType<typeof api.sendHumanMessage>>>();
       const list = Promise.withResolvers<RoomChannel[]>();
       const send = vi.fn<typeof api.sendHumanMessage>().mockReturnValueOnce(ack.promise)
-        .mockResolvedValue({ room_id: room.id, message_id: "second", deliveries: [], channel_id: "ch-ab" });
+        .mockResolvedValue(acknowledged("second"));
       const remote = order === "ACK then peer_updated";
       const updated = remote ? { peers: [local.peers[0], {
         id: "bob", remote_node_id: "node-B",
@@ -406,7 +413,7 @@ describe("connected channel sends", () => {
         expect(active(ui)).toBe(key);
         expectParticipants(ui);
       }
-      await act(async () => ack.resolve({ room_id: room.id, message_id: "first", deliveries: [], channel_id: "ch-ab" }));
+      await act(async () => ack.resolve(acknowledged("first")));
       if (order !== "status then ACK") {
         expectConfirmed();
         await render([], updated);
@@ -441,13 +448,13 @@ describe("connected channel sends", () => {
     await sendMessage(ui);
     await ui.fire(ui.role("tab")[0], "click");
     await render([message("first", "ch-ab")]);
-    await act(async () => pending.resolve({ room_id: room.id, message_id: "first", deliveries: [], channel_id: "ch-ab" }));
+    await act(async () => pending.resolve(acknowledged("first")));
     expect(active(ui)).toBe("main");
     expect(ui.role("tab").map(tabId)).toEqual(["main", "ch-ab"]);
   });
 
   it("reuses a node-A channel for both local members without a duplicate draft or disabled composer", async () => {
-    const send = vi.fn().mockResolvedValue({ room_id: room.id, message_id: "next", deliveries: [], channel_id: "ch-ab" });
+    const send = vi.fn().mockResolvedValue(acknowledged("next"));
     const { ui } = await connected([message("first", "ch-ab")], [channel("ch-ab", 1, key)],
       { ...local, handleSendHumanMessage: send });
     await pickBoth(ui);
@@ -639,6 +646,33 @@ function messageAction(ui: TimelineUI, id: string, label: string) {
   return row?.querySelectorAll("button").find(button => button.textContent === label);
 }
 
+it("T02 hides placeholder sessions and keeps the draft if a receipt differs from the preview", async () => {
+  const send = vi.fn().mockResolvedValueOnce(acknowledged("first", "main", "bob"))
+    .mockResolvedValueOnce(acknowledged("first", "main"));
+  const { ui, state } = await connected([message("start")], [], {
+    rooms: [{ ...room, peer_sessions: { alice: "__new__", bob: "__new__:old" } }],
+    sessions: ["__new__", " __new__:pending ", "existing"].map(session_id =>
+      ({ session_id, peer_id: "alice", run_state: "idle", updated_at: 1 })),
+    handleSendHumanMessage: send,
+  });
+  await ui.click("Chat");
+  await enable(ui);
+  const choices = ui.nodes("select").find(node => node.getAttribute("aria-label") === "Session alice")!;
+  expect(choices.querySelectorAll("option").map(node => node.getAttribute("value")))
+    .toEqual(["auto", "new", "id:existing"]);
+  expect(ui.container.textContent).not.toContain("__new__");
+  await enterText(ui, "@alice review");
+  const draft = state.getSnapshot().draft;
+  await ui.click("Preview");
+  await ui.click("Confirm send");
+  expect(ui.role("alert")).toHaveLength(1);
+  expect(state.getSnapshot().draft).toBe(draft);
+  await ui.click("Preview");
+  await ui.click("Confirm send");
+  expect(send.mock.calls.map(([, body]) => body.op_id)).toEqual([draft.op_id, draft.op_id]);
+  expect(state.getSnapshot().draft.content).toBe("");
+});
+
 it("T14 preserves per-channel reply, session, model, attachment and newer input through a late ACK", async () => {
   const deferred = Promise.withResolvers<SendMessageResponse>();
   const send = vi.fn<Controller["handleSendHumanMessage"]>().mockReturnValueOnce(deferred.promise);
@@ -682,9 +716,7 @@ it("T14 preserves per-channel reply, session, model, attachment and newer input 
   });
   await ui.click("Main1");
   await enterText(ui, "Main edited");
-  await act(async () => deferred.resolve({
-    room_id: room.id, channel_id: "ab", message_id: "ack", deliveries: [],
-  }));
+  await act(async () => deferred.resolve(acknowledged("ack", "ab")));
   expect(active(ui)).toBe("main");
   expect(ui.nodes("textarea")[0].value).toBe("Main edited");
   expect(state.forChannel("ab").getSnapshot().draft.content).toBe("");
@@ -718,7 +750,8 @@ it("T15 locates an old source by ID beyond 501 unrelated main messages and scope
 });
 
 it("T13 distinguishes an attributed supplement from a new quote and reports each stop result", async () => {
-  const original = { ...message("msg"), request_id: "request", targets: ["alice"], turn_id: "turn" };
+  const original = { ...message("msg"), request_id: "request", targets: ["alice"], turn_id: "turn",
+    pending_for: ["alice"], claimed_now: false, action_required: false };
   const stop = vi.fn<Controller["handleStopRequest"]>().mockResolvedValue({
     request_id: "request", stopped: true,
     deliveries: [{
@@ -728,10 +761,14 @@ it("T13 distinguishes an attributed supplement from a new quote and reports each
     targets: [{ delivery_id: "delivery", target_peer: "alice", status: "dispatched", stop_status: "unconfirmed" }],
   });
   const send = vi.fn<Controller["handleSendHumanMessage"]>().mockResolvedValue({
-    room_id: room.id, channel_id: "main", message_id: "supplement", deliveries: [], execution_started: false,
+    ...acknowledged("supplement", "main"), execution_started: false,
   });
   const { ui, state } = await connected([original], [], { handleStopRequest: stop, handleSendHumanMessage: send });
   await ui.click("Chat");
+  const direction = ui.container.querySelector("[data-room-direction]")!;
+  expect(direction.getAttribute("data-action-required")).toBe("false");
+  expect(direction.textContent).toContain("Pending delivery to alice");
+  expect(direction.textContent).toContain("Claimed now No");
   await enable(ui);
   await ui.click("Supplement request");
   await enterText(ui, "Additional evidence");

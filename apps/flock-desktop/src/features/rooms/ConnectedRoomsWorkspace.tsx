@@ -7,6 +7,7 @@ import type { Controller } from "@/app/controller";
 import { HumanComposer } from "./HumanComposer";
 import { RoomControlDialog } from "./RoomControlDialog";
 import { getTimelineV2Labels } from "./timeline/v2/labels";
+import { usageRank } from "./timeline/v2/tokenUsage";
 import { createRoomInteraction, type RoomControl, type RoomInteraction } from "./timeline/v2/roomCoord";
 import type {
   ChatMessage,
@@ -166,7 +167,10 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
 
   const { peerModelsById, modelsLoading } = useRoomPeerModels(canInteract, currentRoom?.members, peers);
 
-  // Load aggregated room token usage whenever the active room or message count changes.
+  // A late provider measurement replaces an estimate without adding a row.
+  // Count these upgrades once, ignoring replays and unrelated metadata.
+  const usageProgress = useMemo(() =>
+    history.reduce((sum, message) => sum + usageRank(message.token_usage), 0), [history]);
   useEffect(() => {
     if (!canInteract || !selectedRoomId) {
       setRoomUsage(null);
@@ -186,7 +190,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         }
       });
     return () => controller.abort();
-  }, [canInteract, selectedRoomId, history.length]);
+  }, [canInteract, selectedRoomId, history.length, usageProgress]);
 
   const handleOpenNewRoom = useCallback((cwd: string) => {
     setNewRoomDefaultCwd(cwd ?? "");

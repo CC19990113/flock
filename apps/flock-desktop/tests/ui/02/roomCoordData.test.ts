@@ -57,15 +57,77 @@ it("T02 T21 rejects downgraded or misrouted previews and acknowledgments", async
   await expect(api.sendHumanMessage(room.id, { ...body, channel_id: channel, channel_peers: undefined })).rejects.toThrow();
 });
 
+it("T02 refuses a changed recipient, explicit session or model and malformed workspace confirmations", async () => {
+  const route = body.routes![0];
+  const invalid = [
+    { ...plan, workspaces: { claude: "/R" }, targets: [{ ...route, peer_id: "claude" }] },
+    { ...plan, targets: [{ ...route, model: "changed" }] },
+    { ...plan, targets: [{ ...route, session_strategy: { kind: "auto" } }] },
+    { ...plan, targets: [{ ...route, session_strategy: { kind: "existing", session_id: "C1" } }] },
+    { ...plan, targets: [{ ...route, session_strategy: { kind: "existing", session_id: "C2", fallback_to_new: true } }] },
+    { ...plan, workspaces: { claude: "/R" } }, { ...plan, workspaces: { codex: 1 } }, { ...plan, channel_id: "" },
+  ];
+  responses(...invalid, { ...plan, workspaces: { codex: null } },
+    { ...result, deliveries: [{ ...receipt, target_peer: "claude" }] });
+  for (const _ of invalid) await expect(api.previewHumanMessage(room.id, body)).rejects.toThrow();
+  expect((await api.previewHumanMessage(room.id, body)).workspaces).toEqual({ codex: null });
+  await expect(api.sendHumanMessage(room.id, body)).rejects.toThrow();
+});
+
+it("T02 rejects placeholder sessions before posting and when a preview resolves Auto", async () => {
+  for (const session_id of ["__new__", " __new__:pending "]) {
+    const route = { peer_id: "codex", session_strategy: { kind: "existing" as const, session_id } };
+    const fetch = responses({ ...plan, targets: [route] });
+    await expect(api.previewHumanMessage(room.id, { ...body, routes: [route] })).rejects.toThrow();
+    await expect(api.sendHumanMessage(room.id, { ...body, routes: [route] })).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(api.previewHumanMessage(room.id, { ...body, routes: [] })).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledOnce();
+  }
+});
+
+it("T02 rejects blank or duplicate explicit recipients and routes before either POST", async () => {
+  const route = body.routes![0];
+  const fetch = responses(plan);
+  for (const selection of [
+    { targets: [" "] }, { targets: ["codex", "codex"], reply_strategy: "all" as const },
+    { targets: ["codex", "claude"] }, { routes: [route, route] }, { routes: [{ ...route, peer_id: "" }] },
+  ]) {
+    await expect(api.previewHumanMessage(room.id, { ...body, ...selection })).rejects.toThrow();
+    await expect(api.sendHumanMessage(room.id, { ...body, ...selection })).rejects.toThrow();
+  }
+  expect(fetch).not.toHaveBeenCalled();
+  // Editing another member's route does not select them as a recipient.
+  expect(await api.previewHumanMessage(room.id, { ...body, routes: [route, { ...route, peer_id: "claude" }] })).toEqual(plan);
+});
+
+it("T02 T14 requires unique, complete delivery receipts on main and subchannels", async () => {
+  const second = { ...receipt, id: "second", target_peer: "claude" };
+  for (const channel_id of ["main", channel]) {
+    const confirmed = { ...body, reply_strategy: "all" as const, channel_peers: undefined, channel_id,
+      targets: ["codex", "claude"], preview_fingerprint: plan.fingerprint };
+    const success = { ...result, channel_id, deliveries: [second, receipt] };
+    const invalid = [[], [receipt], [receipt, { ...receipt, id: "extra" }],
+      [receipt, { ...second, id: receipt.id }], [receipt, { ...second, target_peer: "other" }]];
+    responses(...invalid.map(deliveries => ({ ...success, deliveries })), success);
+    for (const _ of invalid) await expect(api.sendHumanMessage(room.id, confirmed)).rejects.toThrow();
+    expect(await api.sendHumanMessage(room.id, confirmed)).toEqual(success);
+  }
+});
+
 it("T13 binds supplements to the original request and stop receipts to their actual target", async () => {
   const extra = { ...body, channel_id: channel, channel_peers: undefined, supplement_request_id: "req" };
   const target = { delivery_id: receipt.id, target_peer: "codex", target_session: "C2", status: "cancelled", stop_status: "stopped" };
   const stop = { request_id: "req", stopped: true, deliveries: [receipt], targets: [target] };
   responses({ ...plan, channel_id: channel }, { ...plan, channel_id: channel, supplement_request_id: "req" },
-    result, { ...result, supplement_request_id: "req", execution_started: false },
+    result, { ...result, supplement_request_id: "req", request_id: "other" },
+    { ...result, supplement_request_id: "req", execution_started: "unknown" },
+    { ...result, supplement_request_id: "req", execution_started: false },
     { ...stop, targets: [{ ...target, target_session: "C1" }] }, stop);
   await expect(api.previewHumanMessage(room.id, extra)).rejects.toThrow();
   expect((await api.previewHumanMessage(room.id, extra)).supplement_request_id).toBe("req");
+  await expect(api.sendHumanMessage(room.id, extra)).rejects.toThrow();
+  await expect(api.sendHumanMessage(room.id, extra)).rejects.toThrow();
   await expect(api.sendHumanMessage(room.id, extra)).rejects.toThrow();
   expect((await api.sendHumanMessage(room.id, extra)).execution_started).toBe(false);
   await expect(api.stopRequest("req")).rejects.toThrow();
@@ -116,6 +178,21 @@ it("T12 T13 keeps pending recipients and a fresh claim separate as receipt snaps
   expect(roomDirection(message, [queued])).toMatchObject({
     pendingFor: undefined, claimedNow: undefined, required: undefined,
   });
+});
+
+it("T10 accepts omitted legacy attachments, rejects invalid collections and preserves late metadata", () => {
+  const { attachments: _, ...legacy } = { ...request, purpose: "answer" as const };
+  const frame = { type: "message_created", payload: legacy };
+  expect(decodeWsEvent(frame)).toEqual({ ...frame, payload: { ...legacy, attachments: [] } });
+  for (const attachments of [null, false, {}, [null], [{ name: 42 }]]) {
+    expect(decodeWsEvent({ ...frame, payload: { ...legacy, attachments } })).toBeNull();
+  }
+  const updated = { ...legacy, purpose: "final" as const, attachments: [{ name: "proof" }],
+    token_usage: { input_tokens: 1, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 3 } };
+  expect(mergeRoomMessage(legacy as ChatMessage, updated)).toEqual(updated);
+  expect(mergeRoomMessage(updated, legacy as ChatMessage)).toEqual(updated);
+  expect(mergeRoomMessage(updated, { ...updated, purpose: "message", attachments: [],
+    token_usage: { ...updated.token_usage, total_tokens: 0, input_tokens: 0, output_tokens: 0 } })).toEqual(updated);
 });
 
 it("T13 T15 preserves request and final outcome across older, duplicate and conflicting projections", () => {

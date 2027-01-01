@@ -1,5 +1,6 @@
 import type { RoomStore } from "../features/rooms";
 import { messageReceipts } from "../features/rooms/timeline/v2/roomCoord";
+import { usageRank } from "../features/rooms/timeline/v2/tokenUsage";
 import { subscribeWs } from "../runtime";
 import { subscribeScope } from "../runtime/scope";
 import type { ChatMessage, Room } from "../types";
@@ -24,8 +25,14 @@ export function mergeRoomMessage(known: ChatMessage | undefined, incoming: ChatM
   if (stages.indexOf(incoming.request_status ?? "") > stages.indexOf(known.request_status ?? "")) {
     merged.request_status = incoming.request_status;
   }
-  if (incoming.token_usage && !known.token_usage) merged.token_usage = incoming.token_usage;
-  if (incoming.purpose && !known.purpose) merged.purpose = incoming.purpose;
+  if (usageRank(incoming.token_usage) > usageRank(known.token_usage)) merged.token_usage = incoming.token_usage;
+  if (!known.attachments?.length && incoming.attachments?.length) merged.attachments = incoming.attachments;
+  // The Hub can promote the fallback or keep its original text alongside a
+  // different explicit final. Both decisions are terminal for this message ID.
+  if (incoming.purpose && (!known.purpose || (known.purpose === "answer" &&
+      (incoming.purpose === "final" || incoming.purpose === "message")))) {
+    merged.purpose = incoming.purpose;
+  }
   if (incoming.request_stopped) merged.request_stopped = true;
   if (!known.targets?.length && incoming.targets?.length) merged.targets = incoming.targets;
   if (incoming.deliveries) merged.deliveries = messageReceipts(known, incoming.deliveries);

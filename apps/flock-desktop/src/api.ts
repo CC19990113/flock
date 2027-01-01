@@ -1,5 +1,5 @@
 import type { Board, Discussion, FilePage, Inspection, PullApi, PullReminder } from "./features/github/intake";
-import { decodeFederation, decodeList, decodeStatus, rows } from "./runtime/decode";
+import { decodeFederation, decodeList, decodeStatus, isConcreteSessionId, rows } from "./runtime/decode";
 import { trackCommandLogRead } from "./runtime/commandLogs";
 import { reportFailure, type FrontendReport } from "./runtime/diagnostics";
 import type { TimelinePage, TimelineQuery } from "./features/logs/model/timeline";
@@ -481,6 +481,43 @@ async function setRoomPaused(roomId: string, paused: boolean) {
   return result;
 }
 
+function validateHumanRoutes(body: HumanMessageRequest) {
+  for (const ids of [body.targets, body.routes?.map(route => route.peer_id)]) {
+    if (ids && (ids.some(id => !id.trim()) || new Set(ids).size !== ids.length)) {
+      throw new Error("Expected unique, non-empty recipients and routes");
+    }
+  }
+  if ((body.reply_strategy ?? "single") === "single" && (body.targets?.length ?? 0) > 1) {
+    throw new Error("Expected at most one selected recipient");
+  }
+  if (body.routes?.some(({ session_strategy: s }) => s.kind === "existing" && !isConcreteSessionId(s.session_id))) {
+    throw new Error("Expected a real session ID");
+  }
+}
+
+function validHumanDeliveries(result: SendMessageResponse, body: HumanMessageRequest) {
+  const deliveries = result.deliveries;
+  if (!Array.isArray(deliveries)) return false;
+  // Legacy main-room sends predate channel IDs and confirmed previews.
+  if (!deliveries.length) return result.channel_id === undefined && !body.channel_id &&
+    !body.channel_peers && !body.routes?.length && !body.supplement_request_id && !body.preview_fingerprint;
+  if ((body.reply_strategy ?? "single") === "single" && deliveries.length !== 1) return false;
+  const selected = new Set(body.targets);
+  if (selected.size && selected.size !== deliveries.length) return false;
+  const ids = new Set<string>();
+  const peers = new Set<string>();
+  for (const row of deliveries) {
+    if (!rows.delivery(row) || !row.id.trim() || !row.target_peer.trim() ||
+        row.room_id !== result.room_id || row.message_id !== result.message_id ||
+        ids.has(row.id) || peers.has(row.target_peer) ||
+        (selected.size && !selected.has(row.target_peer)) ||
+        (body.channel_peers && !body.channel_peers.includes(row.target_peer))) return false;
+    ids.add(row.id);
+    peers.add(row.target_peer);
+  }
+  return true;
+}
+
 export const api = {
   healthz: async (opts?: { signal?: AbortSignal }) => {
     const health = await request<HealthResponse>("/healthz", opts);
@@ -694,6 +731,7 @@ export const api = {
     return hits;
   },
   previewHumanMessage: async (roomId: string, body: HumanMessageRequest, signal?: AbortSignal) => {
+    validateHumanRoutes(body);
     const plan = await request<HumanMessagePreview>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/human-message/preview`,
       { method: "POST", body: JSON.stringify(body), signal },
@@ -702,7 +740,9 @@ export const api = {
         plan.reply_strategy !== (body.reply_strategy ?? "single") ||
         typeof plan.fingerprint !== "string" || !plan.fingerprint.trim() ||
         !Array.isArray(plan.targets) || !plan.targets.length ||
-        !plan.targets.every(t => rows.target(t) && t.peer_id.trim()) ||
+        !plan.targets.every(t => rows.target(t) && t.peer_id.trim() &&
+          (t.model == null || typeof t.model === "string") &&
+          (t.session_strategy.kind !== "existing" || isConcreteSessionId(t.session_strategy.session_id))) ||
         new Set(plan.targets.map(t => t.peer_id)).size !== plan.targets.length ||
         (plan.reply_strategy === "single" && plan.targets.length !== 1) ||
         (plan.supplement_request_id ?? null) !== (body.supplement_request_id ?? null)) {
@@ -710,7 +750,9 @@ export const api = {
     }
     if (body.channel_peers) {
       const peers = new Set(body.channel_peers);
-      if (!peers.size || plan.channel_id === "main" || !Array.isArray(plan.channel_peers) ||
+      if (!peers.size || (plan.channel_id !== null &&
+          (typeof plan.channel_id !== "string" || !plan.channel_id.trim() || plan.channel_id === "main")) ||
+          !Array.isArray(plan.channel_peers) ||
           plan.channel_peers.length !== peers.size || new Set(plan.channel_peers).size !== peers.size ||
           !plan.channel_peers.every(peer => peers.has(peer)) ||
           !plan.targets.every(target => peers.has(target.peer_id))) {
@@ -719,20 +761,47 @@ export const api = {
     } else if ((plan.channel_id ?? "main") !== (body.channel_id ?? "main")) {
       throw new Error("Hub did not confirm the requested channel");
     }
-    if (body.routes?.length && !plan.workspaces) throw new Error("Hub did not confirm target workspaces");
+    const workspaces = plan.workspaces;
+    if ((body.routes?.length || workspaces !== undefined) &&
+        (!workspaces || typeof workspaces !== "object" || Array.isArray(workspaces) ||
+         plan.targets.some(({ peer_id }) => workspaces[peer_id] !== null && typeof workspaces[peer_id] !== "string"))) {
+      throw new Error("Hub did not confirm target workspaces");
+    }
+    const selected = new Set(body.targets);
+    if (selected.size && (selected.size !== plan.targets.length || plan.targets.some(t => !selected.has(t.peer_id)))) {
+      throw new Error("Hub did not confirm the selected recipients");
+    }
+    // Auto can resolve to a bound session or worktree. Explicit choices must
+    // survive preview, except supplements which inherit the original route.
+    if (!body.supplement_request_id && body.routes?.length) {
+      for (const target of plan.targets) {
+        const route = body.routes.find(r => r.peer_id === target.peer_id);
+        if (!route) continue;
+        const chosen = route.session_strategy, resolved = target.session_strategy;
+        if ((route.model && route.model !== target.model) ||
+            (chosen.kind !== "auto" && chosen.kind !== resolved.kind) ||
+            (chosen.kind === "existing" && resolved.kind === "existing" &&
+              (chosen.session_id !== resolved.session_id || resolved.fallback_to_new))) {
+          throw new Error("Hub did not confirm the selected session or model");
+        }
+      }
+    }
     return plan;
   },
   sendHumanMessage: async (roomId: string, body: HumanMessageRequest) => {
+    validateHumanRoutes(body);
     const result = await request<SendMessageResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/human-message`,
       { method: "POST", body: JSON.stringify(body) },
     );
-    if (result?.room_id !== roomId || !result.message_id?.trim() || !Array.isArray(result.deliveries) ||
+    if (result?.room_id !== roomId || typeof result.message_id !== "string" || !result.message_id.trim() ||
+        !validHumanDeliveries(result, body) ||
+        (result.execution_started !== undefined && typeof result.execution_started !== "boolean") ||
         (result.supplement_request_id ?? null) !== (body.supplement_request_id ?? null) ||
+        (body.supplement_request_id && result.request_id != null && result.request_id !== body.supplement_request_id) ||
         (body.channel_peers
-          ? !result.channel_id?.trim() || result.channel_id === "main"
-          : (result.channel_id ?? "main") !== (body.channel_id ?? "main")) ||
-        !result.deliveries.every(d => rows.delivery(d) && d.room_id === roomId && d.message_id === result.message_id)) {
+          ? typeof result.channel_id !== "string" || !result.channel_id.trim() || result.channel_id === "main"
+          : (result.channel_id ?? "main") !== (body.channel_id ?? "main"))) {
       throw new Error("Human message was not confirmed");
     }
     return result.channel_id ? result : { ...result, channel_id: "main" };

@@ -2,6 +2,7 @@ import { act } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import * as backend from "../../../src/api";
 import { useDesktopController, type Controller } from "../../../src/app/controller";
+import * as conversation from "../../../src/components/ai-elements/conversation";
 import { UiTooltipProvider } from "../../../src/components/ui/Tooltip";
 import { ConnectedRoomsWorkspace } from "../../../src/features/rooms/ConnectedRoomsWorkspace";
 import { PreferencesProvider } from "../../../src/PreferencesContext";
@@ -334,6 +335,79 @@ async function openChat(app: Mounted) {
   const chat = app.ui.nodes("button").find(b => b.getAttribute("data-view-mode") === "chat")!;
   await app.ui.fire(chat, "click");
 }
+
+it.each(["final", "message"] as const)("T10 reprojects an answer as %s without another unread message", async purpose => {
+  const estimated = { input_tokens: 0, output_tokens: 8, cache_read_tokens: 0, cache_write_tokens: 0,
+    total_tokens: 8, estimated: true };
+  const answer: ChatMessage = { ...incoming, from_peer: peer.id, reply_to: request.id, content: "Initial result",
+    purpose: "answer", request_id: request.id, turn_id: "turn", token_usage: estimated };
+  const revised: ChatMessage = { ...answer, purpose, attachments: [{ name: "proof.txt", text: "checked" }],
+    token_usage: { ...estimated, estimated: false, output_tokens: 73, total_tokens: 73 } };
+  const follow = vi.spyOn(conversation, "ConversationScrollButton");
+  const app = await mount(Promise.resolve(page([request], false)));
+  await openChat(app);
+  const viewport = app.ui.container.querySelector("[data-room-timeline]")!;
+  for (const el of viewport.all()) Object.assign(el.children, { item: (i: number) => el.children[i] ?? null });
+  Object.assign(viewport, { scrollTop: 50, clientHeight: 200, scrollHeight: 600 });
+  await act(async () => {
+    const frames = vi.mocked(requestAnimationFrame).mockClear();
+    viewport.dispatchEvent(new Event("scroll"));
+    for (const [frame] of frames.mock.calls.slice()) frame(1);
+  });
+  const push = (payload: ChatMessage) => app.first.frame({ type: "message_created", payload });
+  await push({ ...answer, attachments: undefined } as unknown as ChatMessage);
+  expect(app.model.messages.at(-1)?.attachments).toEqual([]);
+  const row = () => app.ui.container.querySelector('[data-message-id="incoming"]')!;
+  const key = row().getAttribute("data-row-key");
+  await app.ui.fire(row().querySelector("[data-ai-card-toggle]")!, "click");
+  expect(row().querySelector("[data-token-usage]")?.getAttribute("data-estimated")).toBe("true");
+  expect(follow.mock.calls.at(-1)?.[0].unreadCount).toBe(1);
+  const late = Promise.withResolvers<ChatMessage[]>();
+  app.read.mockReturnValueOnce(late.promise);
+  await act(async () => { void app.model.refreshAll(); });
+  const usage = vi.mocked(api.getRoomUsage).mockClear();
+  invoke.mockClear();
+  // A live correction and a historical correction must both survive replay
+  // of the initial answer, retaining the same expanded card and row key.
+  expect(app.read.mock.calls.at(-1)?.[2]?.after_message_id).toBe(request.id);
+  if (purpose === "final") {
+    await push({ ...answer, purpose });
+    await push({ ...answer, token_usage: revised.token_usage });
+    await push({ ...answer, attachments: revised.attachments });
+  }
+  await act(async () => late.resolve(page([purpose === "message" ? revised : answer], false)));
+  expect(app.model.messages).toEqual([request, revised]);
+  await push(answer);
+  await push(revised);
+  await push({ ...answer, attachments: undefined } as unknown as ChatMessage);
+  expect(app.model.messages).toEqual([request, revised]);
+  expect(app.ui.container.querySelectorAll('[data-message-id="incoming"]')).toHaveLength(1);
+  expect(row().getAttribute("data-row-key")).toBe(key);
+  expect(row().querySelector("[data-room-direction]")?.textContent).toContain(purpose === "final" ? "Final result" : "Message");
+  expect(row().textContent).toContain("Initial result");
+  expect(row().textContent).toContain("proof.txt");
+  expect(row().querySelector("[data-token-usage]")?.getAttribute("data-estimated")).toBe("false");
+  expect(row().querySelector("[data-token-usage]")?.textContent).toContain("73");
+  expect(usage).toHaveBeenCalledOnce();
+  expect(follow.mock.calls.at(-1)?.[0].unreadCount).toBe(1);
+  expect(invoke).not.toHaveBeenCalled();
+  expect(app.ui.role("alert")).toHaveLength(0);
+  if (purpose === "message") {
+    const explicit: ChatMessage = { ...answer, id: "distinct", purpose: "final", content: "Different final",
+      created_at: answer.created_at + 1 };
+    await push(explicit);
+    await push(answer);
+    await push(explicit);
+    expect(app.model.messages).toEqual([request, revised, explicit]);
+    expect(app.ui.container.querySelectorAll("[data-message-id]").map(node => node.getAttribute("data-message-id")))
+      .toEqual([request.id, answer.id, explicit.id]);
+    expect(row().textContent).toContain("Initial result");
+    expect(follow.mock.calls.at(-1)?.[0].unreadCount).toBe(2);
+  }
+  // Resume following so this reader's saved offset cannot affect another visit.
+  await act(async () => follow.mock.calls.at(-1)?.[0].onPress?.());
+  expect(follow.mock.calls.at(-1)?.[0].unreadCount).toBe(0);
+});
 
 it("shows explicit RC-07 direction, separate receipts and unknown legacy values in chat without consuming", async () => {
   const directed = {

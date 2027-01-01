@@ -12,6 +12,12 @@ const list = (value: unknown, valid: Guard) => Array.isArray(value) && value.eve
 // Keep additive fields and valid empty arrays, never partially salvage a bad list.
 const identified = strings("id");
 const optionalId = (id: unknown) => id === undefined || (typeof id === "string" && id.trim() !== "");
+// Queue placeholders are valid transport keys, never reusable sessions.
+export function isConcreteSessionId(id: unknown): id is string {
+  if (typeof id !== "string") return false;
+  const key = id.trim();
+  return !!key && key !== "__new__" && !key.startsWith("__new__:");
+}
 const peer = (v: unknown) => identified(v) && strings("kind")(v.endpoint) && optionalId(v.remote_node_id);
 const isString = (value: unknown) => typeof value === "string";
 const optionalString = (value: unknown) => value == null || typeof value === "string";
@@ -172,10 +178,17 @@ export const WS_EVENT_TYPES = Object.freeze(Object.keys(payloads) as WsUiEvent["
 export function decodeWsEvent(value: unknown): WsUiEvent | null {
   if (!record(value) || typeof value.type !== "string" ||
       !Object.prototype.hasOwnProperty.call(payloads, value.type)) return null;
-  if (!payloads[value.type as WsUiEvent["type"]](value.payload)) return null;
-  const event = value as WsUiEvent;
-  if (event.type === "message_created" && event.payload.channel_id === undefined) {
-    return { ...event, payload: { ...event.payload, channel_id: "main" } };
+  // Legacy pushes may omit either field. Defaults only apply to absent
+  // fields, so explicit nulls or malformed collections still fail validation.
+  let event = value;
+  if (value.type === "message_created" && record(value.payload) &&
+      (value.payload.channel_id === undefined || value.payload.attachments === undefined)) {
+    event = { ...value, payload: {
+      ...value.payload,
+      channel_id: value.payload.channel_id === undefined ? "main" : value.payload.channel_id,
+      attachments: value.payload.attachments === undefined ? [] : value.payload.attachments,
+    } };
   }
-  return event;
+  if (!payloads[value.type as WsUiEvent["type"]](event.payload)) return null;
+  return event as WsUiEvent;
 }
