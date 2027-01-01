@@ -39,6 +39,25 @@ const ONBOARDING_STEP_COUNT = 5;
 // Allow the full configurable CLI idle window before retiring orphaned fragments.
 const ROOM_STREAM_IDLE_MS = 24 * 60 * 60 * 1000;
 
+// Break timestamp ties only. A newer retry can legitimately return to queued.
+const DELIVERY_PROGRESS: Record<DeliveryRecord["status"], number> = {
+  queued: 0, waiting_idle: 1, debouncing: 1, dispatched: 2, remote_waiting: 2,
+  delivered: 3, failed: 3, cancelled: 3,
+};
+
+function mergeDeliverySnapshot(previous: DeliveryRecord[], snapshot: DeliveryRecord[]) {
+  const known = new Map(previous.map(row => [row.id, row]));
+  const merged = new Map<string, DeliveryRecord>();
+  // Keep snapshot membership and order, but take the newest version of each ID.
+  for (const row of snapshot) {
+    const current = merged.get(row.id) ?? known.get(row.id);
+    const stale = current && (current.updated_at > row.updated_at ||
+      (current.updated_at === row.updated_at && DELIVERY_PROGRESS[current.status] > DELIVERY_PROGRESS[row.status]));
+    merged.set(row.id, stale ? current : row);
+  }
+  return [...merged.values()];
+}
+
 // Both a timeout and an explicit retirement must settle the caller, even
 // when a transport keeps a response body pending after abort().
 async function readWithDeadline<T>(controller: AbortController, read: (signal: AbortSignal) => Promise<T>) {
@@ -173,11 +192,9 @@ export function useDesktopController(scopeId: number) {
     renderSelection(id);
   }, [leaveRoom]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
-  const [messageReads, setMessageReads] = useState(() => createResourceStore<{
-    before: Set<string>; items: ChatMessage[];
-  }>(async () => { throw new Error("No room selected"); }));
+  const [messageReads, setMessageReads] = useState(() => createResourceStore<{ items: ChatMessage[] }>(
+    async () => { throw new Error("No room selected"); }
+  ));
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
   const [goalSync] = useState(createGoalSync);
   const [goals, setGoals] = useState<GoalDetail[]>([]);
@@ -567,7 +584,7 @@ export function useDesktopController(scopeId: number) {
           setIdleSleepMinutes(st.idle_sleep_minutes);
         }
         if (rms) replaceRooms(rms);
-        if (delivs && current("deliveries")) setDeliveries(delivs);
+        if (delivs && current("deliveries")) setDeliveries(prev => mergeDeliverySnapshot(prev, delivs));
         if (gls && current("goals")) setGoals(goalSync.snapshot(gls));
         if (pendingApprovals && current("approvals")) setApprovals(pendingApprovals);
         setOnline(true);
@@ -658,9 +675,8 @@ export function useDesktopController(scopeId: number) {
     const reads = createResourceStore(async (id) => {
       if (!active || id !== selectedRoomId) throw new Error("Room selection changed");
       pending = new AbortController();
-      const before = new Set(messagesRef.current.filter(m => m.room_id === id).map(m => m.id));
       const items = await readWithDeadline(pending, signal => api.listRoomMessages(id, undefined, { signal }));
-      return { before, items };
+      return { items };
     }, snapshot => snapshot.items.length === 0);
     setMessageReads(reads);
     const accept = () => {
@@ -671,15 +687,13 @@ export function useDesktopController(scopeId: number) {
       if (status === "error" || !data) return;
       roomStore.reconcile(selectedRoomId, data.items);
       roomStore.expireBefore(Date.now() - ROOM_STREAM_IDLE_MS);
-      // Read pending React updates here so a WS push batched with the HTTP
-      // completion is retained exactly once, even before the next render.
+      // A history page can lag pushes seen even before the read started.
+      // Keep missing IDs from this room, including pushes batched with this update.
       const fetched = new Map(data.items.map((m) => [m.id, m]));
       setMessages((prev) => [
         ...prev.filter((m) => m.room_id !== selectedRoomId),
         ...fetched.values(),
-        ...prev.filter((m) =>
-          m.room_id === selectedRoomId && !data.before.has(m.id) && !fetched.has(m.id)
-        ),
+        ...prev.filter((m) => m.room_id === selectedRoomId && !fetched.has(m.id)),
       ]);
     };
     const unsubscribe = reads.subscribe(selectedRoomId, accept);
@@ -775,7 +789,7 @@ export function useDesktopController(scopeId: number) {
         setSessions(snap.sessions);
         replaceRooms(snap.rooms);
         setRoomRead({ status: snap.rooms.length ? "ready" : "empty", refreshing: false, error: null });
-        setDeliveries(snap.deliveries);
+        setDeliveries(prev => mergeDeliverySnapshot(prev, snap.deliveries));
         if (snap.schedules) {
           rev.schedules++;
           scheduleRequest.current?.controller.abort();
