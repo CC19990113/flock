@@ -7,6 +7,7 @@ mod federation_relay;
 pub(crate) mod federation_transport;
 mod github;
 pub mod goal;
+pub mod handoff;
 pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
