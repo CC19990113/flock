@@ -442,6 +442,57 @@ fn t18_closed_round_saves_late_callback_without_launching_more_work() {
 }
 
 #[test]
+fn t18_a_fresh_round_can_publish_after_a_close_or_stop_without_a_human_reset() {
+    for stop in [false, true] {
+        let store = FlockStore::open_in_memory().unwrap();
+        setup(&store);
+        transfer(&store, "ask", "root", "pi", "dsh", "review").unwrap();
+        let old = store.list_room_rounds("room").unwrap().remove(0);
+        let write = |author, source, base| {
+            store.write_room_summary(
+                "room",
+                author,
+                Some(draft(source, "result")),
+                Some(base),
+                None,
+            )
+        };
+        assert!(write("pi", Some("ask"), 0).unwrap().1);
+        root(&store, "next");
+        transfer(&store, "ask2", "next", "dsh", "pi", "review").unwrap();
+        // A concurrent coordinator may not overwrite an active conclusion.
+        assert!(matches!(
+            write("dsh", Some("ask2"), 1),
+            Err(FlockError::PermissionDenied(_))
+        ));
+        if stop {
+            store.stop_room_request("root").unwrap().unwrap();
+        } else {
+            store
+                .close_round("room", &old.round_id, "pi", Some(1))
+                .unwrap();
+        }
+        for source in [None, Some("ask")] {
+            assert!(write("pi", source, 1).is_err());
+        }
+        assert!(write("pi", Some("ask2"), 1).is_err());
+        assert!(write("dsh", Some("ask2"), 0).is_err());
+        assert!(
+            store
+                .write_room_summary("room", "dsh", None, Some(1), None)
+                .is_err()
+        );
+        let (room, changed) = write("dsh", Some("ask2"), 1).unwrap();
+        assert!(changed);
+        assert_eq!(room.summary_rev, 2);
+        let summary = room.summary.unwrap();
+        assert_eq!(summary.updated_by, "dsh");
+        assert_eq!(summary.source_message_id.as_deref(), Some("ask2"));
+        assert!(write("pi", Some("ask"), 2).is_err());
+    }
+}
+
+#[test]
 fn t18_omitted_and_forged_round_fail_after_the_observed_epoch_changes() {
     let dir = tempfile::tempdir().unwrap();
     let store = FlockStore::open(dir.path()).unwrap();

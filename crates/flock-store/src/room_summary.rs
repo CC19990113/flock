@@ -178,7 +178,24 @@ fn summary_authority(
     if author != "human" {
         if let Some(previous) = current.and_then(|s| s.round.as_ref()) {
             if binding.as_ref() != Some(previous) {
-                check_round(tx, room, author, previous)?;
+                // An active conclusion still belongs to its coordinator. Once
+                // that discussion ends, a new, source-backed round can write
+                // the next revision without first asking Human to clear it.
+                // A clear or an unsourced update cannot change ownership.
+                let successor = source.is_some()
+                    && binding.as_ref().is_some_and(|(id, _)| id != &previous.0)
+                    && tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM room_rounds r
+                         WHERE room_id=?1 AND round_id=?2 AND (status='closed'
+                         OR EXISTS(SELECT 1 FROM meta WHERE key='stop_request:' || r.root_id)))",
+                            params![room.id, previous.0],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .map_err(storage_error)?;
+                if !successor {
+                    check_round(tx, room, author, previous)?;
+                }
             }
             if source.is_none() && binding.is_none() {
                 binding = Some(previous.clone());
