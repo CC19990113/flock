@@ -95,6 +95,7 @@ export interface MessageV2Props {
   deliveries?: readonly DeliveryRecord[];
   actions: DeliveryActions & { readOnly?: boolean };
   onStopRequest?: (action: RoomControl) => void;
+  onSupplement?: (message: ChatMessage) => void;
   onReply?: (message: ChatMessage) => void;
   onJumpToMessage?: (messageId: string) => void;
   onHeightChange?: (change: WorkRecordHeightChange) => void;
@@ -182,6 +183,7 @@ export const MessageV2 = memo(function MessageV2({
   deliveries,
   actions,
   onStopRequest,
+  onSupplement,
   onReply,
   onJumpToMessage,
   onHeightChange,
@@ -211,7 +213,7 @@ export const MessageV2 = memo(function MessageV2({
   }, [expandSignal]);
 
   const message = item.kind === "message" ? item.message : undefined;
-  const stop = message && onStopRequest ? stopAction(message) : undefined;
+  const stop = message && !message.request_stopped && onStopRequest ? stopAction(message) : undefined;
   const stream = item.kind === "stream" ? item.stream : undefined;
   const rawFromPeer = message ? message.from_peer : stream?.peer_id;
   const roomId = message ? message.room_id : stream!.room_id;
@@ -235,7 +237,7 @@ export const MessageV2 = memo(function MessageV2({
   const attachments = Array.isArray(message?.attachments)
     ? message.attachments.filter((att) => att && typeof att.name === "string")
     : [];
-  const replyToId = message?.reply_to?.trim() || "";
+  const replyToId = message?.source_message_id?.trim() || message?.reply_to?.trim() || "";
   const textContent = stream?.text ?? message?.content ?? "";
   const { foldable, lines } = stream
     ? { foldable: false, lines: 0 }
@@ -310,16 +312,12 @@ export const MessageV2 = memo(function MessageV2({
   const replyQuote = replyToId ? (
     <button
       type="button"
-      onClick={() => {
-        if (replyTarget && onJumpToMessage) onJumpToMessage(replyTarget.id);
-      }}
-      disabled={!replyTarget || !onJumpToMessage}
-      title={replyTarget ? labels.searchLocate : replyToId}
+      onClick={() => onJumpToMessage?.(replyToId)}
+      disabled={!onJumpToMessage}
+      title={onJumpToMessage ? labels.searchLocate : replyToId}
       className={cn(
         "mb-1.5 inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-muted/60 px-2.5 py-1 text-left text-xs text-muted-foreground transition-colors",
-        replyTarget &&
-          onJumpToMessage &&
-          "cursor-pointer hover:bg-primary/10 hover:text-foreground",
+        onJumpToMessage && "cursor-pointer hover:bg-primary/10 hover:text-foreground",
       )}
     >
       <CornerUpLeft className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
@@ -377,6 +375,10 @@ export const MessageV2 = memo(function MessageV2({
       {stop && onStopRequest && (
         <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-[11px] text-destructive"
           onPress={() => onStopRequest(stop)}>{labels.control.title.stop}</Button>
+      )}
+      {message?.request_id?.trim() && !message.request_stopped && sender.isHuman && onSupplement && (
+        <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-[11px] text-primary"
+          onPress={() => onSupplement(message)}>{labels.supplement}</Button>
       )}
       {message && onReply && (
         <span title={labels.reply} className="inline-flex">
@@ -762,22 +764,36 @@ function Direction({ message, deliveries }: {
   const { t, resolvedLocale } = usePreferences();
   const labels = getTimelineV2Labels(resolvedLocale).direction;
   const view = roomDirection(message, deliveries);
+  const purpose = resolvedLocale === "zh-CN"
+    ? { message: "发言", question: "提问", progress: "进度", handoff: "移交", answer: "成员答复", final: "最终交付", system: "系统事件" }
+    : { message: "Message", question: "Question", progress: "Progress", handoff: "Handoff", answer: "Member answer", final: "Final result", system: "System event" };
   const list = (ids?: string[]) => ids ? ids.join(", ") || labels.none : labels.unknown;
   const action = view.required === undefined ? labels.unknown : view.required ? labels.yes : labels.no;
   return (
     <details data-room-direction="" data-action-required={String(view.required ?? "unknown")}
       data-request-stage={view.stage} className="mx-3 my-1 break-words text-xs text-muted-foreground">
       <summary className="cursor-pointer">
-        {view.actor ?? labels.unknown} → {list(view.targets)} · {labels.stage[view.stage]}
+        {message.purpose && <strong>{purpose[message.purpose]} · </strong>}
+        {view.actor ?? labels.unknown} → {list(view.targets)} · {message.request_stopped ? (resolvedLocale === "zh-CN" ? "请求已停止" : "Request stopped") : labels.stage[view.stage]}
       </summary>
       <div className="mt-1 space-y-1">
         {!view.actor && !view.targets && <div>{labels.noProjection}</div>}
         <div>{labels.replyTo} {view.replyTo ?? labels.unknown} · {labels.actionFor} {list(view.actionFor)}</div>
-        <div>{labels.required} {action}</div>
+        {view.pendingFor && <div>{labels.pendingFor} {list(view.pendingFor)}</div>}
+        <div>{labels.required} {action} · {labels.claimedNow} {view.claimedNow === undefined
+          ? labels.unknown : view.claimedNow ? labels.claimed : labels.unclaimed}</div>
         <div>{labels.request} {view.request ?? labels.unknown} · {labels.turn} {view.turn ?? labels.unknown}</div>
+        {message.from_session && <div>{message.from_peer} · {message.from_session}</div>}
+        {message.root_request_id && <div>{resolvedLocale === "zh-CN" ? "根请求" : "Root request"} · {message.root_request_id}</div>}
+        {message.parent_turn_id && <div>{resolvedLocale === "zh-CN" ? "父执行" : "Parent turn"} · {message.parent_turn_id}</div>}
+        {message.round_id && <div>{resolvedLocale === "zh-CN" ? "讨论轮次" : "Discussion round"} · {message.round_id}</div>}
+        {message.return_peer && <div>{resolvedLocale === "zh-CN" ? "回程" : "Return to"} · {[
+          message.return_peer, message.return_session, message.return_channel_id, message.return_message_id,
+        ].filter(Boolean).join(" · ")}</div>}
         {view.receipts.map(d => (
           <div key={d.id} data-target-status={d.status}>
-            {d.target_peer} · {t.rooms.deliveryStatus[d.status] ?? labels.unknown}
+            {[d.target_peer, d.target_session, d.model, t.rooms.deliveryStatus[d.status] ?? labels.unknown,
+              d.wait_reason, d.last_error].filter(Boolean).join(" · ")}
           </div>
         ))}
         {view.missing.map(peer => (

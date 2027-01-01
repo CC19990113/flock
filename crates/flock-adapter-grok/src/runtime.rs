@@ -11,9 +11,7 @@
 //! - Workspace-aligned `resolve_auto_session` routing (never hijacks another workspace's session).
 //! - Cancel-safe RAII [`BusySessionGuard`] tracking in-flight dispatches, binding `session_id`
 //!   early on the `system:init` stream event, and restoring `RunState::Idle` even on drop.
-//! - Anti-echo (`skip_stdout_if_sent_via_flock_send` via both `on_outbound_message` and
-//!   `FlockStore` room history) to suppress duplicate stdout `direct_reply` when `flock_send`
-//!   already posted.
+//! - Native final text is returned to the Hub for per-parent reply reconciliation.
 
 use crate::cli_stream::{DEFAULT_GROK_CLI_TIMEOUT, GrokCliMode, run_grok_cli};
 use crate::layout::{GROK_PEER_ID, GrokLayout, is_executable_file};
@@ -26,8 +24,8 @@ use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
-    ChatMessage, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
-    RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms, now_unix_secs,
+    DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
+    RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_secs,
 };
 use flock_sessiongraph::DiscoveredPayload;
 use flock_store::FlockStore;
@@ -138,8 +136,6 @@ pub struct GrokRuntimeAdapter {
     path_env: Option<String>,
     cli_timeout: Duration,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
-    /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
-    sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
     /// Snapshot cache keyed by filesystem fingerprint + short TTL to avoid repeatedly scanning Cursor `state.vscdb`.
     scan_cache: Arc<StdMutex<Option<SessionScan>>>,
 }
@@ -158,7 +154,6 @@ impl GrokRuntimeAdapter {
             path_env: std::env::var("PATH").ok(),
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_GROK_CLI_TIMEOUT),
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
-            sent_via_flock_send: StdMutex::new(HashMap::new()),
             scan_cache: Arc::new(StdMutex::new(None)),
         }
     }
@@ -272,26 +267,6 @@ impl GrokRuntimeAdapter {
             queue_notify: self.queue_notify.clone(),
             is_new_placeholder,
         })
-    }
-
-    fn was_sent_via_flock_send(&self, room_id: &str, peer_id: &str, since_ms: i64) -> bool {
-        let in_memory = self
-            .sent_via_flock_send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(room_id.to_string(), peer_id.to_string()))
-            .is_some_and(|&ts| ts >= since_ms);
-        if in_memory {
-            return true;
-        }
-        if let Some(ref store) = self.store
-            && let Ok(msgs) = store.list_room_messages(room_id, 50)
-        {
-            return msgs
-                .iter()
-                .any(|m| m.from_peer == peer_id && m.created_at >= since_ms);
-        }
-        false
     }
 
     fn stat_stamp(path: &Path) -> (PathBuf, i64, i64) {
@@ -720,7 +695,6 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             });
         };
 
-        let dispatch_started_at = now_unix_ms();
         if !req.is_new_session {
             self.emit_session_state(
                 &req.peer.id,
@@ -778,14 +752,7 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             });
         guard.claim_session(actual_session_id.trim());
 
-        // Anti-echo (`skip_stdout_if_sent_via_flock_send`): if Grok Build already posted into
-        // the room via `flock_send` during this turn, suppress duplicate stdout `direct_reply`.
-        let direct_reply =
-            if self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at) {
-                None
-            } else {
-                outcome.reply_text
-            };
+        let direct_reply = outcome.reply_text;
 
         drop(guard);
 
@@ -797,18 +764,6 @@ impl HarnessRuntimeAdapter for GrokRuntimeAdapter {
             direct_reply,
             token_usage: None,
         })
-    }
-
-    async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
-        let key = (message.room_id.clone(), peer_id.to_string());
-        let mut map = self
-            .sent_via_flock_send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key).or_insert(message.created_at);
-        if message.created_at > *entry {
-            *entry = message.created_at;
-        }
     }
 }
 
@@ -1058,7 +1013,7 @@ mod tests {
                 session_id: "target".to_string(),
                 fallback_to_new: false,
             },
-            messages: vec![ChatMessage {
+            messages: vec![flock_core::ChatMessage {
                 id: "msg-1".to_string(),
                 room_id: "room-1".to_string(),
                 from_peer: "antigravity".to_string(),

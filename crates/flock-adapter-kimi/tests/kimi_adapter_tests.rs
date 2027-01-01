@@ -1051,7 +1051,7 @@ async fn runtime_lists_local_sessions_and_routes_workspace_aligned_auto_session(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn runtime_dispatch_direct_reply_and_dual_echo_suppression() {
+async fn runtime_dispatch_preserves_native_reply_after_tool_sends() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let kimi_home = home.join(".kimi-code");
@@ -1124,7 +1124,7 @@ echo '{"role":"meta","type":"session.resume_hint","session_id":"kimi-live-1"}'
     assert!(!adapter_plain.is_session_busy("kimi", "kimi-live-1"));
     assert!(adapter_plain.is_session_idle(&peer, "kimi-live-1").await.unwrap());
 
-    // Script 2: Echo suppression via `mcp__flock__flock_send` tool call in stream
+    // Script 2: Preserve final text after `mcp__flock__flock_send` tool call in stream
     let bin_echo_tool = tmp.path().join("bin").join("kimi-echo-tool");
     write_executable_script(
         &bin_echo_tool,
@@ -1154,12 +1154,9 @@ echo '{"role":"tool","tool_call_id":"c1","content":"ok"}'
         .await
         .unwrap();
     assert!(out_echo.delivered);
-    assert!(
-        out_echo.direct_reply.is_none(),
-        "direct_reply must be suppressed when mcp__flock__flock_send succeeded"
-    );
+    assert_eq!(out_echo.direct_reply.as_deref(), Some("Already sent!"));
 
-    // Script 3: Echo suppression via `on_outbound_message` hook during turn
+    // Script 3: Preserve final text after `on_outbound_message` hook during turn
     let bin_slow = tmp.path().join("bin").join("kimi-slow");
     write_executable_script(
         &bin_slow,
@@ -1207,10 +1204,7 @@ echo '{"role":"assistant","content":"Duplicate stdout summary"}'
         .await
         .unwrap();
     assert!(out_hook.delivered);
-    assert!(
-        out_hook.direct_reply.is_none(),
-        "direct_reply must be suppressed when on_outbound_message fired during dispatch"
-    );
+    assert_eq!(out_hook.direct_reply.as_deref(), Some("Duplicate stdout summary"));
     assert_eq!(KIMI_MCP_KEY_PATH, ["mcpServers", "flock"]);
 }
 

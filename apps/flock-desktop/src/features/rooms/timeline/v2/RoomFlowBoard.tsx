@@ -51,6 +51,7 @@ export interface RoomFlowBoardProps {
   labels: TimelineV2Labels;
   t: Messages;
   viewSwitcher: ReactNode;
+  showEmptyState?: boolean;
   approvalsNode?: ReactNode;
   onSelectNode: (node: FlowNode) => void;
   className?: string;
@@ -111,6 +112,7 @@ export function RoomFlowBoard({
   locale,
   labels,
   viewSwitcher,
+  showEmptyState = true,
   approvalsNode,
   onSelectNode,
   className,
@@ -388,7 +390,7 @@ export function RoomFlowBoard({
       </div>
 
       {/* Main dotted-grid interactive canvas */}
-      {nodes.length === 0 ? (
+      {nodes.length === 0 ? showEmptyState && (
         <div className={cn("flex min-h-0 flex-1 items-center justify-center p-6", CANVAS_GRID)}>
           <div className="flex max-w-sm flex-col items-center gap-2 rounded-3xl bg-card px-7 py-6 text-center shadow-[var(--surface-shadow)]">
             <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-primary/10 text-primary">

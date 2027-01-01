@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
+import { act } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { api } from "../../../src/api";
+import * as backend from "../../../src/api";
 import { useDesktopController, type Controller } from "../../../src/app/controller";
 import { bindRoomStore } from "../../../src/app/rooms";
 import { AppShell } from "../../../src/app/AppShell";
@@ -10,6 +12,7 @@ import { useHubEvents } from "../../../src/app/useHubEvents";
 import { getScopeId, publishWs, resetScope } from "../../../src/runtime/scope";
 import type { DeliveryRecord, WsUiEvent } from "../../../src/types";
 import { federation, message, peer, room, status } from "../shared/data";
+import { keyboardHost } from "../shared/keyboardHost";
 
 vi.mock("../../../src/app/useHubEvents", () => ({ useHubEvents: vi.fn() }));
 
@@ -48,7 +51,9 @@ it("routes only the requested room view and shares the controller's stream and l
   vi.stubGlobal("navigator", { language: "en-US" });
   const { model, send } = controller();
   const stop = bindRoomStore(model.roomStore);
-  send({ type: "stream_delta", payload: delta });
+  // A stream follows its source's channel. An unresolved source must wait.
+  send({ type: "stream_delta", payload: { ...delta, message_id: message.id } });
+  send({ type: "stream_delta", payload: { ...delta, delta: "unresolved source" } });
   send({ type: "stream_delta", payload: { ...delta, room_id: "other", delta: "elsewhere" } });
   send({ type: "stream_delta", payload: { ...delta, message_id: "second", delta: "last fragment" } });
   send({ type: "message_created", payload: {
@@ -60,7 +65,8 @@ it("routes only the requested room view and shares the controller's stream and l
   try {
     const markup = renderToStaticMarkup(<PreferencesProvider>
       <AppShell workspace={features.shell} model={{ ...model, rooms: [room], selectedRoomId: room.id,
-        messages: [message], peers: [peer], deliveries: [delivery], roomRead: { ...model.roomRead, status: "ready" } }} />
+        messages: [message], peers: [peer], deliveries: [delivery], roomDeliveries: [delivery],
+        roomRead: { ...model.roomRead, status: "ready" } }} />
     </PreferencesProvider>);
     expect(markup).toContain("data-rooms-workspace");
     // Room opens on cyclic session-collapsed Flow Board by default with top-left Board/Chat switcher.
@@ -71,6 +77,7 @@ it("routes only the requested room view and shares the controller's stream and l
     expect(markup).toContain("Failed");
     expect(markup).toContain("Running");
     expect(markup).not.toContain("elsewhere");
+    expect(markup).not.toContain("unresolved source");
     expect(markup).toContain('data-streaming="true"');
   } finally {
     release();
@@ -112,7 +119,13 @@ it("reduces each event once across effect reattachment, room changes, replay and
 });
 
 it("allows a second delivery while suppressing duplicate retry/cancel across entry points", async () => {
-  const { model } = controller();
+  vi.stubGlobal("navigator", { language: "en-US" });
+  vi.spyOn(backend, "hasAdminToken").mockReturnValue(true);
+  let model!: Controller;
+  function Probe() {
+    model = useDesktopController(getScopeId());
+    return null;
+  }
   let finish!: (result: DeliveryRecord) => void;
   const wait = new Promise<DeliveryRecord>(resolve => { finish = resolve; });
   const retry = vi.spyOn(api, "retryDelivery").mockReturnValueOnce(wait)
@@ -120,11 +133,24 @@ it("allows a second delivery while suppressing duplicate retry/cancel across ent
   const cancel = vi.spyOn(api, "cancelDelivery").mockResolvedValue({ ...delivery, id: "d2", status: "cancelled" });
   vi.spyOn(api, "healthz").mockResolvedValue({ ok: true, version: "test", paused: false, pid: 1 });
   vi.spyOn(api, "status").mockResolvedValue({ ...status, peers: [] });
-  vi.spyOn(api, "listRooms").mockResolvedValue([]);
-  vi.spyOn(api, "listDeliveries").mockResolvedValue([]);
+  vi.spyOn(api, "listRooms").mockResolvedValue([room]);
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([message]);
+  vi.spyOn(api, "listDeliveries").mockResolvedValue([delivery, { ...delivery, id: "d2" }]);
+  vi.spyOn(api, "listHarnesses").mockResolvedValue([]);
+  vi.spyOn(api, "sessionGraphSetup").mockResolvedValue({
+    initialized: true, enabled_sources: [], syncing: false, updated_at: 0,
+  });
   vi.spyOn(api, "listGoals").mockResolvedValue([]);
   vi.spyOn(api, "getFederationStatus").mockResolvedValue(federation);
+  const host = await keyboardHost();
+  await host.render(<PreferencesProvider><Probe /></PreferencesProvider>);
+  await act(async () => model.refreshAll());
   const { deliveryLock: lock, handleRetryDelivery, handleCancelDelivery } = model;
+  await expect(lock.run("d1", handleRetryDelivery)).rejects.toThrow("Read only");
+  await expect(lock.run("d2", handleCancelDelivery)).rejects.toThrow("Read only");
+  expect(retry).not.toHaveBeenCalled();
+  expect(cancel).not.toHaveBeenCalled();
+  model.interactionFor(room.id).enable(true);
   const first = lock.run("d1", handleRetryDelivery);
   await expect(lock.run("d1", handleCancelDelivery)).resolves.toBe(false);
   await expect(lock.run("d1", handleRetryDelivery)).resolves.toBe(false);
@@ -132,10 +158,12 @@ it("allows a second delivery while suppressing duplicate retry/cancel across ent
   await expect(lock.run("d2", handleRetryDelivery)).rejects.toThrow("second failed");
   expect(retry.mock.calls).toEqual([["d1"], ["d2"]]);
   expect([...lock.getSnapshot()]).toEqual(["d1"]);
-  await expect(lock.run("d2", handleCancelDelivery)).resolves.toBe(true);
+  await act(async () => { await expect(lock.run("d2", handleCancelDelivery)).resolves.toBe(true); });
   expect(cancel.mock.calls).toEqual([["d2"]]);
-  finish(delivery);
-  await expect(first).resolves.toBe(true);
+  await act(async () => {
+    finish(delivery);
+    await expect(first).resolves.toBe(true);
+  });
   expect(lock.getSnapshot().size).toBe(0);
   resetScope();
   await lock.run("d1", handleRetryDelivery);

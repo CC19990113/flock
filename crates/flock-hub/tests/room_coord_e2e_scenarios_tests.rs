@@ -573,6 +573,7 @@ async fn pull(h: &Hub) -> Value {
     parts.extensions.insert(AuthRole::Peer);
     ctx.extensions.insert(parts);
     let args = WaitInboxParams {
+        channel_id: None,
         peer_id: Some(READER.into()),
         session_id: None,
         room_id: None,

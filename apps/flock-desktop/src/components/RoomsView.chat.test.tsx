@@ -54,7 +54,8 @@ function renderRooms(props: Partial<RoomsViewProps> = {}) {
 
 describe("legacy room chat", () => {
   it("offers a new chat even in an empty sidebar only when creation is supported", () => {
-    const newChat = /New Chat|新建聊天/;
+    // The Chinese empty-state hint also mentions this action in plain text.
+    const newChat = /<button[^>]*\brooms-new-btn\b[^>]*>.*?<span>(?:New Chat|新建聊天)<\/span><\/button>/;
     expect(renderRooms()).not.toMatch(newChat);
     expect(renderRooms({ onCreateRoom: async () => ({ id: room.id }) })).toMatch(newChat);
   });

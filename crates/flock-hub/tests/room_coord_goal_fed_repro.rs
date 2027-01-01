@@ -456,6 +456,19 @@ async fn dispatch_replay_target_and_peer_reply_room_rules() {
         Some(first_delivery_id.as_str())
     );
 
+    // A matching delivery key cannot authorize adding a new room member.
+    let before = snapshot(&receiver);
+    let denied = handle_federation_rpc(
+        &receiver,
+        true,
+        FederationCallerContext { verified_node_id: Some(node), ..Default::default() },
+        "dispatch_message",
+        dispatch_body(node, "origin-room", "antigravity", "origin-message-1",
+            "origin-delivery-2", "same text"),
+    ).await.unwrap_err();
+    assert!(matches!(denied, flock_core::FlockError::PermissionDenied(_)));
+    assert_eq!(snapshot(&receiver), before);
+    receiver.store.add_room_members(&room_id, &["antigravity".into()]).unwrap();
     let second_target = dispatch(
         &receiver,
         node,
@@ -510,7 +523,7 @@ async fn dispatch_replay_target_and_peer_reply_room_rules() {
         created_at: now_unix_ms(),
         token_usage: None,
     };
-    handle_federation_push_event(
+    let wrong_reply = handle_federation_push_event(
         &receiver,
         None,
         Some(node),
@@ -525,7 +538,8 @@ async fn dispatch_replay_target_and_peer_reply_room_rules() {
         ),
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    assert!(matches!(wrong_reply, flock_core::FlockError::PermissionDenied(_)));
     assert_eq!(
         snapshot(&receiver),
         before_wrong_room,

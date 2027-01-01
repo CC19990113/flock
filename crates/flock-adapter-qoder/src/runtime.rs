@@ -9,9 +9,7 @@
 //! - Workspace-aligned `resolve_auto_session` routing (never hijacks another workspace's session).
 //! - Cancel-safe RAII [`BusySessionGuard`] tracking in-flight dispatches, binding `session_id`
 //!   early on the `system`/`init` stream event, and restoring `RunState::Idle` on drop.
-//! - Dual echo suppression: suppresses duplicate stdout `direct_reply` when either
-//!   `outcome.sent_via_flock_send` is true OR `on_outbound_message`/`FlockStore` shows a
-//!   `flock_send` post during the turn.
+//! - Native final text is returned to the Hub for per-parent reply reconciliation.
 
 use crate::cli_stream::{
     DEFAULT_QODER_CLI_TIMEOUT, QoderCliMode, QoderStreamParser, run_qoder_command_with_delivery,
@@ -25,7 +23,7 @@ use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
-    ChatMessage, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
+    DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
     RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms, now_unix_secs,
 };
 use flock_store::FlockStore;
@@ -163,8 +161,6 @@ pub struct QoderRuntimeAdapter {
     path_env: Option<String>,
     cli_timeout: Duration,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
-    /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
-    sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
     /// Incremental parse cache keyed by JSONL file path: `(mtime_ms, size_bytes, session_ref)`.
     session_file_cache: Arc<SessionFileCache>,
 }
@@ -183,7 +179,6 @@ impl QoderRuntimeAdapter {
             path_env: std::env::var("PATH").ok(),
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_QODER_CLI_TIMEOUT),
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
-            sent_via_flock_send: StdMutex::new(HashMap::new()),
             session_file_cache: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -274,26 +269,6 @@ impl QoderRuntimeAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&(peer_id.to_string(), session_key.to_string()))
-    }
-
-    fn was_sent_via_flock_send(&self, room_id: &str, peer_id: &str, since_ms: i64) -> bool {
-        let in_memory = self
-            .sent_via_flock_send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(room_id.to_string(), peer_id.to_string()))
-            .is_some_and(|&ts| ts >= since_ms);
-        if in_memory {
-            return true;
-        }
-        if let Some(ref store) = self.store
-            && let Ok(msgs) = store.list_room_messages(room_id, 50)
-        {
-            return msgs
-                .iter()
-                .any(|m| m.from_peer == peer_id && m.created_at >= since_ms);
-        }
-        false
     }
 
     fn scan_local_sessions_cached(
@@ -678,7 +653,35 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             effective_timeout,
             req.peer.permissions.skip_permissions,
             model.as_deref(),
-            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at),
+            // A successful tool-only turn needs evidence of a post from this
+            // execution. An unrelated room message cannot stand in for it.
+            || {
+                let (Some(store), Some(parent)) = (&self.store, first_msg) else {
+                    return false;
+                };
+                let Ok(Some(channel)) = store.message_channel_id(&req.room_id, &parent.id) else {
+                    return false;
+                };
+                let sid = if req.is_new_session {
+                    let owned = guard.owned_keys.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some((_, sid)) = owned.iter().find(|(_, sid)| sid != &req.session_key) else {
+                        return false;
+                    };
+                    sid.clone()
+                } else {
+                    req.session_key.clone()
+                };
+                store
+                    .peer_posted_in_channel_since(
+                        &req.room_id,
+                        &channel,
+                        &req.peer.id,
+                        Some(&sid),
+                        Some(&parent.id),
+                        dispatch_started_at,
+                    )
+                    .unwrap_or(false)
+            },
         )
         .await?;
 
@@ -694,13 +697,7 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             });
         guard.claim_session(actual_session_id.trim());
 
-        // Dual echo suppression: suppress duplicate stdout `direct_reply` if Qoder already
-        // called `flock_send` during the stream OR posted via MCP into `FlockStore`.
-        let direct_reply = if outcome.sent_via_flock_send {
-            None
-        } else {
-            outcome.reply_text
-        };
+        let direct_reply = outcome.reply_text;
 
         drop(guard);
 
@@ -712,18 +709,6 @@ impl HarnessRuntimeAdapter for QoderRuntimeAdapter {
             direct_reply,
             token_usage: None,
         })
-    }
-
-    async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
-        let key = (message.room_id.clone(), peer_id.to_string());
-        let mut map = self
-            .sent_via_flock_send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key).or_insert(message.created_at);
-        if message.created_at > *entry {
-            *entry = message.created_at;
-        }
     }
 }
 
@@ -960,7 +945,7 @@ mod busy_tests {
                 session_id: "target".to_string(),
                 fallback_to_new: false,
             },
-            messages: vec![ChatMessage {
+            messages: vec![flock_core::ChatMessage {
                 id: "msg-1".to_string(),
                 room_id: "room-1".to_string(),
                 from_peer: "antigravity".to_string(),

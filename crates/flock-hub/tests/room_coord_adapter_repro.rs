@@ -1,10 +1,11 @@
 //! Offline adapter regressions. Only the native executable / desktop is simulated.
-#![cfg(all(unix, feature = "bundled-adapters"))]
+#![cfg(feature = "bundled-adapters")]
 
 use flock_adapter_claude::{ClaudeLayout, ClaudeRuntimeAdapter};
 use flock_adapter_codebuddy::{CodeBuddyLayout, CodeBuddyRuntimeAdapter, CodeBuddyVariant};
 use flock_adapter_codex::{CodexLayout, CodexRuntimeAdapter, CodexTransportMode};
 use flock_adapter_grok::{GrokLayout, GrokRuntimeAdapter};
+use flock_adapter_kimi::{KimiLayout, KimiRuntimeAdapter};
 use flock_adapter_pi::{PiLayout, PiRuntimeAdapter};
 use flock_adapter_qoder::{QoderLayout, QoderRuntimeAdapter};
 use flock_adapter_zcode::{ZCodeLayout, ZCodeRuntimeAdapter};
@@ -15,11 +16,16 @@ use flock_core::{
     WsUiEvent,
 };
 use flock_hub::queue::{run_queue_tick, validate_and_enqueue};
-use flock_hub::{HubState, ws::ws_adapter_handler};
+use flock_hub::{
+    HubState,
+    ws::{ws_adapter_handler, ws_ui_handler},
+};
 use flock_store::FlockStore;
 use futures_util::{SinkExt, StreamExt, poll};
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, task::Poll, time::Duration};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{fs, path::Path, sync::Arc, task::Poll, time::Duration};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
@@ -34,24 +40,31 @@ const LIMIT: Duration = Duration::from_secs(10);
 // The shell captures only the prompt argument. The hold file keeps the CLI alive
 // across the routing check. No system CLI lookup or interactive client is needed.
 fn install_cli(root: &Path, peer: &str, state: &HubState) -> Arc<dyn HarnessRuntimeAdapter> {
+    #[cfg(unix)]
     let bin = root.join(peer);
+    #[cfg(windows)]
+    let bin = root.join(format!("{peer}.exe"));
     let output = match peer {
         "chatgpt" => json!({"type":"item.completed","thread_id":SID,
             "item":{"type":"agent_message","id":"item","text":FINAL}}),
+        "kimi" => json!({"role":"assistant","content":FINAL,"session_id":SID}),
         "pi" => json!({"type":"message_end","session_id":SID,
             "message":{"role":"assistant","content":[{"type":"text","text":FINAL}]}}),
         "zcode" => json!({"type":"turn.completed","sessionId":SID,"payload":{"response":FINAL}}),
         _ => json!({"type":"result","subtype":"success","session_id":SID,"result":FINAL}),
     };
     let init = json!({"type":"system","subtype":"init","session_id":SID});
-    let script = format!(
-        r#"#!/bin/sh
+    #[cfg(unix)]
+    {
+        let script = format!(
+            r#"#!/bin/sh
 set -eu
 if [ "$1" = "--help" ]; then
     echo 'Usage: --cli -p --print --output-format'
     exit 0
 fi
 root=${{0%/*}}
+pwd > "$root/cwd"
 for arg in "$@"; do
     case "$arg" in
         *'{BODY}'*) printf '%s\n' "$arg" >> "$root/prompt" ;;
@@ -61,11 +74,39 @@ if [ -e "$root/hold" ]; then
     printf '%s\n' '{init}' '{init}'
     while [ -e "$root/hold" ]; do /bin/sleep 0.02; done
 fi
+if [ -e "$root/fail" ]; then
+    echo 'controlled adapter failure' >&2
+    exit 7
+fi
 printf '%s\n' '{output}'
 "#
-    );
-    fs::write(&bin, script).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // A .cmd shim corrupts multiline prompts and quoted arguments. Compile
+        // a tiny native process once, then copy it beside each test fixture.
+        static HELPER: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let helper = HELPER.get_or_init(|| {
+            let build = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new("rustc")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/adapter_cli.rs"
+                ))
+                .arg("-o")
+                .arg(build.path().join("mock.exe"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed to build native test fixture");
+            fs::read(build.path().join("mock.exe")).unwrap()
+        });
+        fs::write(&bin, helper).unwrap();
+        fs::write(root.join("init"), init.to_string()).unwrap();
+        fs::write(root.join("result"), output.to_string()).unwrap();
+    }
 
     macro_rules! cli {
         ($runtime:expr, $layout:expr) => {
@@ -104,6 +145,10 @@ printf '%s\n' '{output}'
         "codebuddy_cn" => cli!(
             CodeBuddyRuntimeAdapter::new(CodeBuddyVariant::Cn),
             CodeBuddyLayout::from_roots(root, root, root)
+        ),
+        "kimi" => cli!(
+            KimiRuntimeAdapter::new(),
+            KimiLayout::from_roots(root, root)
         ),
         "pi" => cli!(PiRuntimeAdapter::new(), PiLayout::from_roots(root, root)),
         _ => unreachable!(),
@@ -156,6 +201,10 @@ impl Fixture {
                 .unwrap();
         }
         state.store.ensure_room(Some(ROOM), None).unwrap();
+        state
+            .store
+            .add_room_members(ROOM, &[peer.into(), SOURCE.into()])
+            .unwrap();
         Self { state, dir }
     }
 
@@ -168,7 +217,11 @@ impl Fixture {
     }
 
     async fn start(&self, req: SendMessageRequest) -> DeliveryRecord {
-        let mut sent = self.send(req).await;
+        let sent = self.send(req).await;
+        self.start_sent(sent).await
+    }
+
+    async fn start_sent(&self, mut sent: SendMessageResponse) -> DeliveryRecord {
         assert_eq!(sent.deliveries.len(), 1);
         let d = sent.deliveries.remove(0);
         run_queue_tick(&self.state).await.unwrap();
@@ -192,6 +245,10 @@ impl Fixture {
     }
 
     async fn delivered(&self, d: &DeliveryRecord) {
+        self.delivered_to(d, SID).await;
+    }
+
+    async fn delivered_to(&self, d: &DeliveryRecord, session: &str) {
         let row = timeout(LIMIT, async {
             loop {
                 let row = self.row(d);
@@ -204,7 +261,7 @@ impl Fixture {
         .await
         .expect("adapter did not finish");
         assert_eq!(row.status, DeliveryStatus::Delivered);
-        assert_eq!(row.target_session.as_deref(), Some(SID));
+        assert_eq!(row.target_session.as_deref(), Some(session));
         assert_eq!(row.attempts, 1);
     }
 
@@ -244,7 +301,12 @@ async fn rc04_new_cli_session_routes_before_exit_without_ui() {
     let f = Fixture::new("claude");
     let hold = f.dir.path().join("hold");
     fs::write(&hold, []).unwrap();
-    let d = f.start(request("human", "claude", BODY)).await;
+    let mut req = request("human", "claude", BODY);
+    req.targets[0].session_strategy = SessionStrategy::New {
+        title: None,
+        cwd: Some(f.dir.path().to_string_lossy().into_owned()),
+    };
+    let d = f.start(req).await;
     // Busy on the native ID proves that the real parser and discovery callback ran.
     timeout(LIMIT, async {
         while !f
@@ -286,6 +348,24 @@ async fn rc04_new_cli_session_routes_before_exit_without_ui() {
     fs::remove_file(hold).unwrap();
     f.delivered(&d).await;
     f.prompt();
+    let cwd = fs::read_to_string(f.dir.path().join("cwd")).unwrap();
+    assert_eq!(
+        fs::canonicalize(cwd.trim()).unwrap(),
+        f.dir.path().canonicalize().unwrap()
+    );
+    let messages = f.state.store.list_room_messages(ROOM, 20).unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.content == "interim update")
+            .count(),
+        1
+    );
+    let final_replies = messages
+        .into_iter()
+        .filter(|m| m.content == FINAL)
+        .collect::<Vec<_>>();
+    check_reply(&final_replies, &d);
     assert_eq!(before_exit.status, DeliveryStatus::Dispatched);
     assert_eq!(routed.target_peer, "claude");
     assert_eq!(
@@ -298,8 +378,11 @@ async fn rc04_new_cli_session_routes_before_exit_without_ui() {
 
 // Exercise the Hub's real socket handler and the bundled DSH runtime. An
 // application-level ping is a fence because the socket processes frames in order.
+type TestSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
 struct Desktop {
-    socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    addr: std::net::SocketAddr,
+    socket: TestSocket,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -318,14 +401,35 @@ impl Desktop {
                 "/ws/adapter/{peer_id}",
                 axum::routing::get(ws_adapter_handler),
             )
+            .route("/ws/ui", axum::routing::get(ws_ui_handler))
             .with_state(f.state.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (socket, _) = connect_async(format!("ws://{addr}/ws/adapter/dsh"))
             .await
             .unwrap();
-        let mut desktop = Self { socket, server };
+        let mut desktop = Self {
+            addr,
+            socket,
+            server,
+        };
         desktop.fence().await;
         desktop
+    }
+
+    async fn ui(&self) -> TestSocket {
+        let (mut ui, _) = connect_async(format!("ws://{}/ws/ui", self.addr))
+            .await
+            .unwrap();
+        next_ui_payload(&mut ui, "snapshot").await;
+        ui
+    }
+
+    async fn send_raw(&mut self, frame: Value) {
+        self.socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+        self.fence().await;
     }
 
     async fn send(&mut self, frame: WsAdapterMessage) {
@@ -442,7 +546,8 @@ async fn dsh_completion(wait_first: bool) {
     let mut published = Vec::new();
     while let Ok(event) = ui.try_recv() {
         if let WsUiEvent::MessageCreated(m) = event {
-            published.push(m);
+            assert_eq!(m.channel_id, "main");
+            published.push(m.message);
         }
     }
     check_reply(&published, &d);
@@ -607,4 +712,487 @@ envelope_cases! {
     rc15_qoder => "qoder",
     rc15_codebuddy => "codebuddy_cn",
     rc15_pi => "pi",
+    rc15_kimi => "kimi",
+}
+
+impl Desktop {
+    async fn inject_as(
+        &mut self,
+        f: &Fixture,
+        sent: SendMessageResponse,
+        sid: &str,
+        channel: &str,
+    ) -> Value {
+        let d = f.start_sent(sent).await;
+        self.rpc("create_session", json!({"session_id":sid})).await;
+        let p = self.rpc("inject_prompt", json!({})).await;
+        assert_eq!(p["room_id"], ROOM);
+        assert_eq!(p["message_id"], d.message_id);
+        assert_eq!(p["session_id"], sid);
+        assert_eq!(p["channel_id"], channel);
+        assert!(
+            p["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("channel_id={channel}"))
+        );
+        f.delivered_to(&d, sid).await;
+        p
+    }
+
+    async fn complete_as(&mut self, p: &Value, content: &str, tokens: u64) {
+        let frame = json!({
+            "type":"turn_completed","peer_id":"dsh","room_id":p["room_id"],"session_id":p["session_id"],
+            "message_id":p["message_id"],"request_id":p["request_id"],"content":content,
+            "token_usage":{"total_tokens":tokens},
+        });
+        self.send_raw(frame).await;
+    }
+}
+
+async fn next_ui_payload(ui: &mut TestSocket, kind: &str) -> Value {
+    timeout(LIMIT, async {
+        loop {
+            let msg = ui.next().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if frame["type"] == kind {
+                return frame["payload"].clone();
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing UI event {kind}"))
+}
+
+#[tokio::test]
+async fn t11_dsh_opposite_completion_order_keeps_channels_usage_and_notifications_separate() {
+    use flock_hub::queue::{ChannelSendRequest, validate_and_enqueue_channel};
+    let f = Fixture::new("dsh");
+    let mut desktop = Desktop::connect(&f).await;
+    let sent = f.send(request("human", "dsh", "task-A")).await;
+    let a = desktop.inject_as(&f, sent, "session-A", "main").await;
+    let mut child = ChannelSendRequest::from(request("human", "dsh", "task-B"));
+    child.channel_peers = Some(vec![SOURCE.into(), "dsh".into()]);
+    let sent = validate_and_enqueue_channel(&f.state, child).await.unwrap();
+    let channel_b = sent.channel_id;
+    assert_ne!(channel_b, "main");
+    let b = desktop
+        .inject_as(&f, sent.response, "session-B", &channel_b)
+        .await;
+    let inbox = f.state.hub_inbox();
+    let mut ui = f.state.ui_tx.subscribe();
+    let wait_a = inbox.wait_room_messages_in_channel(
+        &f.state.store,
+        ROOM,
+        "main",
+        Some("human"),
+        None,
+        a["message_id"].as_str(),
+        60,
+    );
+    let wait_b = inbox.wait_room_messages_in_channel(
+        &f.state.store,
+        ROOM,
+        &channel_b,
+        Some("human"),
+        None,
+        b["message_id"].as_str(),
+        60,
+    );
+    tokio::pin!(wait_a, wait_b);
+    assert!(poll!(wait_a.as_mut()).is_pending());
+    assert!(poll!(wait_b.as_mut()).is_pending());
+
+    // A delayed callback from an older attempt cannot release the new turn.
+    let mut stale = b.clone();
+    stale["request_id"] = json!("old-attempt");
+    desktop.complete_as(&stale, "incorrect", 999).await;
+    assert!(poll!(wait_b.as_mut()).is_pending());
+    assert_eq!(
+        f.state
+            .store
+            .get_session("dsh", "session-B")
+            .unwrap()
+            .unwrap()
+            .run_state,
+        RunState::Busy
+    );
+
+    desktop.complete_as(&b, "answer-B", 22).await;
+    let Poll::Ready(observed) = poll!(wait_b.as_mut()) else {
+        panic!("B waited past socket fence")
+    };
+    let observed = observed.unwrap();
+    assert_eq!(observed.messages.len(), 1);
+    let result_b = &observed.messages[0];
+    assert_eq!(result_b.from_session.as_deref(), Some("session-B"));
+    assert_eq!(result_b.reply_to.as_deref(), b["message_id"].as_str());
+    assert_eq!(result_b.content, "answer-B");
+    assert_eq!(result_b.token_usage.as_ref().unwrap().total_tokens, 22);
+    assert!(poll!(wait_a.as_mut()).is_pending());
+
+    desktop.complete_as(&b, "answer-B", 999).await;
+    assert!(poll!(wait_a.as_mut()).is_pending());
+    desktop.complete_as(&a, "answer-A", 11).await;
+    let Poll::Ready(observed) = poll!(wait_a.as_mut()) else {
+        panic!("A waited past socket fence")
+    };
+    let observed = observed.unwrap();
+    assert_eq!(observed.messages.len(), 1);
+    let result_a = &observed.messages[0];
+    assert_eq!(result_a.from_session.as_deref(), Some("session-A"));
+    assert_eq!(result_a.reply_to.as_deref(), a["message_id"].as_str());
+    assert_eq!(result_a.content, "answer-A");
+    assert_eq!(result_a.token_usage.as_ref().unwrap().total_tokens, 11);
+    assert_eq!(f.state.store.list_room_messages(ROOM, 10).unwrap().len(), 4);
+    let mut published = Vec::new();
+    while let Ok(event) = ui.try_recv() {
+        if let WsUiEvent::MessageCreated(row) = event {
+            published.push((row.channel_id, row.message.id));
+        }
+    }
+    assert_eq!(
+        published,
+        [
+            (channel_b.clone(), result_b.id.clone()),
+            ("main".into(), result_a.id.clone())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn t11_explicit_reply_and_repeated_dsh_completion_publish_once() {
+    let f = Fixture::new("dsh");
+    let mut desktop = Desktop::connect(&f).await;
+    let sent = f.send(request("human", "dsh", BODY)).await;
+    let parent = sent.message_id.clone();
+    let p = desktop.inject_as(&f, sent, SID, "main").await;
+    let mut ui = f.state.ui_tx.subscribe();
+    let mut response = request("dsh", "human", FINAL);
+    response.from_session = Some(SID.into());
+    response.reply_to = Some(parent);
+    let sent = f.send(response).await;
+    desktop.complete_as(&p, FINAL, 33).await;
+    desktop.complete_as(&p, FINAL, 99).await;
+    let rows = f.state.store.list_room_messages(ROOM, 20).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].id, sent.message_id);
+    assert_eq!(
+        rows[1].token_usage.as_ref().map(|u| u.total_tokens),
+        Some(33)
+    );
+    let mut published = Vec::new();
+    while let Ok(event) = ui.try_recv() {
+        if let WsUiEvent::MessageCreated(row) = event {
+            published.push(row.message.id);
+        }
+    }
+    assert_eq!(published, [sent.message_id]);
+}
+
+#[tokio::test]
+async fn t10_gui_stop_after_progress_flushes_final_once_in_original_channel() {
+    use flock_adapter_antigravity::AntigravityHookPayload;
+    use flock_hub::queue::{ChannelSendRequest, validate_and_enqueue_channel};
+    let dir = tempfile::tempdir().unwrap();
+    let state = HubState::new(FlockStore::open(dir.path()).unwrap());
+    state.store.ensure_room(Some(ROOM), None).unwrap();
+    state
+        .store
+        .add_room_members(ROOM, &["antigravity".into(), "claude".into()])
+        .unwrap();
+    state.spawn_antigravity_reply_worker();
+    let mut prompt = ChannelSendRequest::from(request("human", "antigravity", BODY));
+    prompt.channel_peers = Some(vec!["antigravity".into(), "claude".into()]);
+    let sent = validate_and_enqueue_channel(&state, prompt).await.unwrap();
+    let parent = sent.response.message_id;
+    let transcript = dir.path().join("transcript.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let adapter = state.antigravity_adapter();
+    adapter
+        .tailer()
+        .start_tail_with_reply_tracking(
+            None,
+            "antigravity".into(),
+            SID.into(),
+            ROOM.into(),
+            parent.clone(),
+            "human".into(),
+            0,
+            flock_core::now_unix_ms(),
+            transcript.clone(),
+            true,
+        )
+        .await;
+    let mut progress = request("antigravity", "human", "interim update");
+    progress.reply_to = Some(parent.clone());
+    progress.from_session = Some(SID.into());
+    let update = validate_and_enqueue(&state, progress).await.unwrap();
+    assert!(adapter.tailer().is_tailing(SID).await);
+    let inbox = state.hub_inbox();
+    let wait = inbox.wait_room_messages_in_channel(
+        &state.store,
+        ROOM,
+        &sent.channel_id,
+        Some("human"),
+        None,
+        Some(&update.message_id),
+        60,
+    );
+    tokio::pin!(wait);
+    assert!(poll!(wait.as_mut()).is_pending());
+    let mut line =
+        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":FINAL})
+            .to_string();
+    line.push(char::from(10));
+    fs::write(&transcript, line).unwrap();
+    let event = AntigravityHookPayload {
+        conversation_id: Some(SID.into()),
+        fully_idle: Some(true),
+        continuation_active: Some(false),
+        transcript_path: Some(transcript.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        adapter.handle_hook("Stop", &event, None).await.unwrap();
+    }
+    let final_row = timeout(LIMIT, wait)
+        .await
+        .expect("Stop did not wake waiter")
+        .unwrap();
+    assert_eq!(final_row.messages.len(), 1);
+    let reply = &final_row.messages[0];
+    assert_eq!(reply.reply_to.as_deref(), Some(parent.as_str()));
+    assert_eq!(reply.content, FINAL);
+    assert_eq!(reply.from_session.as_deref(), Some(SID));
+    assert_eq!(
+        state.store.message_channel_id(ROOM, &reply.id).unwrap(),
+        Some(sent.channel_id.clone())
+    );
+    assert_eq!(state.store.list_room_messages(ROOM, 10).unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn t05_dsh_completion_before_injection_ack_uses_discovered_session() {
+    let f = Fixture::new("dsh");
+    let mut desktop = Desktop::connect(&f).await;
+    let claim = f.start(request("human", "dsh", BODY)).await;
+    desktop
+        .rpc("create_session", json!({"session_id":SID}))
+        .await;
+    let WsAdapterMessage::RpcRequest { id, method, params } = desktop.receive().await else {
+        panic!("expected injection");
+    };
+    assert_eq!(method, "inject_prompt");
+    let running = f.row(&claim);
+    assert_eq!(running.status, DeliveryStatus::Dispatched);
+    assert_eq!(running.target_session.as_deref(), Some(SID));
+    assert_eq!(running.attempts, 1);
+    desktop.complete_as(&params, FINAL, 17).await;
+    desktop
+        .send(WsAdapterMessage::RpcResponse {
+            id,
+            ok: true,
+            result: Some(json!({})),
+            error: None,
+        })
+        .await;
+    f.delivered(&claim).await;
+    let rows = f.state.store.list_room_messages(ROOM, 20).unwrap();
+    check_reply(&rows[1..], &claim);
+    assert_eq!(
+        f.state
+            .store
+            .get_session("dsh", SID)
+            .unwrap()
+            .unwrap()
+            .run_state,
+        RunState::Idle
+    );
+}
+
+#[tokio::test]
+async fn t05_cli_failure_after_discovery_finishes_current_attempt_once() {
+    let f = Fixture::new("claude");
+    let hold = f.dir.path().join("hold");
+    fs::write(&hold, []).unwrap();
+    fs::write(f.dir.path().join("fail"), []).unwrap();
+    let d = f.start(request("human", "claude", BODY)).await;
+    timeout(LIMIT, async {
+        while f.row(&d).target_session.as_deref() != Some(SID) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("CLI discovery barrier");
+    let running = f.row(&d);
+    assert_eq!(running.status, DeliveryStatus::Dispatched);
+    fs::remove_file(hold).unwrap();
+    let failed = timeout(LIMIT, async {
+        loop {
+            let row = f.row(&d);
+            if row.status != DeliveryStatus::Dispatched {
+                break row;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("CLI failure did not resolve the running attempt");
+    assert_eq!(failed.status, DeliveryStatus::Failed);
+    assert_eq!(failed.attempts, 1);
+    assert_eq!(failed.target_session.as_deref(), Some(SID));
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("controlled adapter failure")
+    );
+    assert_eq!(
+        f.state
+            .store
+            .get_session("claude", SID)
+            .unwrap()
+            .unwrap()
+            .run_state,
+        RunState::Idle
+    );
+    f.prompt();
+}
+
+#[tokio::test]
+async fn t12_ui_socket_preserves_message_envelope_and_child_channel_in_stream() {
+    use flock_hub::queue::{ChannelSendRequest, validate_and_enqueue_channel};
+    let f = Fixture::new("dsh");
+    let mut desktop = Desktop::connect(&f).await;
+    let mut ui = desktop.ui().await;
+    let mut request = request(SOURCE, "dsh", BODY);
+    request.attachments = Some(vec![Attachment {
+        name: "note.txt".into(),
+        mime_type: Some("text/plain".into()),
+        text: Some("review".into()),
+        uri: None,
+    }]);
+    let mut child = ChannelSendRequest::from(request);
+    child.channel_peers = Some(vec![SOURCE.into(), "dsh".into()]);
+    let sent = validate_and_enqueue_channel(&f.state, child).await.unwrap();
+    let incoming = next_ui_payload(&mut ui, "message_created").await;
+    assert_eq!(incoming["id"], sent.response.message_id);
+    assert_eq!(incoming["channel_id"], sent.channel_id);
+    assert_eq!(incoming["from_session"], ORIGIN);
+    assert_eq!(incoming["targets"], json!(["dsh"]));
+    assert_eq!(incoming["expected_reply_to"], SOURCE);
+    assert_eq!(incoming["attachments"][0]["name"], "note.txt");
+    assert_eq!(incoming["action_required"], false);
+    assert_eq!(incoming["claimed_now"], false);
+    let p = desktop
+        .inject_as(&f, sent.response, SID, &sent.channel_id)
+        .await;
+    desktop.send_raw(json!({
+        "type": "stream_delta", "peer_id": "dsh", "session_id": SID, "request_id": "old-attempt",
+        "room_id": ROOM, "message_id": p["message_id"], "delta": "stale"
+    })).await;
+    desktop
+        .send_raw(json!({
+            "type": "stream_delta", "peer_id": "dsh", "session_id": SID,
+            "room_id": ROOM, "message_id": "foreign-parent", "delta": "wrong"
+        }))
+        .await;
+    desktop
+        .send_raw(json!({
+            "type": "stream_delta", "peer_id": "dsh", "session_id": SID,
+            "room_id": ROOM, "delta": "correct"
+        }))
+        .await;
+    let stream = next_ui_payload(&mut ui, "stream_delta").await;
+    assert_eq!(stream["channel_id"], sent.channel_id);
+    assert_eq!(stream["message_id"], p["message_id"]);
+    assert_eq!(stream["delta"], "correct");
+    desktop.complete_as(&p, FINAL, 44).await;
+    let final_row = next_ui_payload(&mut ui, "message_created").await;
+    assert_eq!(final_row["channel_id"], sent.channel_id);
+    assert_eq!(final_row["reply_to"], p["message_id"]);
+    assert_eq!(final_row["from_session"], SID);
+    assert_eq!(final_row["content"], FINAL);
+    assert_eq!(final_row["token_usage"]["total_tokens"], 44);
+}
+
+#[tokio::test]
+async fn t11_failed_generation_releases_session_but_cannot_finish_the_next_request() {
+    let f = Fixture::new("dsh");
+    let mut desktop = Desktop::connect(&f).await;
+    let sent = f.send(request("human", "dsh", BODY)).await;
+    let first = desktop.inject_as(&f, sent, SID, "main").await;
+    let failed = json!({
+        "type":"session_state_changed", "peer_id":"dsh", "session_id": SID,
+        "run_state":"idle", "failed_request_id": first["request_id"]
+    });
+    desktop.send_raw(failed.clone()).await;
+    assert_eq!(
+        f.state
+            .store
+            .get_session("dsh", SID)
+            .unwrap()
+            .unwrap()
+            .run_state,
+        RunState::Idle
+    );
+    let mut req = request("human", "dsh", "next question");
+    req.targets[0].session_strategy = SessionStrategy::Existing {
+        session_id: SID.into(),
+        fallback_to_new: false,
+    };
+    let (d, _) = tokio::join!(
+        f.start(req),
+        desktop.rpc(
+            "list_sessions",
+            json!([{"session_id": SID, "run_state": "idle"}])
+        )
+    );
+    let second = desktop.rpc("inject_prompt", json!({})).await;
+    f.delivered(&d).await;
+    desktop.send_raw(failed).await;
+    desktop.complete_as(&first, "stale", 99).await;
+    assert_eq!(
+        f.state
+            .store
+            .get_session("dsh", SID)
+            .unwrap()
+            .unwrap()
+            .run_state,
+        RunState::Busy
+    );
+    desktop.complete_as(&second, FINAL, 71).await;
+    let rows = f.state.store.list_room_messages(ROOM, 20).unwrap();
+    assert_eq!(rows.len(), 3);
+    check_reply(&rows[2..], &d);
+}
+
+#[tokio::test]
+async fn t11_dsh_cancel_rejects_mismatched_ack_and_discards_only_confirmed_late_results() {
+    for (ack, confirmed) in [
+        (json!({"cancelled":true,"session_id":"other"}), false),
+        (json!({"cancelled":false,"session_id":SID}), false),
+        (json!({"cancelled":true,"session_id":SID}), true),
+    ] {
+        let f = Fixture::new("dsh");
+        let mut desktop = Desktop::connect(&f).await;
+        let sent = f.send(request("human", "dsh", BODY)).await;
+        let p = desktop.inject_as(&f, sent, SID, "main").await;
+        let adapter = f.state.runtime_adapter(HarnessKind::DshDesktop).unwrap();
+        let peer = f.state.store.get_peer("dsh").unwrap().unwrap();
+        let (result, params) = tokio::join!(
+            adapter.cancel_session(&peer, SID),
+            desktop.rpc("cancel_session", ack),
+        );
+        assert_eq!(params["session_id"], SID);
+        assert_eq!(result.is_ok(), confirmed);
+        desktop.complete_as(&p, FINAL, 53).await;
+        let rows = f.state.store.list_room_messages(ROOM, 20).unwrap();
+        assert_eq!(rows.len(), if confirmed { 1 } else { 2 });
+        if !confirmed {
+            assert_eq!(rows[1].content, FINAL);
+        }
+    }
 }

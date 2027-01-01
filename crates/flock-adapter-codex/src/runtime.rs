@@ -7,8 +7,7 @@
 //! - New room sessions when permitted, with workspace matching for reuse-only peers.
 //! - Cancel-safe RAII [`BusySessionGuard`] tracking in-flight dispatches and restoring `RunState::Idle`
 //!   even on error or future cancellation/drop.
-//! - Anti-echo (`sentViaFlockSend` tracking via both `on_outbound_message` and `FlockStore` room history)
-//!   to suppress duplicate stdout `direct_reply` when `flock_send` already posted during the turn.
+//! - Native final text is returned to the Hub for per-parent reply reconciliation.
 
 use crate::app_server::{
     CodexAppServerError, CodexAppServerRequest, DEFAULT_APP_SERVER_HANDSHAKE_TIMEOUT,
@@ -25,9 +24,9 @@ use crate::sessiongraph::{locate_codex_session_log, scan_codex_sessions};
 use async_trait::async_trait;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
-    ChatMessage, CodexPermissionMode, DispatchPreference, FlockError, HarnessKind,
+    CodexPermissionMode, DispatchPreference, FlockError, HarnessKind,
     HarnessRuntimeAdapter, PeerProfile, Result, RunState, SessionFilter, SessionRef,
-    SessionStrategy, WsUiEvent, now_unix_ms, now_unix_secs,
+    SessionStrategy, WsUiEvent, now_unix_secs,
 };
 use flock_store::FlockStore;
 use std::collections::{HashMap, HashSet};
@@ -221,8 +220,6 @@ pub struct CodexRuntimeAdapter {
     elicitation_factory: Option<ElicitationHandlerFactory>,
     interactive_approval: Option<InteractiveApprovalCallback>,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
-    /// `(room_id, peer_id) -> latest outbound message timestamp_ms` recorded via `on_outbound_message`.
-    sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
     /// Incremental parse cache keyed by rollout file path: `(mtime_ms, size_bytes, session_ref)`.
     session_file_cache: Arc<SessionFileCache>,
     /// Cached `session_index.jsonl` titles keyed by `(mtime_ms, size_bytes)`.
@@ -259,7 +256,6 @@ impl CodexRuntimeAdapter {
             elicitation_factory: None,
             interactive_approval: None,
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
-            sent_via_flock_send: StdMutex::new(HashMap::new()),
             session_file_cache: Arc::new(StdMutex::new(HashMap::new())),
             titles_cache: Arc::new(StdMutex::new(None)),
         }
@@ -382,26 +378,6 @@ impl CodexRuntimeAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&(peer_id.to_string(), session_key.to_string()))
-    }
-
-    fn was_sent_via_flock_send(&self, room_id: &str, peer_id: &str, since_ms: i64) -> bool {
-        let in_memory = self
-            .sent_via_flock_send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(room_id.to_string(), peer_id.to_string()))
-            .is_some_and(|&ts| ts >= since_ms);
-        if in_memory {
-            return true;
-        }
-        if let Some(ref store) = self.store
-            && let Ok(msgs) = store.list_room_messages(room_id, 50)
-        {
-            return msgs
-                .iter()
-                .any(|m| m.from_peer == peer_id && m.created_at >= since_ms);
-        }
-        false
     }
 
     fn scan_local_sessions_cached(
@@ -934,7 +910,6 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             });
         };
 
-        let dispatch_started_at = now_unix_ms();
         if !req.is_new_session {
             self.emit_session_state(
                 &req.peer.id,
@@ -1067,15 +1042,7 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             ));
         }
 
-        // Anti-echo: if Codex already posted into the room via `flock_send` during this turn,
-        // suppress duplicate stdout `direct_reply`.
-        let direct_reply = if outcome.used_queue_fallback
-            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at)
-        {
-            None
-        } else {
-            outcome.reply_text
-        };
+        let direct_reply = (!outcome.used_queue_fallback).then_some(outcome.reply_text).flatten();
 
         // The busy guard has already registered the discovered thread.
         if created
@@ -1096,18 +1063,6 @@ impl HarnessRuntimeAdapter for CodexRuntimeAdapter {
             direct_reply,
             token_usage: None,
         })
-    }
-
-    async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
-        let key = (message.room_id.clone(), peer_id.to_string());
-        let mut map = self
-            .sent_via_flock_send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key).or_insert(message.created_at);
-        if message.created_at > *entry {
-            *entry = message.created_at;
-        }
     }
 }
 
@@ -1331,7 +1286,7 @@ mod tests {
                 session_id: "target".to_string(),
                 fallback_to_new: false,
             },
-            messages: vec![ChatMessage {
+            messages: vec![flock_core::ChatMessage {
                 id: "msg-1".to_string(),
                 room_id: "room-1".to_string(),
                 from_peer: sender.to_string(),

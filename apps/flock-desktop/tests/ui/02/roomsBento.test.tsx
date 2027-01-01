@@ -1,3 +1,4 @@
+import "../shared/reactInputHost";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../src/PreferencesContext";

@@ -1,3 +1,4 @@
+import "../../shared/reactInputHost";
 import { type ReactNode } from "react";
 import { expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../../src/PreferencesContext";

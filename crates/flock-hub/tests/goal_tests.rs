@@ -522,6 +522,8 @@ async fn forget_to_report_fallback_and_authorization_guards() {
 #[tokio::test]
 async fn mcp_tools_list_exposes_flock_goal() {
     let (state, _dir) = make_state();
+    let memory = state.modules.status(&state, flock_core::ModuleId::Memory).await;
+    let worktree = state.modules.status(&state, flock_core::ModuleId::Worktree).await;
     let addr = start_http_hub(state).await;
     let http = reqwest::Client::new();
     let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
@@ -582,8 +584,12 @@ async fn mcp_tools_list_exposes_flock_goal() {
         .unwrap();
     let list_resp = parse_mcp_json_or_sse(list_http_resp).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
-    assert!(tools.iter().any(|t| t["name"] == "flock_memory"));
+    let has_memory = tools.iter().any(|t| t["name"] == "flock_memory");
+    let has_worktree = tools.iter().any(|t| t["name"] == "flock_worktree");
+    assert_eq!(tools.len(), 15 + usize::from(has_memory) + usize::from(has_worktree));
+    assert_eq!(has_memory, memory.installed && memory.enabled);
+    assert_eq!(has_worktree, worktree.installed && worktree.enabled);
+    assert!(tools.iter().any(|t| t["name"] == "flock_room_summary"));
     assert!(
         tools.iter().any(|t| t["name"] == "flock_request_approval"),
         "flock_request_approval must be exposed in MCP tools/list"

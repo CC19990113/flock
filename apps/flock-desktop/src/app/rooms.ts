@@ -1,16 +1,70 @@
 import type { RoomStore } from "../features/rooms";
+import { messageReceipts } from "../features/rooms/timeline/v2/roomCoord";
 import { subscribeWs } from "../runtime";
 import { subscribeScope } from "../runtime/scope";
-import type { Room } from "../types";
+import type { ChatMessage, Room } from "../types";
 
 export type RoomChanges = Map<string, "activity" | "replace">;
+
+// A push and a history read may carry different projections of the same
+// immutable message. Missing fields on one transport cannot erase ownership
+// or cause a delayed page to relabel a delivered request as pending.
+export function mergeRoomMessage(known: ChatMessage | undefined, incoming: ChatMessage): ChatMessage {
+  if (!known) return incoming;
+  if (known.room_id !== incoming.room_id || known.id !== incoming.id ||
+      (known.channel_id && incoming.channel_id && known.channel_id !== incoming.channel_id) ||
+      (known.request_id && incoming.request_id && known.request_id !== incoming.request_id)) return known;
+  const merged = { ...incoming, ...known };
+  for (const key of ["request_id", "root_request_id", "turn_id", "parent_turn_id", "round_id",
+    "return_channel_id", "return_message_id", "return_peer", "return_session", "source_message_id",
+    "actor", "expected_reply_to"] as const) {
+    if (known[key] == null && incoming[key] != null) merged[key] = incoming[key];
+  }
+  const stages = ["pending_answer", "pending_summary", "delivered"];
+  if (stages.indexOf(incoming.request_status ?? "") > stages.indexOf(known.request_status ?? "")) {
+    merged.request_status = incoming.request_status;
+  }
+  if (incoming.token_usage && !known.token_usage) merged.token_usage = incoming.token_usage;
+  if (incoming.purpose && !known.purpose) merged.purpose = incoming.purpose;
+  if (incoming.request_stopped) merged.request_stopped = true;
+  if (!known.targets?.length && incoming.targets?.length) merged.targets = incoming.targets;
+  if (incoming.deliveries) merged.deliveries = messageReceipts(known, incoming.deliveries);
+  return merged;
+}
+
+// A cleared room can still carry a revision. An unversioned null cannot
+// supersede a known summary, and a new authority can restart the sequence.
+export function compareRoomSummary(a: Room, b: Room): number {
+  return (a.authority_epoch ?? 0) - (b.authority_epoch ?? 0) ||
+    (a.summary?.rev ?? a.summary_rev ?? -1) - (b.summary?.rev ?? b.summary_rev ?? -1);
+}
+
+export function withRoomSummary(room: Room, source: Room): Room {
+  return {
+    ...room,
+    summary: source.summary,
+    summary_rev: source.summary_rev,
+    authority_epoch: source.authority_epoch,
+    authority_hub_id: source.authority_hub_id,
+  };
+}
 
 // A message can precede the first list and create a placeholder. It updates
 // the clock only, whereas a full room event (including deletion) wins outright.
 export function mergeRoomList(list: Room[], live: Room[], changes: RoomChanges): Room[] {
-  if (!changes.size) return list;
-  const merged = new Map(list.map(room => [room.id, room]));
   const latest = new Map(live.map(room => [room.id, room]));
+  const merged = new Map<string, Room>();
+  for (const listed of list) {
+    const current = latest.get(listed.id);
+    // A legacy full snapshot with no revision is the only way an old Hub
+    // can report a clear. Never let one erase a versioned clear or update.
+    const legacyClear = !listed.summary && listed.summary_rev === undefined &&
+      current?.summary_rev === undefined && !current?.authority_epoch && !listed.authority_epoch;
+    const next = current && !legacyClear && compareRoomSummary(listed, current) <= 0
+      ? withRoomSummary(listed, current) : listed;
+    merged.set(listed.id, current && current.updated_at > next.updated_at
+      ? { ...next, updated_at: current.updated_at } : next);
+  }
   for (const [id, change] of changes) {
     const current = latest.get(id);
     const listed = merged.get(id);

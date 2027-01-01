@@ -2,7 +2,7 @@ use crate::adapter::InboundMode;
 use crate::federation::{DiscoveredLanNode, FederationPairRequest};
 use crate::schedule::{ScheduleDeletedPayload, ScheduleRunRecord, ScheduledTask};
 use crate::types::{
-    Attachment, ChatMessage, DeliveryRecord, GoalDetail, HarnessKind, HarnessTarget, PeerProfile,
+    Attachment, ChannelMessage, DeliveryRecord, GoalDetail, HarnessKind, HarnessTarget, PeerProfile,
     Room, RoomApproval, RunState, SessionRef, TargetRoute,
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ pub struct HealthResponse {
 pub struct PeerStatusSummary {
     #[serde(flatten)]
     pub profile: PeerProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_node_id: Option<String>,
     pub online: bool,
     pub active_sessions: usize,
     pub queued_deliveries: usize,
@@ -61,6 +63,8 @@ pub struct SleepStatusPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusResponse {
+    #[serde(default)]
+    pub local_node_id: String,
     pub paused: bool,
     pub uptime_secs: u64,
     pub peers_online: usize,
@@ -489,7 +493,7 @@ pub enum WsUiEvent {
     PeerUpdated(PeerStatusSummary),
     SessionUpdated(SessionRef),
     SessionsBatch(SessionsBatchPayload),
-    MessageCreated(ChatMessage),
+    MessageCreated(ChannelMessage),
     RoomUpdated(Room),
     RoomDeleted(RoomDeletedPayload),
     DeliveryUpdated(DeliveryRecord),

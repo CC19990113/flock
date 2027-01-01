@@ -920,7 +920,7 @@ async fn runtime_list_sessions_and_workspace_aligned_auto_routing() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
+async fn runtime_dispatch_streaming_busy_guard_and_native_reply() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let qoder_home = home.join(".qoder");
@@ -1031,7 +1031,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
     assert!(saw_delta);
     assert!(saw_idle);
 
-    // 2. Echo suppression via `on_outbound_message`
+    // 2. Preserve final text after `on_outbound_message`
     let future_msg = make_chat_msg("m-out", "room-echo", "qoder", "already posted", now_unix_ms() + 60_000);
     runtime.on_outbound_message("qoder", &future_msg).await;
     let suppressed = runtime
@@ -1053,9 +1053,9 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
         .await
         .unwrap();
     assert!(suppressed.delivered);
-    assert_eq!(suppressed.direct_reply, None);
+    assert_eq!(suppressed.direct_reply.as_deref(), Some("Hello from Qoder"));
 
-    // 3. Echo suppression via stream `flock_send` tool call & BusySessionGuard concurrency
+    // 3. Preserve final text after stream `flock_send` tool call & BusySessionGuard concurrency
     let fake_cli_flock_send = tmp.path().join("fake-qoder-send");
     write_executable(
         &fake_cli_flock_send,
@@ -1102,7 +1102,7 @@ async fn runtime_dispatch_streaming_busy_guard_and_dual_echo_suppression() {
 
     let out1 = h1.await.unwrap();
     assert!(out1.delivered);
-    assert_eq!(out1.direct_reply, None);
+    assert_eq!(out1.direct_reply.as_deref(), Some("redundant stdout"));
     assert!(runtime_send.is_session_idle(&make_qoder_peer(false, DispatchPreference::CliOnly), "q-live-2").await.unwrap());
 }
 

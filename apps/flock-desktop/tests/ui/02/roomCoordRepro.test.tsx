@@ -21,7 +21,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 const { api } = backend;
 const other = { ...room, id: "room-b", title: "Room B" };
 const rooms = [room, other];
-const request: ChatMessage = { ...message, from_peer: "human", content: "First request" };
+const request: ChatMessage = { ...message, channel_id: "main", from_peer: "human", content: "First request" };
 const incoming = { ...request, id: "incoming", created_at: request.created_at + 1, content: "Follow-up" };
 const inB = { ...request, room_id: other.id, id: "in-b", content: "Only in B" };
 const queued: DeliveryRecord = {
@@ -80,6 +80,7 @@ async function mount(firstHistory: Promise<ChatMessage[]> = Promise.resolve([req
   vi.spyOn(api, "status").mockResolvedValue({ ...status, peers: [] });
   // Start the first history read from the WS baseline, never from bootstrap.
   vi.spyOn(api, "listRooms").mockResolvedValue([]);
+  vi.spyOn(api, "listRoomChannels").mockResolvedValue([]);
   const list = vi.spyOn(api, "listDeliveries").mockResolvedValue([]);
   vi.spyOn(api, "listGoals").mockResolvedValue([]);
   vi.spyOn(api, "listSchedules").mockResolvedValue([]);

@@ -23,6 +23,12 @@ export function RoomControlDialog({ action, room, locale, messages, deliveries, 
   const [error, setError] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [receipts, setReceipts] = useState<DeliveryRecord[]>([]);
+  const [stopResults, setStopResults] = useState<StopRequestResponse["targets"]>();
+  const stopText = locale.startsWith("zh") ? {
+    unconfirmed: "停止待确认", stopped: "已停止", already_failed: "此前已失败", already_received: "此前已签收",
+  } : {
+    unconfirmed: "Stop unconfirmed", stopped: "Stopped", already_failed: "Already failed", already_received: "Already received",
+  };
   const targets = affectedTargets(room, action, messages, deliveries, receipts);
   const scope = JSON.stringify([
     room.id, action.kind, action.kind === "stop" ? action.requestId : memberKey(room),
@@ -59,6 +65,10 @@ export function RoomControlDialog({ action, room, locale, messages, deliveries, 
     try {
       if (action.kind === "stop") {
         const result = await onStop(room.id, action.requestId);
+        if (result.request_id !== action.requestId || result.deliveries.some(row => row.room_id !== room.id)) {
+          throw new Error(t.changed);
+        }
+        setStopResults(result.targets);
         setReceipts(known => [...known, ...result.deliveries]);
       } else {
         await onPause(room.id, action.kind === "pause");
@@ -91,7 +101,11 @@ export function RoomControlDialog({ action, room, locale, messages, deliveries, 
             <span>{peer}{d?.target_session && <> · {d.target_session}</>}</span>
             <span>{d ? t.status[d.status] ?? labels.direction.unknown : labels.direction.noReceipt}</span>
             {d && <span className="w-full text-xs text-muted-foreground">{d.id}</span>}
-            {d && action.kind === "stop" && (busy || confirmed) &&
+            {stopResults?.filter(result => result.delivery_id === d?.id).map(result =>
+              <span className="w-full text-xs" data-stop-status={result.stop_status} key={result.delivery_id}>
+                {stopText[result.stop_status]}
+              </span>)}
+            {d && action.kind === "stop" && !stopResults?.some(result => result.delivery_id === d.id) && (busy || confirmed) &&
               !["failed", "delivered", "cancelled"].includes(d.status) &&
               <span className="w-full text-xs">{t.waiting}</span>}
           </li>

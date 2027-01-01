@@ -7,12 +7,14 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { usePreferences } from "@/PreferencesContext";
 import type { MessageSearchHit, PeerStatusSummary, Room } from "@/types";
+import { messageChannelId } from "../../channels/model";
 import { getTimelineV2Labels } from "./labels";
 import { resolveStrictSender } from "./sender";
 
 export interface SearchOverlayProps {
   rooms: Room[];
   roomId: string;
+  channelId?: string;
   peers: PeerStatusSummary[];
   /** Controlled open state (optional). Default is collapsed (`false`). */
   open?: boolean;
@@ -28,6 +30,7 @@ export interface SearchOverlayProps {
 export function SearchOverlay({
   rooms,
   roomId,
+  channelId,
   peers,
   open: controlledOpen,
   onOpenChange,
@@ -85,7 +88,10 @@ export function SearchOverlay({
     setError("");
     const filterRoomId = targetScope === "current" && roomId ? roomId : undefined;
     try {
-      const result = await api.searchMessages(q, filterRoomId, 50);
+      const filterChannel = filterRoomId && channelId ? channelId : undefined;
+      const result = filterChannel
+        ? await api.searchMessages(q, filterRoomId, 50, { channel_id: filterChannel })
+        : await api.searchMessages(q, filterRoomId, 50);
       if (req !== generation.current) return;
       if (
         filterRoomId &&
@@ -93,7 +99,7 @@ export function SearchOverlay({
       ) {
         throw new Error(labels.searchRemovedRoom);
       }
-      setHits(result);
+      setHits(filterChannel ? result.filter(hit => messageChannelId(hit.message) === filterChannel) : result);
     } catch (cause) {
       if (req === generation.current) {
         setError(
@@ -189,7 +195,7 @@ export function SearchOverlay({
             aria-pressed={scope === "current"}
             onClick={() => {
               setScope("current");
-              setHits(null);
+              reset(query);
             }}
             className={cn(
               "h-7 rounded-md px-2.5 font-medium transition-colors",
@@ -198,14 +204,14 @@ export function SearchOverlay({
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
-            {labels.searchCurrentRoom}
+            {channelId ? labels.searchCurrentChannel : labels.searchCurrentRoom}
           </button>
           <button
             type="button"
             aria-pressed={scope === "all"}
             onClick={() => {
               setScope("all");
-              setHits(null);
+              reset(query);
             }}
             className={cn(
               "h-7 rounded-md px-2.5 font-medium transition-colors",
@@ -289,7 +295,7 @@ export function SearchOverlay({
                         variant="secondary"
                         className="h-4 rounded px-1.5 text-[10px] font-medium"
                       >
-                        {targetRoom?.title || message.room_id}
+                        {targetRoom?.title || message.room_id} · {messageChannelId(message)}
                       </Badge>
                       <span className="font-semibold text-foreground/85">
                         {sender.label}

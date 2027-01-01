@@ -263,7 +263,11 @@ async fn s04_default_off_then_deduplicate_tool_and_body_per_target() {
     let tx = hub.start(&old).await;
     hub.finish(&old, tx, "@beta ignored").await;
     let old_reply = hub.messages().pop().unwrap();
-    assert!(hub.deliveries(&old_reply).is_empty());
+    let visible = hub.deliveries(&old_reply);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].target_peer, "human");
+    assert_eq!(visible[0].status, DeliveryStatus::Delivered);
+    assert!(visible[0].delivered_at.is_some());
     assert_eq!(hub.messages().len(), 2);
 
     set_enabled(&hub.base, &hub.room, true).await;
@@ -337,6 +341,8 @@ async fn s07_nested_question_returns_through_original_sessions() {
     let mut hub = RoomTest::new().await;
     set_enabled(&hub.base, &hub.room, true).await;
     let mut parent = hub.send("human", "alpha", "investigate", None).await;
+    let original = parent.message_id.clone();
+    let mut question_to_beta = None;
     for (i, (body, target)) in [
         ("@beta question", "beta"),
         ("@gamma detail", "gamma"),
@@ -347,7 +353,16 @@ async fn s07_nested_question_returns_through_original_sessions() {
         hub.finish(&parent, tx, body).await;
         let reply = hub.messages().pop().unwrap();
         assert_eq!(reply.content, body);
-        assert_eq!(reply.reply_to.as_ref(), Some(&parent.message_id));
+        // Gamma returns to beta's question. When beta resumes, its summary
+        // answers alpha's original question, not gamma's intermediate reply.
+        if i == 3 {
+            assert_eq!(reply.reply_to, question_to_beta);
+        } else {
+            assert_eq!(reply.reply_to.as_ref(), Some(&parent.message_id));
+        }
+        if i == 0 {
+            question_to_beta = Some(reply.id.clone());
+        }
         assert_eq!(reply.hop_count, i as u32 + 1);
         let mut children = hub.deliveries(&reply);
         assert_eq!(children.len(), 1);
@@ -359,6 +374,12 @@ async fn s07_nested_question_returns_through_original_sessions() {
     }
     let tx = hub.start(&parent).await;
     hub.finish(&parent, tx, "done").await;
+    let final_reply = hub.messages().pop().unwrap();
+    assert_eq!(final_reply.reply_to, Some(original));
+    let deliveries = hub.deliveries(&final_reply);
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].target_peer, "human");
+    assert_eq!(deliveries[0].status, DeliveryStatus::Delivered);
     assert!(hub.state.store.list_pending_deliveries().unwrap().is_empty());
     assert_eq!(hub.messages().len(), 6);
 }

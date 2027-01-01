@@ -177,6 +177,9 @@ impl Hub {
                 .unwrap();
         }
         store.ensure_room(Some(ROOM), None).unwrap();
+        store
+            .set_room_members(ROOM, &[PEER.into(), READER.into()])
+            .unwrap();
         Self::attach(store)
     }
 
@@ -339,6 +342,7 @@ async fn wait(
     cursor: &str,
 ) -> Value {
     let args = WaitInboxParams {
+        channel_id: None,
         peer_id: Some(PEER.into()),
         session_id: sid.map(str::to_owned),
         room_id: Some(ROOM.into()),
@@ -452,6 +456,10 @@ async fn new_window(reply: bool) {
                 .flock_room_history(
                     context(&server, AuthRole::Peer).await,
                     Parameters(RoomHistoryParams {
+                        channel_id: None,
+                        after_message_id: None,
+                        before_message_id: None,
+                        message_id: None,
                         room_id: ROOM.into(),
                         limit: None,
                     }),
@@ -551,6 +559,39 @@ async fn rc02_existing_old_window_can_claim() {
     assert_eq!(h.row(&sent).target_session.as_deref(), Some("S1"));
     h.tick().await;
     assert_eq!(h.starts(&sent), 0);
+}
+
+#[tokio::test]
+async fn t03_anonymous_room_and_pull_observers_cannot_suppress_bound_worker() {
+    let h = Hub::new();
+    let inbox = h.state.hub_inbox();
+    let mut room =
+        Box::pin(inbox.wait_room_messages(&h.state.store, ROOM, Some(PEER), None, None, 30));
+    let mut old =
+        Box::pin(inbox.wait_room_messages(&h.state.store, ROOM, Some(PEER), Some("S1"), None, 30));
+    let mut pull = Box::pin(inbox.wait_peer_inbox(PEER, 30));
+    assert!(poll!(&mut room).is_pending());
+    assert!(poll!(&mut old).is_pending());
+    assert!(poll!(&mut pull).is_pending());
+    let d = h.work("only the addressed S2 worker may act").await;
+    h.tick().await;
+    h.drain_tasks().await;
+    let done = h.row(&d);
+    assert_eq!(done.status, DeliveryStatus::Delivered);
+    assert_eq!(done.attempts, 1);
+    assert_eq!(done.target_session.as_deref(), Some("S2"));
+    assert_eq!(h.starts(&d), 1);
+    assert!(poll!(&mut old).is_pending());
+    assert!(poll!(&mut pull).is_pending());
+    let std::task::Poll::Ready(Ok(mut observed)) = poll!(&mut room) else {
+        panic!("anonymous history observer lost the room event");
+    };
+    observed.acknowledge(&h.state, "main", None).await;
+    assert_eq!(
+        observed.formatted(&h.state.store)[0]["action_required"],
+        false
+    );
+    assert_eq!(h.row(&d), done);
 }
 
 #[tokio::test]
@@ -691,6 +732,7 @@ async fn pull(h: &Hub, d: &DeliveryRecord) -> usize {
     let server = FlockMcpServer::new(h.state.clone());
     let ctx = context(&server, AuthRole::Peer).await;
     let args = WaitInboxParams {
+        channel_id: None,
         peer_id: Some(READER.into()),
         room_id: None,
         goal_id: None,
@@ -894,7 +936,19 @@ async fn before_claim(debounce: bool, control: Control) {
         (h.row(&sibling).status, h.starts(&sibling)),
         (DeliveryStatus::Delivered, 1)
     );
-    assert_eq!(h.runtime.calls.lock().unwrap().len(), 1);
+    let calls = h.runtime.calls.lock().unwrap();
+    let started = calls
+        .iter()
+        .map(|call| {
+            assert_eq!(call.messages.len(), 1);
+            call.messages[0].id.as_str()
+        })
+        .collect::<Vec<_>>();
+    let expected = match control {
+        Control::Pause => vec![d.message_id.as_str(), sibling.message_id.as_str()],
+        Control::Cancel => vec![sibling.message_id.as_str()],
+    };
+    assert_eq!(started, expected);
 }
 
 #[tokio::test]
@@ -1040,6 +1094,11 @@ async fn rc12_paused_room_wait_is_observational_until_resume() {
     let page = waiter.await;
     assert_eq!(hits(&page, &end), 1);
     let held = h.row(&d);
+    assert_eq!(
+        held.wait_reason.as_deref(),
+        Some(flock_store::GLOBAL_PAUSED_REASON)
+    );
+    assert_eq!(held.attempts, 0);
     h.pause(false).await;
     let page = http_wait(&h, Some("S2"), &cursor).await;
     assert_eq!(hits(&page, &d.message_id), 1);
@@ -1047,7 +1106,7 @@ async fn rc12_paused_room_wait_is_observational_until_resume() {
     assert_eq!(h.starts(&d), 0);
     assert_eq!(
         (held.status, held.delivered_at.is_some()),
-        (d.status, false),
+        (DeliveryStatus::WaitingIdle, false),
         "RC-12 room ACK while paused: status, stamped"
     );
 }
@@ -1107,7 +1166,15 @@ async fn offered_pull(control: Control) {
     h.tick().await;
     h.drain_tasks().await;
     let expected = match control {
-        Control::Pause => (DeliveryStatus::Queued, 1, DeliveryStatus::Delivered),
+        Control::Pause => {
+            assert_eq!(
+                held.wait_reason.as_deref(),
+                Some(flock_store::GLOBAL_PAUSED_REASON)
+            );
+            assert_eq!(held.attempts, 0);
+            assert_eq!(held.delivered_at, None);
+            (DeliveryStatus::WaitingIdle, 1, DeliveryStatus::Delivered)
+        }
         Control::Cancel => (DeliveryStatus::Cancelled, 0, DeliveryStatus::Cancelled),
     };
     assert_eq!(

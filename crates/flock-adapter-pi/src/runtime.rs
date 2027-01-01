@@ -8,8 +8,7 @@
 //! - Workspace-aligned `resolve_auto_session` routing (never hijacks another workspace's session).
 //! - Cancel-safe RAII [`BusySessionGuard`] tracking in-flight dispatches, binding `session_id`
 //!   early on `session` header / `entry_appended`, and restoring `RunState::Idle` even on drop.
-//! - Dual echo suppression (`outcome.sent_via_flock_send` from `mcp__flock__flock_send` /
-//!   `flock_send` tool result + `on_outbound_message` / `FlockStore` room history).
+//! - Native final text is returned to the Hub for per-parent reply reconciliation.
 
 use crate::cli_stream::{DEFAULT_PI_CLI_TIMEOUT, PiCliMode, run_pi_cli};
 use crate::layout::{PI_PEER_ID, PiLayout, is_executable_file, is_windows_batch_file};
@@ -20,8 +19,8 @@ use async_trait::async_trait;
 use flock_core::paths::user_home_dir;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
-    ChatMessage, DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
-    RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_ms, now_unix_secs,
+    DispatchPreference, HarnessKind, HarnessRuntimeAdapter, PeerProfile, Result,
+    RunState, SessionFilter, SessionRef, SessionStrategy, WsUiEvent, now_unix_secs,
 };
 use flock_store::FlockStore;
 use std::collections::{HashMap, HashSet};
@@ -126,7 +125,6 @@ pub struct PiRuntimeAdapter {
     path_env: Option<String>,
     cli_timeout: Duration,
     active_sessions: Arc<StdMutex<HashSet<(String, String)>>>,
-    sent_via_flock_send: StdMutex<HashMap<(String, String), i64>>,
     scan_cache: Arc<SessionScanCache>,
 }
 
@@ -150,7 +148,6 @@ impl PiRuntimeAdapter {
             path_env: std::env::var("PATH").ok(),
             cli_timeout: flock_core::resolve_cli_idle_timeout(DEFAULT_PI_CLI_TIMEOUT),
             active_sessions: Arc::new(StdMutex::new(HashSet::new())),
-            sent_via_flock_send: StdMutex::new(HashMap::new()),
             scan_cache: Arc::new(StdMutex::new(None)),
         }
     }
@@ -248,26 +245,6 @@ impl PiRuntimeAdapter {
             queue_notify: self.queue_notify.clone(),
             is_new_placeholder,
         })
-    }
-
-    fn was_sent_via_flock_send(&self, room_id: &str, peer_id: &str, since_ms: i64) -> bool {
-        let in_memory = self
-            .sent_via_flock_send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(room_id.to_string(), peer_id.to_string()))
-            .is_some_and(|&ts| ts >= since_ms);
-        if in_memory {
-            return true;
-        }
-        if let Some(ref store) = self.store
-            && let Ok(msgs) = store.list_room_messages(room_id, 50)
-        {
-            return msgs
-                .iter()
-                .any(|m| m.from_peer == peer_id && m.created_at >= since_ms);
-        }
-        false
     }
 
     fn scan_local_sessions_cached(
@@ -553,7 +530,6 @@ impl HarnessRuntimeAdapter for PiRuntimeAdapter {
             });
         };
 
-        let dispatch_started_at = now_unix_ms();
 
         if !req.is_new_session {
             self.emit_session_state(
@@ -625,13 +601,7 @@ impl HarnessRuntimeAdapter for PiRuntimeAdapter {
             });
         guard.claim_session(actual_session_id.trim());
 
-        let direct_reply = if outcome.sent_via_flock_send
-            || self.was_sent_via_flock_send(&req.room_id, &req.peer.id, dispatch_started_at)
-        {
-            None
-        } else {
-            outcome.reply_text
-        };
+        let direct_reply = outcome.reply_text;
 
         drop(guard);
 
@@ -643,18 +613,6 @@ impl HarnessRuntimeAdapter for PiRuntimeAdapter {
             direct_reply,
             token_usage: outcome.usage.as_ref().and_then(flock_core::TokenUsage::from_provider_json),
         })
-    }
-
-    async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
-        let key = (message.room_id.clone(), peer_id.to_string());
-        let mut map = self
-            .sent_via_flock_send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key).or_insert(message.created_at);
-        if message.created_at > *entry {
-            *entry = message.created_at;
-        }
     }
 }
 
@@ -885,7 +843,7 @@ mod busy_tests {
                 session_id: "target".to_string(),
                 fallback_to_new: false,
             },
-            messages: vec![ChatMessage {
+            messages: vec![flock_core::ChatMessage {
                 id: "msg-1".to_string(),
                 room_id: "room-1".to_string(),
                 from_peer: "antigravity".to_string(),

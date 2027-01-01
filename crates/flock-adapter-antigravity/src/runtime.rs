@@ -771,8 +771,7 @@ impl AntigravitySidecarBridge {
 /// `ToolResult` (including `("MODEL", "GENERIC")`), and `Text` deltas via the unified
 /// Final assistant reply captured from an Antigravity GUI turn's `transcript.jsonl` on `Stop`.
 ///
-/// Consumed by `flock-hub` as a fallback only when the agent did not already post a reply to the
-/// room via `flock_send` during that turn.
+/// The Hub compares this final text with explicit replies to the same parent.
 pub use flock_core::antigravity::AntigravityTurnReply;
 
 struct TailTurnState {
@@ -2691,11 +2690,9 @@ impl HarnessRuntimeAdapter for AntigravityRuntimeAdapter {
         })
     }
 
-    async fn on_outbound_message(&self, _peer_id: &str, message: &ChatMessage) {
-        if let Some(ref sid) = message.from_session {
-            self.tailer.stop_tail(sid).await;
-        }
-    }
+    // An outbound tool call can be a progress report or a question to
+    // another member. Only Stop closes the tracked transcript. The Hub
+    // compares its final response with the exact persisted reply.
 }
 
 // ============================================================================

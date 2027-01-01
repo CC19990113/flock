@@ -72,11 +72,11 @@ async fn start_federated_node(
         let _ = serve(listener, state_bg).await;
     });
 
-    // Wait briefly for serve() to register bind addr and spawn federation workers
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !state.federation.lan_urls().is_empty()
+    // A loopback-only host may never advertise any LAN addresses.
+    assert!(wait_until(Duration::from_secs(5), || async {
+        state.federation.local_port() == addr.port()
     })
-    .await;
+    .await);
 
     TestNode {
         addr,
@@ -748,6 +748,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".into()),
             from_session: Some("mac-agy-1".into()),
@@ -822,6 +823,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     let reply_post = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("win-sess-1".into()),
@@ -870,7 +872,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(win_injected.lock().unwrap().len(), 1);
 
-    // 5. Cross-machine SessionGraph queries (`local`, `win`, `all`, and automatic `session` fallback)
+    // 5. Cross-machine SessionGraph queries use explicit node selection.
     let sg_local: Value = http
         .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
         .bearer_auth(&node_mac.admin_token)
@@ -908,11 +910,19 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
         .unwrap();
     assert_eq!(sg_win_timeline["sessions"][0]["sessionId"], "win-sg-sess-1");
 
-    // Session detail without explicit node cascades to Win on local NotFound
-    let sg_detail: Value = http
+    // An omitted node is local-only. Explicit "all" can fall through to Win.
+    let local_miss = http
         .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
         .bearer_auth(&node_mac.admin_token)
         .json(&json!({ "operation": "session", "session_id": "win-sg-sess-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_miss.status().as_u16(), 404);
+    let sg_detail: Value = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "session", "session_id": "win-sg-sess-1", "node": "all" }))
         .send()
         .await
         .unwrap()
@@ -1312,6 +1322,11 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .await
         .unwrap();
     assert_eq!(cancel_resp.status().as_u16(), 200);
+    let cancelled: flock_core::GoalDetail = cancel_resp.json().await.unwrap();
+    assert_eq!(cancelled.goal.status, flock_core::GoalStatus::Cancelled);
+    assert!(cancelled.recent_events.iter().any(|e| e.kind == "shutdown_pending"
+        && e.task_id.as_deref() == Some(c_task_id.as_str())));
+    assert!(node_mac.state.store.find_held_lock_by_task(&c_task_id).unwrap().is_some());
 
     let inbound_cleaned = wait_until(Duration::from_secs(5), || async {
         node_win
@@ -1555,23 +1570,43 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
         .unwrap();
     drop(nat_ws_tx);
 
-    // 4. Simulate HTTP fallback /api/v1/federation/push using srv_secret (whose token has remote_node_id: None!)
-    let push_resp = http
-        .post(format!("{}/api/v1/federation/push", node_srv.base_url))
-        .bearer_auth(&srv_secret)
-        .json(&flock_core::FederationPushEvent::PeerReply {
-            origin_room_id: origin_room_id.clone(),
-            remote_room_id: nat_room_id,
-            remote_peer_id: "dsh".into(),
-            content: "Reply via HTTP fallback".into(),
-            from_session: Some("nat-sess-1".into()),
-            reply_to: None,
-            attachments: vec![],
-            message: None,
-        })
-        .send()
+    // 4. A legacy WS hello does not authenticate unrelated HTTP requests.
+    // The dispatch link is bound to the NAT node, so the HTTP fallback
+    // must present a token for that node before this reply can be stored.
+    let reply = flock_core::FederationPushEvent::PeerReply {
+        origin_room_id: origin_room_id.clone(),
+        remote_room_id: nat_room_id,
+        remote_peer_id: "dsh".into(),
+        content: "Reply via HTTP fallback".into(),
+        from_session: Some("nat-sess-1".into()),
+        reply_to: None,
+        attachments: vec![],
+        message: None,
+    };
+    let push = |token: &str| {
+        http.post(format!("{}/api/v1/federation/push", node_srv.base_url))
+            .bearer_auth(token)
+            .json(&reply)
+    };
+    let unbound: Value = push(&srv_secret).send().await.unwrap().json().await.unwrap();
+    assert!(unbound["remote_message_id"].is_null());
+    assert!(
+        !node_srv
+            .state
+            .store
+            .list_room_messages(&origin_room_id, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.content == "Reply via HTTP fallback")
+    );
+    let bound = flock_core::generate_federation_token();
+    node_srv
+        .state
+        .federation
+        .add_paired_inbound_token("nat-http".into(), bound.clone(), Some(nat_node_id.clone()))
         .await
         .unwrap();
+    let push_resp = push(&bound).send().await.unwrap();
     assert_eq!(push_resp.status().as_u16(), 200);
 
     let srv_msgs = node_srv
@@ -1585,7 +1620,7 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
         .expect("HTTP fallback push should insert message into origin room");
     assert_eq!(
         mirrored.from_peer, "nat:dsh",
-        "HTTP fallback push with remote_node_id=None token should resolve nat: prefix via room link"
+        "HTTP fallback must resolve the bound NAT peer via the room link"
     );
 
     // 5. Work-record endpoint on Server should delegate to NAT over WS RPC (not fail locally)
@@ -1665,7 +1700,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
         "dsh",
         vec![SessionRef {
             peer_id: "dsh".into(),
-            session_id: "win-cli-sess".into(),
+            session_id: "win-goal-sess-1".into(),
             title: Some("Win CLI".into()),
             workspace_path: None,
             run_state: RunState::Idle,
@@ -1740,6 +1775,11 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     let mac_ws_dir = tempfile::tempdir().unwrap();
     let win_ws_dir = tempfile::tempdir().unwrap();
     std::fs::write(win_ws_dir.path().join("WIN_ONLY.txt"), "ok").unwrap();
+    let verify_worker_file = if cfg!(windows) {
+        "if exist WIN_ONLY.txt (exit /b 0) else (exit /b 1)"
+    } else {
+        "test -f WIN_ONLY.txt"
+    };
     let mac_ws = mac_ws_dir.path().to_string_lossy().to_string();
     let win_ws = win_ws_dir.path().to_string_lossy().to_string();
 
@@ -1766,7 +1806,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
                 blocked_by: vec![],
                 workspace_path: Some(win_ws.clone()),
                 lock_key: None,
-                verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+                verify_cmd: Some(verify_worker_file.into()),
                 model: None,
                 projection: None,
             }],
@@ -1807,7 +1847,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     flock_hub::federation::forward_inbound_goal_turn_finished(
         &node_win.state,
         &inbound_task,
-        Some("win-cli-sess"),
+        Some("win-goal-sess-1"),
         "Finished work",
     )
     .await;
@@ -1854,7 +1894,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
                 blocked_by: vec![],
                 workspace_path: Some(win_ws_dir.path().to_string_lossy().to_string()),
                 lock_key: None,
-                verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+                verify_cmd: Some(verify_worker_file.into()),
                 model: None,
                 projection: None,
             }],
@@ -1876,7 +1916,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     flock_hub::goal::handle_remote_task_turn_finished(
         &node_mac.state,
         &t2_id,
-        Some("win-cli-sess"),
+        Some("win-goal-sess-1"),
         Some("Unverified turn finish"),
         None,
     )
@@ -2471,7 +2511,7 @@ async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned
     });
 
     let ready = wait_until(Duration::from_secs(2), || async {
-        !state.federation.lan_urls().is_empty()
+        state.federation.local_port() == port
     })
     .await;
     assert!(ready);
@@ -2656,7 +2696,7 @@ async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned
         let _ = flock_hub::serve_with_rebind(listener2, state2_bg, true).await;
     });
     let _ = wait_until(Duration::from_secs(2), || async {
-        !state2.federation.lan_urls().is_empty()
+        state2.federation.local_port() == port2
     })
     .await;
 
@@ -2751,7 +2791,7 @@ async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned
         let _ = flock_hub::serve_with_rebind(listener3, state3_bg, true).await;
     });
     let _ = wait_until(Duration::from_secs(2), || async {
-        !state3.federation.lan_urls().is_empty()
+        state3.federation.local_port() == port3
     })
     .await;
     let st_boot_pinned: Value = http
@@ -3227,7 +3267,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
     // Send message from Mac to Win with an explicit session ID
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
-        .bearer_auth(&node_mac.peer_token)
+        .bearer_auth(&node_mac.admin_token)
         .json(&SendMessageRequest {
             from_peer: Some("human".into()),
             from_session: None,
@@ -3284,6 +3324,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
     let reply_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: None,
@@ -3429,6 +3470,7 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
         .store
         .ensure_room(Some("room-nat-ack"), Some("NAT Push ACK"))
         .unwrap();
+    node_nat.state.store.set_room_members(&room.id, &["pub:claude".into()]).unwrap();
     node_public
         .state
         .federation
@@ -4079,7 +4121,8 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
     );
     assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 0);
 
-    // 5. A WS timeout on a live WS returns Timeout directly (no HTTP fallback / 403 masking)
+    // 5. A slow read also tries HTTP at half-time. Preserve both the
+    // HTTP permission failure and WS timeout under the shared deadline.
     let hub = node_mac.state.store.get_remote_hub(&hub_id).unwrap().unwrap();
     let timeout_err = node_mac
         .state
@@ -4095,13 +4138,14 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
         .await
         .unwrap_err();
     assert!(
-        timeout_err.to_string().contains("timed out"),
-        "expected WS timeout error, got: {timeout_err}"
+        matches!(&timeout_err, flock_core::FlockError::PermissionDenied(msg)
+            if msg.contains("403") && msg.contains("WS RPC failed: timeout")),
+        "expected HTTP permission error with WS timeout, got: {timeout_err}"
     );
     assert_eq!(
         mock_state.http_hits.load(Ordering::SeqCst),
-        0,
-        "live WS timeout must NOT fall back to HTTP"
+        1,
+        "the read must start only one HTTP fallback"
     );
     tokio::time::sleep(Duration::from_millis(450)).await;
 
@@ -4122,7 +4166,7 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
         .await
         .expect("WS disconnect must classify as Transport and fall back to HTTP");
     assert_eq!(fb_val["via"], json!("http-fallback"));
-    assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 2);
 
     // 7. get_active_conn_for_hub falls back to hub_runtime.remote_node_id when hub.remote_node_id is None
     let node_srv = start_federated_node("srv-rt-lookup", None).await;
@@ -4582,6 +4626,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     let manual_reply = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("win-dsh-sess-1".into()),
@@ -5871,6 +5916,11 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
         .await
         .unwrap();
     assert_eq!(cancel_resp.status().as_u16(), 200);
+    let cancelled: flock_core::GoalDetail = cancel_resp.json().await.unwrap();
+    assert_eq!(cancelled.goal.status, flock_core::GoalStatus::Cancelled);
+    assert!(cancelled.recent_events.iter().any(|e| e.kind == "shutdown_pending"
+        && e.task_id.as_deref() == Some(task_id.as_str())));
+    assert!(node_mac.state.store.find_held_lock_by_task(&task_id).unwrap().is_some());
 
     assert!(
         wait_until(Duration::from_secs(3), || async {
@@ -8127,6 +8177,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".into()),
             from_session: Some("mac-sess-iroh".into()),
@@ -8162,6 +8213,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
     };
     http.post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("iroh-s4".into()),

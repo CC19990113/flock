@@ -81,7 +81,14 @@ impl HarnessRuntimeAdapter for Runtime {
             return Err(FlockError::Internal("beta unreachable".into()));
         }
         self.executed.lock().unwrap().push(req.peer.id);
-        let input = &req.messages[0].content;
+        let header = format!(
+            "[Flock room={} channel_id=main label=\"Main\"]\n",
+            req.room_id
+        );
+        let input = req.messages[0]
+            .content
+            .strip_prefix(&header)
+            .expect("main channel envelope");
         Ok(AdapterDispatchOutcome {
             actual_session_id: if req.is_new_session {
                 format!("created-{input}")
@@ -141,6 +148,10 @@ impl Hub {
         }
         for room in [A, B] {
             state.store.ensure_room(Some(room), None).unwrap();
+            state
+                .store
+                .add_room_members(room, &["alpha".into(), "beta".into()])
+                .unwrap();
         }
         Self {
             state,
@@ -253,7 +264,13 @@ fn assert_round_trip(h: &Hub, d: &DeliveryRecord, input: &str, session: &str) {
     assert_eq!(call.room_id, d.room_id);
     assert_eq!(call.messages.len(), 1);
     assert_eq!(call.messages[0].room_id, d.room_id);
-    assert_eq!(call.messages[0].content, input);
+    assert_eq!(
+        call.messages[0].content,
+        format!(
+            "[Flock room={} channel_id=main label=\"Main\"]\n{input}",
+            d.room_id
+        )
+    );
     assert_eq!(call.strategy, d.session_strategy);
     let done = h.state.store.get_delivery(&d.id).unwrap().unwrap();
     assert_eq!(done.status, DeliveryStatus::Delivered);
@@ -292,15 +309,10 @@ async fn rc01_existing_session_serializes_rooms_and_returns_each_reply() {
                 .iter()
                 .all(|c| !c.is_new_session && c.session_key == "shared")
         );
-        if second_room == A {
-            assert_eq!(calls.len(), 1);
-            let ids: Vec<_> = calls[0].messages.iter().map(|m| &m.id).collect();
-            assert_eq!(ids, [&first.message_id, &second.message_id]);
-        } else {
-            assert_eq!(calls.len(), 2);
-            assert_round_trip(&h, &first, "first", "shared");
-            assert_round_trip(&h, &second, "second", "shared");
-        }
+        // The room does not merge two independent request/return identities.
+        assert_eq!(calls.len(), 2);
+        assert_round_trip(&h, &first, "first", "shared");
+        assert_round_trip(&h, &second, "second", "shared");
     }
 }
 

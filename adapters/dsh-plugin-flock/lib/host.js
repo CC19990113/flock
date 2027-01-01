@@ -231,7 +231,9 @@ export class FlockRuntime {
     #finalizeTurn(sessionId) {
         this.#clearDeferredEndTimer(sessionId);
         const turn = this.#turns.get(sessionId);
-        const content = turn?.sentViaFlockSend ? '' : (turn?.buffer ?? '');
+        // A tool call may only be a progress update or a question to another
+        // session. The Hub reconciles an injected turn's native result.
+        const content = turn?.localSend || turn?.reportedGoal ? '' : (turn?.buffer ?? '');
         const roomId = turn?.roomId;
         this.#turns.delete(sessionId);
         if (roomId !== undefined) {
@@ -240,6 +242,9 @@ export class FlockRuntime {
                 peer_id: this.#peerId,
                 session_id: sessionId,
                 room_id: roomId,
+                ...(turn?.requestId ? { request_id: turn.requestId } : {}),
+                ...(turn?.messageId ? { message_id: turn.messageId } : {}),
+                ...(turn?.usage ? { token_usage: turn.usage } : {}),
                 content,
             });
         }
@@ -316,7 +321,9 @@ export class FlockRuntime {
     #abortActiveTurn(sessionId, reason) {
         this.#clearDeferredEndTimer(sessionId);
         this.#sessionRunning.delete(sessionId);
-        const turn = this.#turns.get(sessionId);
+        // The host can fail an accepted injection before sending a start frame.
+        const turn = this.#turns.get(sessionId) ??
+            (this.#pendingFlockTurns.has(sessionId) ? this.#ensureTurn(sessionId) : undefined);
         if (turn?.roomId !== undefined) {
             const trimmedReason = reason?.trim();
             this.#sendStreamDelta(sessionId, turn, {
@@ -326,7 +333,7 @@ export class FlockRuntime {
             });
         }
         this.#turns.delete(sessionId);
-        this.#emitSessionState(sessionId, 'idle');
+        this.#emitSessionState(sessionId, 'idle', turn?.requestId);
     }
     onSessionError(payload, err) {
         const sessionId = extractEventSessionId(payload);
@@ -355,7 +362,7 @@ export class FlockRuntime {
                 if (sessionId) {
                     const turn = this.#turns.get(sessionId);
                     if (turn !== undefined) {
-                        turn.sentViaFlockSend = true;
+                        turn.reportedGoal = true;
                     }
                 }
             },
@@ -366,9 +373,10 @@ export class FlockRuntime {
         if (!trimmedRoom)
             return;
         const turn = this.#turns.get(sessionId);
-        if (turn !== undefined) {
+        // Outbound tools must never replace the inbound room or parent.
+        if (turn !== undefined && turn.requestId === undefined) {
             turn.roomId = trimmedRoom;
-            turn.sentViaFlockSend = true;
+            turn.localSend = true;
             if (messageId !== undefined && messageId.trim().length > 0) {
                 turn.messageId = messageId.trim();
             }
@@ -545,7 +553,7 @@ export class FlockRuntime {
         const messageId = optionalString(params.message_id) ?? optionalString(params.messageId);
         let queuedTurn;
         if (roomId !== undefined) {
-            queuedTurn = { roomId, ...(messageId !== undefined ? { messageId } : {}) };
+            queuedTurn = { requestId, roomId, ...(messageId !== undefined ? { messageId } : {}) };
             const queue = this.#pendingFlockTurns.get(sessionId) ?? [];
             queue.push(queuedTurn);
             this.#pendingFlockTurns.set(sessionId, queue);
@@ -576,7 +584,12 @@ export class FlockRuntime {
         // before DSH emits its `start` frame never clobbers optimistic Busy back to Idle.
         const header = this.#ctx.sessions.get(sessionId)?.header;
         const prev = this.#sessionMeta.get(sessionId);
-        if (prev?.runState !== 'waiting_approval') {
+        // A short turn can also finish before prompt() resolves. A late ACK
+        // must not resurrect a completed or failed turn in later snapshots.
+        const pendingOrActive = queuedTurn === undefined ||
+            this.#pendingFlockTurns.get(sessionId)?.includes(queuedTurn) ||
+            this.#turns.get(sessionId)?.requestId === requestId;
+        if (pendingOrActive && prev?.runState !== 'waiting_approval') {
             const title = prev?.title ?? optionalString(header?.title);
             const workspacePath = prev?.workspacePath ?? optionalString(header?.cwd);
             const summary = prev?.summary;
@@ -623,7 +636,7 @@ export class FlockRuntime {
             turn = {
                 started: true,
                 buffer: '',
-                ...(pending !== undefined ? { roomId: pending.roomId, messageId: pending.messageId } : {}),
+                ...pending,
                 toolNames: new Map(),
                 pendingToolCalls: new Set(),
                 stepHadToolCall: false,
@@ -653,6 +666,7 @@ export class FlockRuntime {
             session_id: sessionId,
             room_id: turn.roomId,
             ...(turn.messageId !== undefined ? { message_id: turn.messageId } : {}),
+            ...(turn.requestId !== undefined ? { request_id: turn.requestId } : {}),
             ...fields,
         });
     }
@@ -690,6 +704,12 @@ export class FlockRuntime {
             }
             this.#abortActiveTurn(sessionId, parsed.error);
             return;
+        }
+        if (parsed.usage !== undefined) {
+            // A step may report usage and then repeat it in its finish frame.
+            // Keep the authoritative snapshot for this session only.
+            turn ??= this.#ensureTurn(sessionId);
+            turn.usage = parsed.usage;
         }
         if (parsed.completed) {
             if (turn !== undefined) {
@@ -866,7 +886,7 @@ export class FlockRuntime {
         });
         this.#emitSessionState(sessionId, 'waiting_approval');
     }
-    #emitSessionState(sessionId, runState) {
+    #emitSessionState(sessionId, runState, failedRequestId) {
         if (this.#isSubagentSession(sessionId)) {
             return;
         }
@@ -883,6 +903,7 @@ export class FlockRuntime {
         });
         this.#wsClient.send({
             type: 'session_state_changed',
+            ...(failedRequestId ? { failed_request_id: failedRequestId } : {}),
             peer_id: this.#peerId,
             session_id: sessionId,
             run_state: runState,

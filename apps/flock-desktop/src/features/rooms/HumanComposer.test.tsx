@@ -59,7 +59,7 @@ it("S02 shows the Hub's target list and requires a new preview after a membershi
   await ui.click("Preview");
   await ui.click("Confirm send");
   expect(preview).toHaveBeenCalledTimes(3);
-  expect(send).toHaveBeenCalledWith("r", { ...preview.mock.calls[1][1], targets: ["a"] }, '["a","c"]', expect.any(AbortSignal));
+  expect(send).toHaveBeenCalledWith("r", { ...preview.mock.calls[1][1], preview_fingerprint: "approved" }, '["a","c"]', expect.any(AbortSignal));
   expect(ui.nodes("textarea")[0].value).toBe("");
 });
 
@@ -144,7 +144,7 @@ it("keeps attachments and the reply on the same preview and confirmed operation"
   expect(preview.mock.calls[0][1]).toMatchObject({ attachments: [attachment], reply_to: "source" });
   await ui.click("Confirm send");
   expect(send).toHaveBeenCalledWith("r", expect.objectContaining({
-    ...preview.mock.calls[0][1], targets: ["a"],
+    ...preview.mock.calls[0][1], preview_fingerprint: "approved",
   }), expect.any(String), expect.any(AbortSignal));
 });
 

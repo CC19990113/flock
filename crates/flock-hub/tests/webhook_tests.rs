@@ -5,7 +5,7 @@ use axum::{
     routing::post,
 };
 use flock_core::{
-    ChatMessage, WEBHOOK_DELIVERY_HEADER, WEBHOOK_EVENT_HEADER, WEBHOOK_SIGNATURE_HEADER,
+    ChannelMessage, ChatMessage, WEBHOOK_DELIVERY_HEADER, WEBHOOK_EVENT_HEADER, WEBHOOK_SIGNATURE_HEADER,
     WEBHOOK_TOKEN_HEADER, WsUiEvent,
 };
 use flock_hub::{
@@ -197,17 +197,20 @@ async fn outbound_webhook_signs_retries_logs_and_masks_secret() {
 
     // Trigger via broadcast_ui event hook (non-blocking async dispatch).
     let before = counter.load(Ordering::SeqCst);
-    state.broadcast_ui(WsUiEvent::MessageCreated(ChatMessage {
-        id: "msg-wh-1".to_string(),
-        room_id: "room-wh-1".to_string(),
-        from_peer: "codex".to_string(),
-        from_session: None,
-        content: "hello outbound".to_string(),
-        reply_to: None,
-        hop_count: 0,
-        attachments: Vec::new(),
-        created_at: 12345,
-        token_usage: None,
+    state.broadcast_ui(WsUiEvent::MessageCreated(ChannelMessage {
+        message: ChatMessage {
+            id: "msg-wh-1".to_string(),
+            room_id: "room-wh-1".to_string(),
+            from_peer: "codex".to_string(),
+            from_session: None,
+            content: "hello outbound".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: 12345,
+            token_usage: None,
+        },
+        channel_id: flock_core::MAIN_CHANNEL_ID.to_owned(),
     }));
 
     // Wait briefly for detached background delivery task to finish.

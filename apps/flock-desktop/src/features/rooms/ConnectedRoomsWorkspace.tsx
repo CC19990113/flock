@@ -7,8 +7,9 @@ import type { Controller } from "@/app/controller";
 import { HumanComposer } from "./HumanComposer";
 import { RoomControlDialog } from "./RoomControlDialog";
 import { getTimelineV2Labels } from "./timeline/v2/labels";
-import type { RoomControl, RoomInteraction } from "./timeline/v2/roomCoord";
+import { createRoomInteraction, type RoomControl, type RoomInteraction } from "./timeline/v2/roomCoord";
 import type {
+  ChatMessage,
   CreateRoomRequest,
   CreateScheduleRequest,
   MessageSearchHit,
@@ -19,9 +20,11 @@ import { RoomGoalDialog } from "./overview/RoomGoalDialog";
 import { ScheduleDialog } from "../schedules/ScheduleDialog";
 import { scheduleMessages } from "../schedules/messages";
 import { buildRoomSchedulePrefill } from "./schedulePrefill";
-import { selectRoomItems, useRoomSnapshot } from "./stream/view";
+import { orderedRoomMessages, useRoomSnapshot } from "./stream/view";
 import { NewRoomDialogV2, type CreateRoomPayload } from "./composer/v2";
+import { messageChannelId } from "./channels";
 import { RoomsWorkspace } from "./RoomsWorkspace";
+import { RoomSummaryPanel } from "./summary";
 import { useRoomPeerModels } from "./useRoomPeerModels";
 import { createDeliveryLock } from "./timeline/model";
 import { SearchOverlay, TimelineV2 } from "./timeline/v2";
@@ -57,6 +60,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     handleUpdateRoom,
     handleDeleteRoom,
     interactionFor,
+    handlePutRoomSummary,
+    handleDeleteRoomSummary,
     handleCancelDelivery,
     handleRetryDelivery,
     handleResolveApproval,
@@ -66,9 +71,11 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
 
   const canInteract = online && !sleeping;
 
-  const interaction = interactionFor(selectedRoomId);
-  const enabled = useSyncExternalStore(interaction.subscribe, () => interaction.getSnapshot().enabled);
-  const roomPaused = useSyncExternalStore(interaction.subscribe, () => interaction.getSnapshot().paused);
+  const readOnly = useMemo(() => createRoomInteraction(), [selectedRoomId]);
+  const interaction = interactionFor?.(selectedRoomId) ?? readOnly;
+  const { enabled, paused: roomPaused } = useSyncExternalStore(
+    interaction.subscribe, interaction.getSnapshot, interaction.getSnapshot,
+  );
   const [control, setControl] = useState<{ owner: RoomInteraction; action: RoomControl }>();
   const controls = getTimelineV2Labels(resolvedLocale).control;
   const [searchHit, setSearchHit] = useState<MessageSearchHit | null>(null);
@@ -109,24 +116,18 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   const messageRead = useSyncExternalStore(subscribeMsgRead, readMsgRead, readMsgRead);
 
   const snapshot = useRoomSnapshot(roomStore, selectedRoomId);
+  // Keep the timeline's committed input separate: useRoomItems acknowledges those DTOs.
+  // Tabs also count pending handoffs and older rows resolved by a search or source link.
+  const committed = useMemo(() => messages.filter(m => m.room_id === selectedRoomId), [messages, selectedRoomId]);
+  const [expandedMessages, setExpandedMessages] = useState<ChatMessage[]>([]);
   const history = useMemo(
-    () =>
-      snapshot.pendingMessages.length
-        ? selectRoomItems(selectedRoomId, messages, snapshot).flatMap((item) =>
-            item.kind === "message" ? [item.message] : [],
-          )
-        : messages,
-    [selectedRoomId, messages, snapshot],
+    () => orderedRoomMessages(selectedRoomId, [...expandedMessages, ...committed], snapshot.pendingMessages),
+    [selectedRoomId, expandedMessages, committed, snapshot.pendingMessages],
   );
-
-  useEffect(() => {
-    if (snapshot.pendingMessages.length) {
-      roomStore.acknowledge(selectedRoomId, messages);
-    }
-  }, [roomStore, selectedRoomId, messages, snapshot.pendingMessages]);
 
   // Clear ephemeral per-room state when switching rooms.
   useEffect(() => {
+    setExpandedMessages([]);
     setGoalRoomId(null);
     setScheduleRoom(null);
     setSearchHit((prev) =>
@@ -243,7 +244,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     [handleCreateRoom, interactionFor, navigate, resolvedLocale],
   );
 
-  const allowed = canInteract && !!currentRoom && !currentRoom.archived && hasAdminToken();
+  const allowed = !!interactionFor && canInteract && !!currentRoom && !currentRoom.archived && hasAdminToken();
   const interactive = allowed && enabled;
   useEffect(() => { setControl(undefined); }, [interaction, interactive]);
   const openControl = useCallback((action: RoomControl) => {
@@ -261,21 +262,30 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     [effectiveLock, handleCancelDelivery, handleRetryDelivery, interactive],
   );
 
-  const handleSearchHit = useCallback(
-    (hit: MessageSearchHit) => {
-      setSearchHit(hit);
-      if (hit.message.room_id && hit.message.room_id !== selectedRoomId) {
-        navigate({ tab: "rooms", roomId: hit.message.room_id });
-      }
+  const handleLocateMessage = useCallback(
+    (messageId: string, hit?: MessageSearchHit) => {
+      setSearchHit(hit ?? null);
+      navigate({ tab: "rooms", roomId: hit?.message.room_id ?? selectedRoomId, messageId });
     },
     [navigate, selectedRoomId],
   );
+  const clearLocation = useCallback(() => {
+    setSearchHit(null);
+    const { route } = model.desktop;
+    if (route.tab === "rooms" && route.messageId) navigate({ tab: "rooms", roomId: selectedRoomId });
+  }, [model.desktop, navigate, selectedRoomId]);
 
   return (
     <>
       <RoomsWorkspace
         rooms={rooms}
         selectedRoomId={selectedRoomId}
+        messages={history}
+        listRoomChannels={api.listRoomChannels}
+        localNodeId={model.localNodeId}
+        onLocateMessage={handleLocateMessage}
+        onChannelChange={clearLocation}
+        onChannelActive={model.selectRoomChannel}
         peers={peers}
         sessions={sessions}
         deliveries={deliveries}
@@ -304,28 +314,58 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         onOpenGoal={(goalId) => navigate({ tab: "goals", goalId })}
         onCreateRoomGoal={room => setGoalRoomId(room.id)}
         onScheduleFromRoom={(room) => setScheduleRoom(room)}
-        renderSearchBar={({ searchOpen, setSearchOpen }) => (
+        renderSummary={({ room, jumpToMessage }) => room ? (
+          <RoomSummaryPanel
+            room={room}
+            locale={resolvedLocale}
+            disabled={!canInteract}
+            messages={history}
+            onJumpToMessage={jumpToMessage}
+            onSave={handlePutRoomSummary}
+            onDelete={handleDeleteRoomSummary}
+          />
+        ) : null}
+        renderSearchBar={({ channelId, searchOpen, setSearchOpen, jumpToMessage }) => (
           <SearchOverlay
+            key={JSON.stringify([selectedRoomId, channelId])}
+            channelId={channelId}
             rooms={rooms}
             roomId={currentRoom?.id ?? ""}
             peers={peers}
             open={searchOpen}
             onOpenChange={setSearchOpen}
             onHit={(hit) => {
-              handleSearchHit(hit);
+              jumpToMessage(hit.message.id, hit);
               setSearchOpen(false);
             }}
           />
         )}
-        renderTimeline={({ searchOpen, setSearchOpen }) =>
-          currentRoom ? (
+        renderTimeline={({ searchOpen, setSearchOpen, channelId, channelMessageCount, channelMemberIds,
+          sendTarget, onChannelSent, jumpToMessage, revealMessageChannel }) => {
+          const channel = interaction.forChannel(channelId, channelMemberIds, !!sendTarget.channel_peers);
+          function reply(message: ChatMessage, supplement = false) {
+            if (message.room_id !== selectedRoomId || messageChannelId(message) !== channelId) return;
+
+            channel.edit({
+              reply_to: message.id, targets: undefined,
+              supplement_request_id: supplement ? message.request_id ?? undefined : undefined,
+              ...(supplement ? { reply_strategy: message.targets?.length === 1 ? "single" : "all" } : {}),
+            });
+          }
+          return currentRoom ? (
             <TimelineV2
               key={currentRoom.id}
               store={roomStore}
               room={currentRoom}
               rooms={rooms}
-              messages={history}
+              messages={committed}
+              onHistoryExpanded={setExpandedMessages}
+              channelId={channelId}
+              channelMessageCount={channelMessageCount}
+              onRevealMessageChannel={revealMessageChannel}
+              onJumpToMessage={jumpToMessage}
               messageRead={messageRead}
+              pagedHistory={!!model.selectRoomChannel}
               roomHistory={model.roomHistory}
               deliveries={model.roomDeliveries ?? deliveries}
               peers={peers}
@@ -335,12 +375,11 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               onResolveApproval={handleResolveApproval}
               actions={deliveryActions}
               hit={searchHit}
-              onHit={handleSearchHit}
-              onClearHit={() => setSearchHit(null)}
+              onHit={hit => jumpToMessage(hit.message.id, hit)}
+              onClearHit={clearLocation}
               onStopRequest={interactive ? openControl : undefined}
-              onReply={interactive ? message => {
-                if (message.room_id === currentRoom.id) interaction.edit({ reply_to: message.id, targets: undefined });
-              } : undefined}
+              onReply={interactive ? message => reply(message) : undefined}
+              onSupplement={interactive ? message => reply(message, true) : undefined}
               searchOpen={searchOpen}
               onSearchOpenChange={setSearchOpen}
               hideSearchOverlay
@@ -357,7 +396,17 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
                   </div>}
                   <HumanComposer
                     room={currentRoom}
-                    interaction={interaction}
+                    interaction={channel}
+                    channelMemberIds={channelMemberIds}
+                    sendTarget={sendTarget}
+                    onChannelSent={id => {
+                      interaction.forChannel(id, channelMemberIds);
+                      onChannelSent(id);
+                    }}
+                    sessions={sessions}
+                    peers={peers}
+                    peerModelsById={peerModelsById}
+                    modelsLoading={modelsLoading}
                     allowed={allowed}
                     locale={resolvedLocale}
                     onPreview={model.handlePreviewHumanMessage}
@@ -387,8 +436,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
                 {resolvedLocale === "zh-CN" ? "新建房间" : "New Room"}
               </button>
             </div>
-          )
-        }
+          );
+        }}
       />
 
       {interactive && currentRoom && control?.owner === interaction && (
@@ -418,7 +467,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
       />
 
       {currentRoom && currentRoom.id === goalRoomId && (
-        <RoomGoalDialog key={currentRoom.id} room={currentRoom} zh={resolvedLocale === "zh-CN"}
+        <RoomGoalDialog key={currentRoom.id} room={currentRoom} messages={history} zh={resolvedLocale === "zh-CN"}
           disabled={!canInteract || !!currentRoom.archived || !!currentRoom.goal_id}
           onClose={() => setGoalRoomId(null)} onCreate={model.handleCreateRoomGoal} />
       )}

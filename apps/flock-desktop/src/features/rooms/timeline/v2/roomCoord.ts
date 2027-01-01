@@ -1,41 +1,73 @@
 import type { ChatMessage, DeliveryRecord, HumanMessageRequest, Room } from "@/types";
 
-export const memberKey = (room: Room) => JSON.stringify([...new Set(room.members)].sort());
+export function memberKey(room: Room) {
+  const ids = [...new Set(room.members)].sort();
+  if (!room.default_cwd && !room.peer_models && !room.peer_sessions) return JSON.stringify(ids);
+  return JSON.stringify([room.default_cwd, ids.map(id => [id, room.peer_models?.[id], room.peer_sessions?.[id]])]);
+}
 
-// Owned by one desktop connection and one room, outside the keyed timeline.
+// Interaction permission and pause apply to a room. Drafts, attachment uploads,
+// submission locks and operation identities belong to an individual channel.
 export function createRoomInteraction() {
   const emptyDraft = (): HumanMessageRequest => ({ content: "", op_id: "", reply_strategy: "single" });
-  let state = { enabled: false, draft: emptyDraft(), sending: false, paused: undefined as boolean | undefined };
-  const listeners = new Set<() => void>();
-  function update(change: Partial<typeof state>) {
-    state = { ...state, ...change };
-    listeners.forEach(notify => notify());
+  const shared = { enabled: false, paused: undefined as boolean | undefined };
+  const channels = new Map<string, ReturnType<typeof channelState>>();
+  function changeRoom(change: Partial<typeof shared>) {
+    Object.assign(shared, change);
+    for (const channel of new Set(channels.values())) channel.update(change);
   }
-  return {
-    getSnapshot: () => state,
-    subscribe(notify: () => void) {
-      listeners.add(notify);
-      return () => { listeners.delete(notify); };
-    },
-    enable(enabled: boolean) { update({ enabled }); },
-    edit(change: Partial<Omit<HumanMessageRequest, "op_id">>) {
-      if (!state.sending) update({ draft: { ...state.draft, ...change, op_id: crypto.randomUUID() } });
-    },
-    setPaused(paused: boolean) { update({ paused }); },
-    async send(draft: HumanMessageRequest, submit: () => Promise<void>) {
-      if (!state.enabled || state.sending || state.draft !== draft) return;
-      update({ sending: true });
-      try {
-        await submit();
-        update({ draft: emptyDraft() });
-      } finally {
-        update({ sending: false });
-      }
-    },
-  };
+  function channelState() {
+    let state = { ...shared, draft: emptyDraft(), sending: false };
+    const listeners = new Set<() => void>();
+    function update(change: Partial<typeof state>) {
+      state = { ...state, ...change };
+      listeners.forEach(notify => notify());
+    }
+    return {
+      getSnapshot: () => state,
+      subscribe(notify: () => void) {
+        listeners.add(notify);
+        return () => { listeners.delete(notify); };
+      },
+      update,
+      enable(enabled: boolean) { changeRoom({ enabled }); },
+      setPaused(paused: boolean) { changeRoom({ paused }); },
+      edit(change: Partial<Omit<HumanMessageRequest, "op_id">>) {
+        update({ draft: { ...state.draft, ...change, op_id: crypto.randomUUID() } });
+      },
+      async send(draft: HumanMessageRequest, submit: () => Promise<unknown>) {
+        if (!state.enabled || state.sending || state.draft !== draft) return;
+        update({ sending: true });
+        try {
+          await submit();
+          if (draft === state.draft) update({ draft: emptyDraft() });
+        } finally {
+          update({ sending: false });
+        }
+      },
+    };
+  }
+
+  function forChannel(id: string, peers?: readonly string[], virtual = false) {
+    // Stable roster IDs survive node metadata changes. Never alias two server
+    // channels merely because their current member labels look alike.
+    const draftKey = peers?.length ? JSON.stringify(["draft", ...[...peers].sort()]) : undefined;
+    const key = virtual && draftKey ? draftKey : JSON.stringify(["id", id]);
+    const promote = !virtual && id !== "main" && draftKey ? channels.get(draftKey) : undefined;
+    const state = channels.get(key) ?? promote ?? channelState();
+    channels.set(key, state);
+    if (promote === state && draftKey) channels.delete(draftKey);
+    return state;
+  }
+  function forOperation(opId: string) {
+    if (!opId) return undefined;
+    return [...channels.values()].find(entry => entry.getSnapshot().draft.op_id === opId);
+  }
+  return { ...forChannel("main"), forChannel, forOperation };
 }
 
 export type RoomInteraction = ReturnType<typeof createRoomInteraction>;
+export type ChannelInteraction = ReturnType<RoomInteraction["forChannel"]>;
 
 const identifier = (value: unknown) =>
   typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -58,15 +90,36 @@ export function requestStage(message: ChatMessage): NonNullable<ChatMessage["req
   }
 }
 
+export function messageReceipts(message: ChatMessage, deliveries: readonly DeliveryRecord[] = []) {
+  const records = new Map<string, DeliveryRecord>();
+  for (const rows of [message.deliveries ?? [], deliveries]) {
+    for (const row of rows) {
+      if (row.room_id === message.room_id && row.message_id === message.id) {
+        records.set(row.id, newerDelivery(records.get(row.id), row));
+      }
+    }
+  }
+  return [...records.values()];
+}
+
 export function roomDirection(message: ChatMessage, deliveries: readonly DeliveryRecord[] = []) {
   const targets = identifiers(message.targets);
-  const receipts = deliveries.filter(d => d.room_id === message.room_id && d.message_id === message.id);
+  const receipts = messageReceipts(message, deliveries);
   const recorded = new Set(receipts.map(d => d.target_peer));
+  // Mirror DeliveryStatus::is_pending, including a later retry. A receipt
+  // cannot establish that the current reader claimed the delivery.
+  const pending = identifiers(message.pending_for);
+  const waiting = receipts.filter(d => ["queued", "waiting_idle", "debouncing"].includes(d.status));
+  const pendingFor = pending && [...new Set([
+    ...pending.filter(peer => !recorded.has(peer)), ...waiting.map(d => d.target_peer),
+  ])];
   return {
     actor: identifier(message.actor),
     targets,
     replyTo: identifier(message.expected_reply_to),
-    actionFor: identifiers(message.requires_action_for),
+    actionFor: pendingFor ?? identifiers(message.requires_action_for),
+    pendingFor,
+    claimedNow: typeof message.claimed_now === "boolean" ? message.claimed_now : undefined,
     required: typeof message.action_required === "boolean" ? message.action_required : undefined,
     request: identifier(message.request_id),
     turn: identifier(message.turn_id),

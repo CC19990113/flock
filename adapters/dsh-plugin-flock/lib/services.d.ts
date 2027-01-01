@@ -212,8 +212,17 @@ export interface AssistantStreamPayload {
     };
     readonly frame?: unknown;
 }
+/** Normalized counts only. Do not forward arbitrary provider metadata. */
+export interface TurnUsage {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    total_tokens: number;
+}
 /** Interpreted meaning of a stream frame for Flock. */
 export interface StreamFrame {
+    usage?: TurnUsage;
     /** Session the frame belongs to, when the payload names one. */
     sessionId?: string;
     /** User-visible `text-delta` output (reasoning deltas are excluded from `text`). */

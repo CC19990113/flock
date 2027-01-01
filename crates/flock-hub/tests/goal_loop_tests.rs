@@ -307,7 +307,7 @@ mod dispatch {
     async fn dispatch_failure_after_receipt_does_not_spend_a_round() {
         let mut w = Worker::start();
         let created =
-            w.0.create(json!({"enabled":true}), Some("touch unexpected"))
+            w.0.create(json!({"enabled":true}), Some("echo unexpected > unexpected"))
                 .await;
         let id = &created.tasks[0].id;
         let turn = w.next().await;
@@ -329,9 +329,14 @@ mod dispatch {
     #[tokio::test]
     async fn cli_exit_gates_rotation_verification_and_fresh_dispatch() {
         let mut w = Worker::start();
+        let verify = if cfg!(windows) {
+            "if exist ready (exit /b 0) else (echo missing artifact 1>&2 & exit /b 7)"
+        } else {
+            "test -f ready || { echo 'missing artifact' >&2; exit 7; }"
+        };
         let goal=w.0.create(json!({"enabled":true,"max_rounds":3,"rotation":[
             {"peer":"claude","role":"implement"},{"peer":"codex","role":"review","model":"review-model"}
-        ]}),Some("test -f ready || { echo 'missing artifact' >&2; exit 7; }")).await;
+        ]}),Some(verify)).await;
         let id = &goal.tasks[0].id;
         let first = w.next().await;
         let t = w.task(id);
@@ -843,7 +848,7 @@ async fn boot_and_grace_do_not_release_a_loop_without_exit() {
 #[tokio::test]
 async fn duplicate_worker_exit_cannot_unlock_an_interrupted_verifier() {
     let f = Fixture::new();
-    f.create(json!({"enabled":true}), Some("touch unexpected")).await;
+    f.create(json!({"enabled":true}), Some("echo unexpected > unexpected")).await;
     let task = f.claim();
     let detail = f.report(&task, json!({"status":"done"})).await;
     let mut run = detail.tasks[0].loop_state.clone().unwrap();
@@ -915,7 +920,7 @@ async fn last_round_stops_for_review_and_releases_lock() {
 #[tokio::test]
 async fn missing_report_never_runs_verifier() {
     let f = Fixture::new();
-    f.create(json!({"enabled":true}), Some("touch unexpected"))
+    f.create(json!({"enabled":true}), Some("echo unexpected > unexpected"))
         .await;
     let task = f.claim();
     flock_hub::goal::handle_task_turn_finished(&f.state, &task.id, "finished").await;
@@ -1001,7 +1006,7 @@ async fn origin_stop_file_preempts_done_and_blocks_retry_until_removed() {
     let f = Fixture::new();
     f.create(
         json!({"enabled":true,"stop_file":"STOP"}),
-        Some("touch unexpected"),
+        Some("echo unexpected > unexpected"),
     )
     .await;
     let task = f.claim();
@@ -1055,10 +1060,12 @@ async fn verifier_decides_done_and_records_evidence() {
         (1, GoalTaskStatus::NeedsReview, "budget_rounds"),
     ] {
         let f = Fixture::new();
-        f.create(
-            json!({"enabled":true,"max_rounds":1}),
-            Some(&format!("echo evidence >&2; exit {code}")),
-        )
+        let verify = if cfg!(windows) {
+            format!("echo evidence 1>&2 & exit /b {code}")
+        } else {
+            format!("echo evidence >&2; exit {code}")
+        };
+        f.create(json!({"enabled":true,"max_rounds":1}), Some(&verify))
         .await;
         let task = f.claim();
         f.report(&task, json!({"status":"done","summary":"trust me"}))
@@ -1103,7 +1110,7 @@ async fn projected_conflict_blocks_verification_and_stale_retry() {
     validate_and_create_goal(&f.state,&CallerIdentity::Human,serde_json::from_value(json!({
         "title":"project","description":"review","workspace_path":f.dir.path(),
         "tasks":[{"key":"work","assignee_peer":"claude","instruction":"fix","loop":{"enabled":true},
-        "verify_cmd":"touch unexpected","projection":{"projection_id":"project","base_revision":base}}]
+        "verify_cmd":"echo unexpected > unexpected","projection":{"projection_id":"project","base_revision":base}}]
     })).unwrap()).await.unwrap();
     let t = f.claim();
     let id = format!("{}-attempt-1-loop", t.id);
@@ -1306,7 +1313,7 @@ async fn stale_remote_receipts_and_exits_cannot_settle_the_next_dispatch() {
 #[tokio::test]
 async fn remote_verification_is_authoritative_only_without_a_projection() {
     let f = remote_fixture();
-    f.create(json!({"enabled":true}), Some("touch unexpected"))
+    f.create(json!({"enabled":true}), Some("echo unexpected > unexpected"))
         .await;
     let t = f.claim();
     let id = format!("{}-attempt-1-loop", t.id);
@@ -1335,7 +1342,11 @@ async fn remote_verification_is_authoritative_only_without_a_projection() {
     callback(json!({"phase":"exited"})).await.unwrap();
     let verification = flock_hub::goal::run_verify_cmd(
         f.dir.path().to_str().unwrap(),
-        "printf '%05000d' 0 >&2; echo checked >&2",
+        if cfg!(windows) {
+            "(for /L %i in (1,1,500) do @echo 0123456789) 1>&2 & echo checked 1>&2"
+        } else {
+            "printf '%05000d' 0 >&2; echo checked >&2"
+        },
         5,
     )
     .await;
@@ -1423,7 +1434,11 @@ async fn failed_check_hands_off_output_then_retry_extends_budget_with_audit() {
     let (mut turns, _) = dispatch::install_adapters(&mut f);
     f.create(
         json!({"enabled":true,"max_rounds":2}),
-        Some("echo broken >&2; exit 1"),
+        Some(if cfg!(windows) {
+            "echo broken 1>&2 & exit /b 1"
+        } else {
+            "echo broken >&2; exit 1"
+        }),
     )
     .await;
     let t = f.claim();
@@ -1491,7 +1506,7 @@ async fn symlink_substitution_is_rejected_before_verification() {
     let f = Fixture::new();
     f.create(
         json!({"enabled":true,"stop_file":"flags/stop"}),
-        Some("touch unexpected"),
+        Some("echo unexpected > unexpected"),
     )
     .await;
     let t = f.claim();

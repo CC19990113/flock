@@ -32,6 +32,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/Dialog";
+import { api } from "@/api";
 import { cn } from "@/lib/utils";
 import { usePreferences } from "@/PreferencesContext";
 import { useDesktop, type Resource, type RouteTarget } from "@/runtime";
@@ -48,6 +49,7 @@ import {
   type ResolveApprovalHandler,
   type RoomApproval,
 } from "../../approvals";
+import { MAIN_CHANNEL_ID, messageChannelId } from "../../channels/model";
 import { useRoomItems, type RoomStore } from "../../stream/view";
 import { groupDeliveries } from "../view/DeliveryGroup";
 import { useReadingPosition } from "../view/reading";
@@ -66,7 +68,13 @@ export interface TimelineV2Props {
   room: Room;
   rooms?: Room[];
   messages: ChatMessage[];
+  channelId?: string;
+  channelMessageCount?: number;
+  onHistoryExpanded?: (messages: ChatMessage[]) => void;
+  onRevealMessageChannel?: (message: ChatMessage) => void;
+  onJumpToMessage?: (messageId: string) => void;
   messageRead?: ReadStatus;
+  pagedHistory?: boolean;
   roomHistory?: {
     hasOlder: boolean;
     expanded: boolean;
@@ -83,6 +91,7 @@ export interface TimelineV2Props {
   onResolveApproval?: ResolveApprovalHandler;
   actions: MessageV2Props["actions"];
   onStopRequest?: MessageV2Props["onStopRequest"];
+  onSupplement?: MessageV2Props["onSupplement"];
   hit?: MessageSearchHit | null;
   onHit?: (hit: MessageSearchHit) => void;
   onClearHit?: () => void;
@@ -104,8 +113,14 @@ export function TimelineV2({
   room,
   rooms,
   messages,
+  channelId,
+  channelMessageCount = 0,
+  onHistoryExpanded,
+  onRevealMessageChannel,
+  onJumpToMessage,
   messageRead,
   roomHistory,
+  pagedHistory,
   deliveries,
   peers,
   sessions,
@@ -114,6 +129,7 @@ export function TimelineV2({
   onResolveApproval,
   actions,
   onStopRequest,
+  onSupplement,
   hit = null,
   onHit,
   onClearHit,
@@ -131,8 +147,14 @@ export function TimelineV2({
   const labels = getTimelineV2Labels(resolvedLocale);
   const canInteract = online && !sleeping;
 
-  const expanded = !!roomHistory?.expanded;
+  const [extra, setExtra] = useState<ChatMessage[] | null>(null);
+  const expanded = !!roomHistory?.expanded || extra !== null;
   const prependAnchor = useRef<{ row: HTMLElement; top: number } | null>(null);
+  const [failedRead, setFailedRead] = useState<{
+    roomId: string;
+    channelId?: string;
+    error: Error;
+  } | null>(null);
   const [localHighlight, setLocalHighlight] = useState<string | null>(null);
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
@@ -144,7 +166,7 @@ export function TimelineV2({
     null,
   );
   const allExpanded = expandSignal?.expanded ?? false;
-  const scroll = useReadingPosition(roomId, expanded);
+  const scroll = useReadingPosition(channelId && channelId !== MAIN_CHANNEL_ID ? JSON.stringify([roomId, channelId]) : roomId, expanded);
   const { restore, jump } = scroll;
   const stopStickRef = useRef<(() => void) | null>(null);
 
@@ -160,17 +182,39 @@ export function TimelineV2({
     hit?.message.room_id === roomId && hit.message.id === routeTarget
       ? hit
       : null;
-  const items = useRoomItems(store, roomId, messages);
+  const history = useMemo(
+    () => (extra ? [...extra, ...messages] : messages),
+    [extra, messages],
+  );
+  const roomItems = useRoomItems(store, roomId, history);
 
   const messagesById = useMemo(() => {
     const byId = new Map<string, ChatMessage>();
-    for (const item of items) {
+    for (const item of roomItems) {
       if (item.kind === "message" && item.message.room_id === roomId) {
         byId.set(item.message.id, item.message);
       }
     }
     return byId;
-  }, [items, roomId]);
+  }, [roomItems, roomId]);
+
+  // New Hub frames carry their own channel even when the request is on an
+  // older page. Legacy frames need the request before they can be placed.
+  const items = useMemo(() => channelId === undefined ? roomItems : roomItems.filter(item => {
+    if (item.kind === "stream" && item.stream.channel_id) return item.stream.channel_id === channelId;
+    const message = item.kind === "message" ? item.message : messagesById.get(item.stream.message_id ?? "");
+    return !!message && messageChannelId(message) === channelId;
+  }), [roomItems, messagesById, channelId]);
+
+  const targetMessage = routeTarget ? messagesById.get(routeTarget) ?? match?.message : undefined;
+  const revealedRoute = useRef<{ route: RouteTarget; channel: string } | null>(null);
+  useLayoutEffect(() => {
+    if (!targetMessage || !onRevealMessageChannel) return;
+    const channel = messageChannelId(targetMessage);
+    if (revealedRoute.current?.route === route && revealedRoute.current.channel === channel) return;
+    revealedRoute.current = { route, channel };
+    if (channel !== channelId) onRevealMessageChannel(targetMessage);
+  }, [route, targetMessage, channelId, onRevealMessageChannel]);
 
   const itemKeyByMessageId = useMemo(() => {
     const byId = new Map<string, string>();
@@ -198,6 +242,13 @@ export function TimelineV2({
 
   // Count appends only. Loading an older page does not create unread messages.
   const previousTail = useRef(items.at(-1)?.key);
+  useLayoutEffect(() => {
+    setNewMessageCount(0);
+    previousTail.current = undefined;
+    prependAnchor.current = null;
+    pendingJumpRef.current = null;
+    setLocalHighlight(null);
+  }, [roomId, channelId]);
   useEffect(() => {
     const tail = previousTail.current;
     previousTail.current = items.at(-1)?.key;
@@ -212,17 +263,72 @@ export function TimelineV2({
   const selected = !!selectedKey;
   const loading = messageRead?.status === "loading";
   const savedKey = scroll.saved?.row?.id;
-  const needHistory = !!roomHistory?.hasOlder && !loading && (routeTarget
-    ? !selected : !!scroll.saved?.expanded && !!savedKey && !items.some(item => item.key === savedKey));
+  const incompleteChannel = channelId !== undefined && channelId !== MAIN_CHANNEL_ID &&
+    itemKeyByMessageId.size < channelMessageCount;
+  const failure = failedRead?.roomId === roomId && failedRead.channelId === channelId
+    ? failedRead.error : null;
+  const missingTarget = !!routeTarget && !messagesById.has(routeTarget);
+  const restoreOlder = !!scroll.saved?.expanded && !!savedKey && !items.some(item => item.key === savedKey);
+  // Controllers with a paged history read by channel. Older hosts still have one room-wide window.
+  const legacy = !pagedHistory && !roomHistory;
+  const [lookup, setLookup] = useState<{ id: string; error?: Error }>();
+  const resolvedLookup = lookup?.id === routeTarget ? lookup : undefined;
+  const needLookup = !!pagedHistory && missingTarget && !resolvedLookup;
+  useEffect(() => {
+    if (!needLookup || !routeTarget || !canInteract) return;
+    const controller = new AbortController();
+    void api.listRoomMessages(roomId, 1, { message_id: routeTarget, signal: controller.signal }).then(rows => {
+      if (controller.signal.aborted) return;
+      if (rows.length !== 1 || rows[0].id !== routeTarget || rows[0].room_id !== roomId) {
+        throw new Error(labels.unsupportedLookup);
+      }
+      const updated = [...(extra ?? []), rows[0]];
+      setExtra(updated);
+      onHistoryExpanded?.(updated);
+      setLookup({ id: routeTarget });
+    }).catch(cause => {
+      if (!controller.signal.aborted) setLookup({
+        id: routeTarget, error: cause instanceof Error ? cause : new Error(String(cause)),
+      });
+    });
+    return () => controller.abort();
+  }, [roomId, channelId, routeTarget, needLookup, canInteract, labels.unsupportedLookup, extra, onHistoryExpanded]);
+  useEffect(() => { if (!routeTarget) setLookup(undefined); }, [routeTarget]);
+  const needHistory = !loading && (legacy
+    ? !expanded && (incompleteChannel || missingTarget || restoreOlder)
+    : needLookup || (!!roomHistory?.hasOlder && !routeTarget && restoreOlder));
+  const channelOutsideHistory = incompleteChannel && items.length === 0 && !needHistory;
   const readError = messageRead?.status === "error" ? messageRead.error : null;
-  const error = roomHistory?.olderError || readError;
-  const standalone = !selected && !loading && !needHistory && !error ? match : null;
+  const error = (missingTarget && resolvedLookup?.error) || roomHistory?.olderError || (needHistory && failure) || readError;
+  const standalone = !selected && !loading && !needHistory && !error && match &&
+    (channelId === undefined || messageChannelId(match.message) === channelId) ? match : null;
 
   useEffect(() => {
-    if (needHistory && !error && canInteract && roomHistory && !roomHistory.loadingOlder) {
+    if (!legacy || !needHistory || failure || !canInteract) return;
+    const controller = new AbortController();
+    void api
+      .listRoomMessages(roomId, 500, { signal: controller.signal })
+      .then((rows) => {
+        if (controller.signal.aborted) return;
+        store.reconcile(roomId, rows);
+        setExtra(rows);
+        onHistoryExpanded?.(rows);
+      })
+      .catch((cause) => {
+        if (controller.signal.aborted) return;
+        setFailedRead({
+          roomId, channelId,
+          error: cause instanceof Error ? cause : new Error(String(cause)),
+        });
+      });
+    return () => controller.abort();
+  }, [legacy, roomId, channelId, store, needHistory, failure, canInteract, onHistoryExpanded]);
+
+  useEffect(() => {
+    if (needHistory && !needLookup && !error && canInteract && roomHistory && !roomHistory.loadingOlder) {
       void roomHistory.loadOlder();
     }
-  }, [needHistory, error, canInteract, roomHistory]);
+  }, [needHistory, needLookup, error, canInteract, roomHistory]);
 
   function prepend() {
     if (!canInteract || !roomHistory?.hasOlder || roomHistory.loadingOlder) return;
@@ -234,6 +340,7 @@ export function TimelineV2({
 
   const locatedRef = useRef<RouteTarget | null>(null);
   useLayoutEffect(() => {
+    if (viewMode !== "chat" || !scroll.panel.current || !scroll.list.current) return;
     if (prependAnchor.current && !roomHistory?.loadingOlder) {
       const { row, top } = prependAnchor.current;
       prependAnchor.current = null;
@@ -249,13 +356,13 @@ export function TimelineV2({
       stopStickRef.current?.();
       restore();
     }
-  }, [route, selectedKey, expanded, jump, restore, items, scroll.reading, roomHistory?.loadingOlder]);
+  }, [viewMode, route, selectedKey, expanded, jump, restore, items, scroll.reading, scroll.panel, scroll.list, roomHistory?.loadingOlder]);
 
   useEffect(() => {
     if (routeTarget) {
       setViewMode("chat");
     }
-  }, [routeTarget]);
+  }, [route, routeTarget]);
 
   useEffect(() => {
     if (viewMode === "board") {
@@ -312,14 +419,17 @@ export function TimelineV2({
   const handleJumpToMessage = useCallback(
     (messageId: string) => {
       const key = itemKeyByMessageId.get(messageId);
-      if (!key) return;
+      if (!key) {
+        onJumpToMessage?.(messageId);
+        return;
+      }
       stopStickRef.current?.();
       jump(key, Boolean(expanded));
       setLocalHighlight(key);
       clearTimeout(highlightTimer.current);
       highlightTimer.current = setTimeout(() => setLocalHighlight(null), 2200);
     },
-    [itemKeyByMessageId, jump, expanded],
+    [itemKeyByMessageId, jump, expanded, onJumpToMessage],
   );
 
   const handleFollow = useCallback(() => {
@@ -356,6 +466,10 @@ export function TimelineV2({
     [peers, sessions, t.rooms, labels.copyFailed],
   );
 
+  function visibleSource(message: ChatMessage) {
+    const id = message.source_message_id?.trim() || message.reply_to?.trim();
+    return id && itemKeyByMessageId.has(id) ? messagesById.get(id) : undefined;
+  }
   const allRooms = rooms ?? [room];
 
   const hasNonHumanItems = useMemo(
@@ -384,9 +498,17 @@ export function TimelineV2({
     [approvals, roomId],
   );
 
+  const showEmptyState = !routeTarget && !loading && !error && !needHistory && !channelOutsideHistory;
   const hasBanner = Boolean(
-    routeTarget || error || (loading && items.length === 0) || needHistory,
+    routeTarget || error || needHistory || channelOutsideHistory ||
+    (loading && (items.length === 0 || incompleteChannel)),
   );
+  function historyStatus() {
+    if (loading || needHistory) return canInteract ? labels.loading : labels.offline;
+    if (routeTarget && !selected) return legacy ? labels.legacyMissing : labels.missing;
+    if (channelOutsideHistory) return labels.channelOutsideHistory;
+    return selected ? labels.located : labels.refreshing;
+  }
 
   const viewSwitcher = (
     <div
@@ -442,6 +564,7 @@ export function TimelineV2({
         <div className="pointer-events-none sticky top-0 z-20 flex w-full justify-center px-4 pt-2">
           <div className="pointer-events-auto flex w-full max-w-[800px] justify-end">
             <SearchOverlay
+              channelId={channelId}
               rooms={allRooms}
               roomId={roomId}
               peers={peers}
@@ -475,7 +598,9 @@ export function TimelineV2({
                     variant="outline"
                     isDisabled={!canInteract}
                     onPress={() => {
-                      if (roomHistory?.olderError) void roomHistory.loadOlder();
+                      if (resolvedLookup?.error) setLookup(undefined);
+                      else if (failure) setFailedRead(null);
+                      else if (roomHistory?.olderError) void roomHistory.loadOlder();
                       else void messageRead?.retry();
                     }}
                     className="h-6 px-2 text-[11px]"
@@ -491,17 +616,7 @@ export function TimelineV2({
                   {(loading || needHistory) && canInteract && (
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                   )}
-                  <span className="truncate">
-                    {loading || needHistory
-                      ? canInteract
-                        ? labels.loading
-                        : labels.offline
-                      : routeTarget && !selected
-                        ? labels.missing
-                        : selected
-                          ? labels.located
-                          : labels.refreshing}
-                  </span>
+                  <span className="truncate">{historyStatus()}</span>
                 </span>
               )}
               {routeTarget && onClearHit && (
@@ -530,6 +645,7 @@ export function TimelineV2({
             labels={labels}
             t={t}
             viewSwitcher={viewSwitcher}
+            showEmptyState={showEmptyState}
             onSelectNode={handleSelectFlowNode}
             approvalsNode={
               hasRoomApprovals ? (
@@ -584,8 +700,7 @@ export function TimelineV2({
                       ? getDateBucketKey(prevTs)
                       : null;
                   const showDivider = dateKey !== null && dateKey !== prevDateKey;
-                  const replyToId =
-                    item.kind === "message" ? item.message.reply_to?.trim() : "";
+                  const replyTarget = item.kind === "message" ? visibleSource(item.message) : undefined;
 
                   return (
                     <Fragment key={item.key}>
@@ -610,18 +725,17 @@ export function TimelineV2({
                           item.key === selectedKey || item.key === localHighlight
                         }
                         expandSignal={expandSignal}
-                        replyTarget={
-                          replyToId ? messagesById.get(replyToId) : undefined
-                        }
+                        replyTarget={replyTarget}
                         deliveries={
                           item.kind === "message"
                             ? groups.get(item.message.id)
                             : undefined
                         }
                         actions={actions}
+                        onSupplement={canInteract ? onSupplement : undefined}
                         onStopRequest={canInteract ? onStopRequest : undefined}
                         onReply={canInteract ? onReply : undefined}
-                        onJumpToMessage={handleJumpToMessage}
+                        onJumpToMessage={onJumpToMessage || replyTarget ? handleJumpToMessage : undefined}
                         onHeightChange={restore}
                       />
                     </Fragment>
@@ -645,9 +759,7 @@ export function TimelineV2({
                 {/* Empty state */}
                 {items.length === 0 &&
                   !hasRoomApprovals &&
-                  !loading &&
-                  !error &&
-                  !needHistory && (
+                  showEmptyState && (
                     <div className="mx-auto flex h-full min-h-[260px] max-w-[800px] flex-col items-center justify-center gap-2 text-center">
                       <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-[#4f5ee8]/15 to-[#a855f7]/15 text-primary">
                         <Sparkles className="h-5 w-5" aria-hidden="true" />
@@ -756,13 +868,14 @@ export function TimelineV2({
               sessions={sessions}
               peerAvatars={peerAvatars}
               defaultExpanded
-              replyTarget={
-                standalone.message.reply_to?.trim()
-                  ? messagesById.get(standalone.message.reply_to.trim())
-                  : undefined
-              }
+              replyTarget={visibleSource(standalone.message)}
+              onJumpToMessage={onJumpToMessage}
               deliveries={groups.get(standalone.message.id)}
               actions={actions}
+              onSupplement={canInteract && onSupplement ? message => {
+                onClearHit?.();
+                onSupplement(message);
+              } : undefined}
               onStopRequest={canInteract && onStopRequest ? action => {
                 onClearHit?.();
                 onStopRequest(action);

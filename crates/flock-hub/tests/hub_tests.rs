@@ -4953,13 +4953,13 @@ async fn test_dsh_turn_completed_fallback_reply_persists_once_and_skips_when_alr
         .unwrap();
     assert!(explicit_reply_resp.status().is_success());
 
-    // Now DSH emits TurnCompleted with non-empty content -> must NOT insert a duplicate message
+    // The same parent, sender session, return route and final text identify a duplicate.
     ws_tx
         .send(WsAdapterMessage::TurnCompleted {
             peer_id: "dsh".to_string(),
             session_id: "dsh-turn-1".to_string(),
             room_id: Some("room-turn-dedup".to_string()),
-            content: "TurnCompleted trailing summary that must not duplicate".to_string(),
+            content: "Explicit flock_send reply".to_string(),
         })
         .await
         .unwrap();

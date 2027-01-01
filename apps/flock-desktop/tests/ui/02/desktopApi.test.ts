@@ -1,7 +1,9 @@
 import { act, createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../../src/api";
+import * as backend from "../../../src/api";
 import { useDesktopController, type Controller } from "../../../src/app/controller";
+import { memberKey } from "../../../src/features/rooms/timeline/v2/roomCoord";
 import { decodeWsEvent, rows } from "../../../src/runtime/decode";
 import { getScopeId, resetScope } from "../../../src/runtime/scope";
 import type { CreateWorktreeRequest, Room, SendMessageRequest, WorktreeStatusView } from "../../../src/types";
@@ -160,7 +162,7 @@ it("posts a worktree GC dry run and returns its report", async () => {
 vi.mock("../../../src/app/useHubEvents", () => ({ useHubEvents: () => {} }));
 vi.mock("../../../src/runtime/notifications", () => ({ useNotifications: () => ({}) }));
 vi.mock("../../../src/runtime/updates", () => ({ useUpdates: () => ({}) }));
-vi.mock("../../../src/PreferencesContext", () => ({ usePreferences: () => ({ t: {} }) }));
+vi.mock("../../../src/PreferencesContext", () => ({ usePreferences: () => ({ t: {}, resolvedLocale: "en" }) }));
 
 describe("desktop room actions", () => {
   let model: Controller;
@@ -212,21 +214,48 @@ describe("desktop room actions", () => {
     expect(model.rooms).toEqual([linkedRoom]);
   });
 
-  it("refreshes after sending a room message and rethrows send failures", async () => {
-    vi.spyOn(api, "listRooms").mockResolvedValue([linkedRoom]);
+  it("refreshes after a confirmed room message and rethrows send failures without a legacy bypass", async () => {
+    vi.spyOn(backend, "hasAdminToken").mockReturnValue(true);
+    const list = vi.spyOn(api, "listRooms").mockResolvedValue([linkedRoom]);
     const body: SendMessageRequest = { room_id: room.id, targets: [], content: "hello" };
-    const response = { message_id: "m1", room_id: room.id, deliveries: [] };
-    const send = vi.spyOn(api, "sendRoomMessage").mockResolvedValue(response);
+    const response = { message_id: "m1", room_id: room.id, channel_id: "main", deliveries: [] };
+    const legacy = vi.spyOn(api, "sendRoomMessage").mockResolvedValue(response);
+    const send = vi.spyOn(api, "sendHumanMessage").mockResolvedValue(response);
     await mount();
+    await act(async () => model.refreshAll());
+    list.mockClear();
+    const state = model.interactionFor(room.id);
+    state.enable(true);
+    await expect(model.handleSendRoomMessage(room.id, body)).rejects.toThrow("Read only");
+    expect(legacy).not.toHaveBeenCalled();
+
+    function submit(content: string) {
+      state.edit({ content, targets: ["observer"] });
+      const draft = state.getSnapshot().draft;
+      const confirmed = { ...draft, preview_fingerprint: "plan" };
+      return state.send(draft, async () => {
+        const result = await model.handleSendHumanMessage(
+          room.id, confirmed, memberKey(linkedRoom), new AbortController().signal,
+        );
+        expect(result).toEqual(response);
+        expect(send).toHaveBeenCalledWith(room.id, confirmed);
+      });
+    }
     await act(async () => {
-      expect(await model.handleSendRoomMessage(room.id, body)).toEqual(response);
+      await submit(body.content);
     });
-    expect(send).toHaveBeenCalledWith(room.id, body);
-    expect(api.listRooms).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    // The first read rechecks membership, the second refreshes after the ACK.
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[0]);
+    expect(list.mock.invocationCallOrder[1]).toBeGreaterThan(send.mock.invocationCallOrder[0]);
 
     const error = new Error("send failed");
     send.mockRejectedValueOnce(error);
-    await expect(model.handleSendRoomMessage(room.id, { ...body, content: "retry" })).rejects.toBe(error);
+    await expect(submit("retry")).rejects.toBe(error);
+    expect(state.getSnapshot().draft.content).toBe("retry");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(legacy).not.toHaveBeenCalled();
   });
 
   it("delegates worktree creation without changing room state", async () => {

@@ -926,7 +926,7 @@ fn cli_stream_builds_zero_interference_args_and_parses_codex_ndjson() {
 }
 
 #[tokio::test]
-async fn runtime_resolves_workspace_aligned_sessions_streams_and_enforces_anti_echo() {
+async fn runtime_resolves_workspace_aligned_sessions_streams_and_preserves_native_reply() {
     let sb = Sandbox::new();
     let store = FlockStore::open_in_memory().unwrap();
     store.ensure_room(Some("room-1"), Some("Test")).unwrap();
@@ -1129,8 +1129,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
     assert!(saw_delta);
     assert!(saw_session_updated);
 
-    // 2. Anti-echo: if `on_outbound_message` (or FlockStore) recorded `flock_send` during turn,
-    // `direct_reply` is suppressed to `None`!
+    // Tool activity alone does not identify the final reply. The Hub reconciles the two.
     runtime
         .on_outbound_message(
             "chatgpt",
@@ -1167,7 +1166,7 @@ echo {"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"R
         .await
         .unwrap();
     assert!(out2.delivered);
-    assert_eq!(out2.direct_reply, None);
+    assert_eq!(out2.direct_reply.as_deref(), Some("Reply from codex CLI"));
 
     // 3. Active writer lock fallback (`codex queue --resume`)
     let out3 = runtime

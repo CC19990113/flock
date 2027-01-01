@@ -69,7 +69,9 @@ import type {
   RollbackSkillRequest,
   Room,
   RoomApproval,
+  RoomSummaryWriteRequest,
   RoomApprovalStatus,
+  RoomChannel,
   RoomTokenUsageSummary,
   SendMessageRequest,
   SendMessageResponse,
@@ -486,8 +488,8 @@ export const api = {
     observeProcess(health.pid);
     return health;
   },
-  status: (opts?: { passive?: boolean; signal?: AbortSignal }) =>
-    request<StatusResponse>(
+  status: (opts?: { passive?: boolean; signal?: AbortSignal }): Promise<StatusResponse> =>
+    request<unknown>(
       opts?.passive ? "/api/v1/status?passive=1" : "/api/v1/status",
       { signal: opts?.signal, headers: opts?.passive ? { "x-flock-passive": "1" } : undefined }
     ).then(decodeStatus),
@@ -587,20 +589,52 @@ export const api = {
         method: "DELETE",
       }
     ),
+  putRoomSummary: (
+    id: string,
+    body: RoomSummaryWriteRequest,
+    opts?: { signal?: AbortSignal }
+  ) => request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}/summary`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+    signal: opts?.signal,
+  }),
+  deleteRoomSummary: (
+    id: string,
+    baseRev?: number,
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const query = baseRev === undefined ? "" : `?base_rev=${encodeURIComponent(baseRev)}`;
+    return request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}/summary${query}`, {
+      method: "DELETE",
+      signal: opts?.signal,
+    });
+  },
+  listRoomChannels: async (roomId: string, opts?: { signal?: AbortSignal }): Promise<RoomChannel[]> => {
+    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/channels`, opts);
+    const channels = decodeList<RoomChannel>(data, "channels", rows.roomChannel);
+    if (channels.some((channel) => channel.room_id !== roomId)) {
+      throw new Error("Room channels belong to a different room");
+    }
+    return channels;
+  },
   listRoomMessages: async (roomId: string, limit?: number, opts?: {
-    signal?: AbortSignal; after_message_id?: string; before_message_id?: string;
+    signal?: AbortSignal; channel_id?: string; message_id?: string;
+    after_message_id?: string; before_message_id?: string;
   }): Promise<RoomMessagePage> => {
-    const { signal, after_message_id: after, before_message_id: before } = opts ?? {};
-    if ((after !== undefined && before !== undefined) ||
-        (after !== undefined && !after.trim()) || (before !== undefined && !before.trim())) {
-      throw new Error("Expected one non-empty room cursor");
+    const { signal, channel_id: channel, message_id: exact, after_message_id: after, before_message_id: before } = opts ?? {};
+    const cursors = [after, before, exact].filter(id => id !== undefined);
+    if (cursors.length > 1 || cursors.some(id => !id?.trim()) ||
+        (channel !== undefined && !channel.trim())) {
+      throw new Error("Expected one non-empty room cursor or message ID");
     }
     const params = new URLSearchParams();
     if (limit !== undefined && Number.isFinite(limit)) {
       params.set("limit", String(Math.max(1, Math.min(500, Math.floor(limit)))));
     }
+    if (channel) params.set("channel_id", channel);
     if (after) params.set("after_message_id", after);
     if (before) params.set("before_message_id", before);
+    if (exact) params.set("message_id", exact);
     const query = params.size ? `?${params}` : "";
     const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, { signal });
     const messages = decodeList<ChatMessage>(data, "messages", rows.message);
@@ -610,6 +644,12 @@ export const api = {
       throw new Error("Room messages belong to a different room");
     }
     const more = (data as { has_more?: unknown }).has_more;
+    if (channel && messages.some(message => (message.channel_id ?? "main") !== channel)) {
+      throw new Error("Room messages belong to a different channel");
+    }
+    if (exact && (messages.length > 1 || messages.some(message => message.id !== exact))) {
+      throw new Error("Hub did not confirm the requested message");
+    }
     if (more === undefined) return messages;
     if (typeof more !== "boolean" || (more && !messages.length)) {
       throw new Error("Invalid room history page");
@@ -629,20 +669,27 @@ export const api = {
     query: string,
     roomId?: string,
     limit?: number,
-    opts?: { signal?: AbortSignal }
+    opts?: { signal?: AbortSignal; channel_id?: string }
   ): Promise<MessageSearchHit[]> => {
     const params = new URLSearchParams();
     params.set("q", query);
     if (roomId?.trim()) params.set("room_id", roomId.trim());
+    if (opts?.channel_id !== undefined) {
+      if (!roomId?.trim() || !opts.channel_id.trim()) throw new Error("Channel search requires a room and channel");
+      params.set("channel_id", opts.channel_id);
+    }
     if (typeof limit === "number" && limit > 0) {
       params.set("limit", String(Math.floor(limit)));
     }
     const hits = decodeList<MessageSearchHit>(
-      await request<unknown>(`/api/v1/messages/search?${params.toString()}`, opts),
+      await request<unknown>(`/api/v1/messages/search?${params.toString()}`, { signal: opts?.signal }),
       "hits", rows.hit
     );
     if (roomId?.trim() && hits.some(hit => hit.message.room_id !== roomId.trim())) {
       throw new Error("Search results belong to a different room");
+    }
+    if (opts?.channel_id && hits.some(hit => (hit.message.channel_id ?? "main") !== opts.channel_id)) {
+      throw new Error("Search results belong to a different channel");
     }
     return hits;
   },
@@ -655,11 +702,24 @@ export const api = {
         plan.reply_strategy !== (body.reply_strategy ?? "single") ||
         typeof plan.fingerprint !== "string" || !plan.fingerprint.trim() ||
         !Array.isArray(plan.targets) || !plan.targets.length ||
-        !plan.targets.every(t => typeof t?.peer_id === "string" && t.peer_id.trim()) ||
+        !plan.targets.every(t => rows.target(t) && t.peer_id.trim()) ||
         new Set(plan.targets.map(t => t.peer_id)).size !== plan.targets.length ||
-        (plan.reply_strategy === "single" && plan.targets.length !== 1)) {
+        (plan.reply_strategy === "single" && plan.targets.length !== 1) ||
+        (plan.supplement_request_id ?? null) !== (body.supplement_request_id ?? null)) {
       throw new Error("Invalid human message preview");
     }
+    if (body.channel_peers) {
+      const peers = new Set(body.channel_peers);
+      if (!peers.size || plan.channel_id === "main" || !Array.isArray(plan.channel_peers) ||
+          plan.channel_peers.length !== peers.size || new Set(plan.channel_peers).size !== peers.size ||
+          !plan.channel_peers.every(peer => peers.has(peer)) ||
+          !plan.targets.every(target => peers.has(target.peer_id))) {
+        throw new Error("Hub did not confirm the requested channel members");
+      }
+    } else if ((plan.channel_id ?? "main") !== (body.channel_id ?? "main")) {
+      throw new Error("Hub did not confirm the requested channel");
+    }
+    if (body.routes?.length && !plan.workspaces) throw new Error("Hub did not confirm target workspaces");
     return plan;
   },
   sendHumanMessage: async (roomId: string, body: HumanMessageRequest) => {
@@ -668,10 +728,14 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) },
     );
     if (result?.room_id !== roomId || !result.message_id?.trim() || !Array.isArray(result.deliveries) ||
+        (result.supplement_request_id ?? null) !== (body.supplement_request_id ?? null) ||
+        (body.channel_peers
+          ? !result.channel_id?.trim() || result.channel_id === "main"
+          : (result.channel_id ?? "main") !== (body.channel_id ?? "main")) ||
         !result.deliveries.every(d => rows.delivery(d) && d.room_id === roomId && d.message_id === result.message_id)) {
       throw new Error("Human message was not confirmed");
     }
-    return result;
+    return result.channel_id ? result : { ...result, channel_id: "main" };
   },
   sendMessage: (body: SendMessageRequest, opts?: { signal?: AbortSignal }) =>
     request<SendMessageResponse>("/api/v1/messages", {
@@ -756,6 +820,20 @@ export const api = {
     if (result?.request_id !== requestId || result.stopped !== true ||
         !Array.isArray(result.deliveries) || !result.deliveries.every(rows.delivery)) {
       throw new Error("Request stop was not confirmed");
+    }
+    if (result.targets !== undefined) {
+      const byId = new Map(result.deliveries.map(row => [row.id, row]));
+      if (!Array.isArray(result.targets) || result.targets.length !== byId.size || result.targets.some(target => {
+        const delivery = byId.get(target?.delivery_id);
+        if (!delivery) return true;
+        byId.delete(delivery.id);
+        return delivery.target_peer !== target.target_peer ||
+          (delivery.target_session ?? null) !== (target.target_session ?? null) ||
+          delivery.status !== target.status ||
+          !["stopped", "already_failed", "already_received", "unconfirmed"].includes(target.stop_status);
+      })) {
+        throw new Error("Inconsistent stop target receipts");
+      }
     }
     return result;
   },

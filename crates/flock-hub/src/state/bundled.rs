@@ -273,11 +273,11 @@ pub(super) fn runtimes(
         .with_store(store.clone())
         .with_ui_tx(ui_tx.clone())
         .with_queue_notify(Arc::clone(queue_notify))
-        .with_room_notify({
+        .with_channel_notify({
             let inbox = Arc::clone(hub_inbox);
-            move |room_id| {
+            move |room_id, channel_id| {
                 let inbox = Arc::clone(&inbox);
-                async move { inbox.notify_room(&room_id).await }
+                async move { inbox.notify_channel(&room_id, &channel_id).await }
             }
         }),
     );
@@ -446,6 +446,8 @@ impl HubState {
             HarnessKind::Qoder => &flock_adapter_qoder::runtime::SESSION_DISCOVERED,
             HarnessKind::CodeBuddyCn => &flock_adapter_codebuddy::runtime::SESSION_DISCOVERED,
             HarnessKind::Pi => &flock_adapter_pi::runtime::SESSION_DISCOVERED,
+            HarnessKind::Kimi => &flock_adapter_kimi::runtime::SESSION_DISCOVERED,
+            HarnessKind::DshDesktop => &flock_adapter_dsh::runtime::SESSION_DISCOVERED,
             _ => return dispatch.await,
         };
         // Capture the actual claims. Looking up a recent delivery by peer or room
@@ -469,6 +471,8 @@ impl HubState {
         };
         if row.status != DeliveryStatus::Dispatched
             || row.attempts != claim.attempts
+            || row.wait_reason != claim.wait_reason
+            || row.updated_at != claim.updated_at
             || row.room_id != claim.room_id
             || row.target_peer != claim.target_peer
             || row.message_id != claim.message_id
@@ -488,15 +492,9 @@ impl HubState {
 
         // Update the binding before Busy becomes observable. Only the normal
         // completion path can mark this attempt delivered.
-        if let Some(updated) = self.store.update_delivery(
-            &row.id,
-            DeliveryStatus::Dispatched,
-            Some(sid),
-            None,
-            None,
-            None,
-            None,
-        )? {
+        let mut next = row.clone();
+        next.target_session = Some(sid.to_owned());
+        if let Some(updated) = self.store.update_delivery_if_current(&row, &next, false)? {
             self.record_active_room_peer_session(&row.room_id, &row.target_peer, sid);
             drop(guard);
             self.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));

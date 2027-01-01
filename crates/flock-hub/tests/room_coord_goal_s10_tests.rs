@@ -158,6 +158,34 @@ async fn findings_follow_the_accepted_attempt_independently_of_execution_status(
     }
 }
 
+fn publish_request(state: &HubState, room: &str, id: &str) {
+    let msg = flock_core::ChatMessage {
+        id: id.into(),
+        room_id: room.into(),
+        from_peer: "human".into(),
+        from_session: None,
+        content: "review".into(),
+        reply_to: None,
+        hop_count: 0,
+        attachments: vec![],
+        created_at: now_unix_ms(),
+        token_usage: None,
+    };
+    state
+        .store
+        .publish_room_request(
+            &msg,
+            Some("main"),
+            None,
+            "Review",
+            "human",
+            &[],
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+}
+
 #[tokio::test]
 async fn request_links_are_room_scoped_atomic_and_replay_without_new_messages() {
     use flock_hub::goal::create_room_goal_for_request;
@@ -178,6 +206,9 @@ async fn request_links_are_room_scoped_atomic_and_replay_without_new_messages() 
         )
     };
     assert!(create("  ", "chatgpt").await.is_err());
+    assert!(create("missing", "chatgpt").await.is_err());
+    publish_request(&state, id, "r1");
+    publish_request(&state, id, "r2");
     assert!(create("r1", "dsh").await.is_err());
     assert!(
         state
@@ -208,7 +239,15 @@ async fn request_links_are_room_scoped_atomic_and_replay_without_new_messages() 
             .count(),
         1
     );
-    assert_eq!(state.store.list_room_messages(id, 10).unwrap().len(), 1);
+    let messages = state.store.list_room_messages(id, 10).unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.reply_to.as_deref() == Some("r1"))
+            .count(),
+        1
+    );
     assert!(create("r2", "chatgpt").await.is_err());
     let task = claim(&state);
     for i in 0..32 {
@@ -634,6 +673,141 @@ async fn dual_hub_retry_accepts_only_current_dispatch_and_preserves_review_gate(
             .get_federation_inbound_task(&blocked.tasks[0].id)
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn t19_remote_request_checks_callback_route_and_keeps_unconfirmed_exit_visible() {
+    let p = Pair::new().await;
+    let room =
+        p.a.store
+            .create_room(None, &["other:chatgpt".into()], None, None)
+            .unwrap();
+    publish_request(&p.a, &room.id, "remote-request");
+    let detail = flock_hub::goal::create_room_goal_for_request(
+        &p.a,
+        &CallerIdentity::Human,
+        &room.id,
+        "remote-request",
+        request(&p.dir, "other:chatgpt"),
+    )
+    .await
+    .unwrap();
+    let task = &detail.tasks[0];
+    spawn_goal_worker(p.a.clone());
+    p.wait_for_inbound(&task.id, &task.id).await;
+    let before = p.a.store.get_goal_task(&task.id).unwrap().unwrap();
+    for (hub, node, peer) in [
+        (None, None, "chatgpt"),
+        (Some("wrong"), None, "chatgpt"),
+        (Some("other"), Some("wrong"), "chatgpt"),
+        (Some("other"), None, "dsh"),
+    ] {
+        let result = handle_federation_push_event(
+            &p.a,
+            hub,
+            node,
+            None,
+            FederationPushEvent::GoalTaskReport {
+                task_id: task.id.clone(),
+                status: Task::Done,
+                summary: Some("wrong".into()),
+                question: None,
+                verify_output: None,
+                session_id: None,
+                from_peer: Some(peer.into()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(flock_core::FlockError::PermissionDenied(_))
+        ));
+    }
+    assert!(
+        handle_task_report(
+            &p.a,
+            &CallerIdentity::Peer("other:chatgpt".into()),
+            &task.id,
+            report(Task::Done, "wrong")
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(before, p.a.store.get_goal_task(&task.id).unwrap().unwrap());
+    handle_federation_push_event(
+        &p.a,
+        Some("other"),
+        None,
+        None,
+        FederationPushEvent::GoalTaskLeaseRenew {
+            task_id: task.id.clone(),
+            extend_secs: Some(7200),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        p.a.store
+            .get_goal_task(&task.id)
+            .unwrap()
+            .unwrap()
+            .lease_expires_at
+            > before.lease_expires_at
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app =
+        build_router(p.a.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://{address}/api/v1/requests/remote-request/stop"
+        ))
+        .bearer_auth(p.a.admin_token.as_deref().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let reply: serde_json::Value = response.json().await.unwrap();
+    let repeated: serde_json::Value = reqwest::Client::new()
+        .post(format!("http://{address}/api/v1/requests/remote-request/stop"))
+        .bearer_auth(p.a.admin_token.as_deref().unwrap())
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    server.abort();
+    assert_eq!(reply["goal"], repeated["goal"]);
+    let refreshed = p.a.store.get_goal_detail(&task.goal_id).unwrap().unwrap();
+    assert_eq!(refreshed.recent_events.iter().filter(|e| e.kind == "shutdown_pending").count(), 1);
+    assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+    assert_eq!(reply["goal"]["stop_status"], "unconfirmed");
+    assert_eq!(reply["goal"]["unconfirmed_tasks"], json!([task.id]));
+    assert!(
+        p.a.store
+            .find_held_lock_by_task(&task.id)
+            .unwrap()
+            .is_some()
+    );
+    let messages = p.a.store.list_room_messages(&room.id, 30).unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.reply_to.as_deref() == Some("remote-request")
+                && m.content.contains("Worker exit unconfirmed"))
+    );
+    handle_remote_task_report(
+        &p.a,
+        &task.id,
+        Task::Done,
+        Some("late".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        p.a.store.get_goal_task(&task.id).unwrap().unwrap().status,
+        Task::Cancelled
     );
 }
 

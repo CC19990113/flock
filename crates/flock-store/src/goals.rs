@@ -7,6 +7,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+mod requests;
+
 const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at, parent_goal_id, parent_task_id, root_goal_id, depth";
 const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by, workspace_path, projection_json, model, loop_json";
 const GOAL_EVENT_COLUMNS: &str = "id, goal_id, task_id, kind, detail, created_at";
@@ -309,6 +311,9 @@ fn recompute_and_update_goal_status_conn(
         params![goal_id, next_status.as_str(), now_ms],
     )
     .map_err(|e| FlockError::Storage(e.to_string()))?;
+    if changed && next_status == GoalStatus::Completed {
+        requests::publish_completion_on(conn, &goal, &tasks, now_ms)?;
+    }
     Ok(changed)
 }
 
@@ -381,6 +386,21 @@ fn descendant_goal_ids_conn(conn: &Connection, goal_id: &str) -> Result<Vec<Stri
         .map_err(|e| FlockError::Storage(e.to_string()))
 }
 
+/// Called by the request stop transaction, before any waiter can claim more
+/// work or report completion. Keep held locks until the Hub confirms exit.
+pub(crate) fn cancel_request_goals_on(conn: &Connection, request_id: &str, now: i64) -> Result<()> {
+    let linked: Option<String> = conn.query_row(
+        "SELECT g.id FROM goals g JOIN goal_events e ON e.goal_id=g.id
+         JOIN room_message_requests r ON r.room_id=g.room_id AND r.message_id=e.detail
+         WHERE e.kind='request_linked' AND r.request_id=?1 AND r.message_id=?1",
+        params![request_id], |row| row.get(0),
+    ).optional().map_err(|e| FlockError::Storage(e.to_string()))?;
+    if let Some(id) = linked {
+        FlockStore::change_goal_tree_on(conn, &id, TreeAction::Cancel(Some("room request stopped")), true, now)?;
+    }
+    Ok(())
+}
+
 fn linked_goal_id(conn: &Connection, room_id: &str, request_id: &str) -> Result<Option<String>> {
     conn.query_row(
         "SELECT e.goal_id FROM goal_events e JOIN goals g ON g.id = e.goal_id
@@ -446,6 +466,20 @@ impl FlockStore {
         request_id: Option<&str>,
         remote_tasks: &[&str],
     ) -> Result<GoalDetail> {
+        self.create_goal_with_request(new_room, goal, tasks, initial_event, request_id, remote_tasks, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_goal_with_request(
+        &self,
+        new_room: Option<&Room>,
+        goal: &Goal,
+        tasks: &[GoalTask],
+        initial_event: &GoalEvent,
+        request_id: Option<&str>,
+        remote_tasks: &[&str],
+        fingerprint: Option<&str>,
+    ) -> Result<GoalDetail> {
         let request_id = request_id.map(str::trim);
         if request_id.is_some_and(|id| id.is_empty() || new_room.is_some()) {
             return Err(FlockError::InvalidRequest("expected a request ID and existing room".into()));
@@ -492,11 +526,17 @@ impl FlockStore {
                 && let Some(existing) = linked_goal_id(&tx, &goal.room_id, id)?
                 && room.goal_id.as_ref() == Some(&existing)
             {
+                if let Some(hash) = fingerprint {
+                    requests::check_replay_on(&tx, &existing, hash)?;
+                }
                 return load_goal_detail_conn(&tx, &existing)?
                     .ok_or_else(|| FlockError::Storage("linked goal missing".into()));
             }
             if room.archived || room.goal_id.is_some() {
                 return Err(FlockError::InvalidRequest("room is archived or already has a goal".into()));
+            }
+            if let Some(id) = request_id {
+                requests::check_request_on(&tx, &goal.room_id, id)?;
             }
             tx.execute(
                 "UPDATE rooms SET goal_id = ?1, updated_at = ?2 WHERE id = ?3",
@@ -610,6 +650,9 @@ impl FlockStore {
         .map_err(|e| FlockError::Storage(e.to_string()))?;
 
         if let Some(id) = request_id {
+            if let Some(hash) = fingerprint {
+                insert_goal_event_conn(&tx, &goal.id, None, "request_fingerprint", hash, goal.created_at)?;
+            }
             insert_goal_event_conn(&tx, &goal.id, None, "request_linked", id, goal.created_at)?;
         }
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -940,7 +983,10 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
 
         let goal_sql = format!(
-            "SELECT {GOAL_COLUMNS} FROM goals WHERE status IN ('active', 'needs_attention') ORDER BY created_at ASC"
+            "SELECT {GOAL_COLUMNS} FROM goals WHERE status IN ('active', 'needs_attention')
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE key='global_paused' AND value IN ('1','true'))
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE key='room_pause:' || goals.room_id)
+             ORDER BY created_at ASC"
         );
         let mut active_goals = Vec::new();
         {
@@ -1610,6 +1656,7 @@ impl FlockStore {
             )));
         }
 
+        requests::ensure_request_active_on(&tx, goal_id)?;
         let sql = format!("SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1 AND goal_id = ?2");
         let Some(task) = tx
             .query_row(&sql, params![task_id, goal_id], row_to_goal_task)
@@ -1991,6 +2038,18 @@ impl FlockStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let result = Self::change_goal_tree_on(&tx, goal_id, action, cascade, now_ms)?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(result)
+    }
+
+    fn change_goal_tree_on(
+        tx: &Connection,
+        goal_id: &str,
+        action: TreeAction<'_>,
+        cascade: bool,
+        now_ms: i64,
+    ) -> Result<(Vec<GoalDetail>, Vec<GoalTask>)> {
         let root = load_goal_conn(&tx, goal_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown goal '{goal_id}'")))?;
         if !matches!(action, TreeAction::Cancel(_)) {
@@ -2108,8 +2167,6 @@ impl FlockStore {
                 changed.push(detail);
             }
         }
-        tx.commit()
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok((changed, running))
     }
 
@@ -2453,12 +2510,16 @@ mod tests {
             created_at: now,
             updated_at: now,
             goal_id: Some(goal_id.to_string()),
+            summary_rev: 0,
             cloud_opt_in_peers: Vec::new(),
             members: Vec::new(),
             default_cwd: None,
             worktree_id: None,
             peer_sessions: std::collections::HashMap::new(),
             peer_models: std::collections::HashMap::new(),
+            summary: None,
+            authority_hub_id: None,
+            authority_epoch: 0,
         };
         let goal = Goal {
             id: goal_id.to_string(),

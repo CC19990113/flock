@@ -1,16 +1,17 @@
-use crate::state::{progress_advances, HubState, SyncSnapshot};
+use crate::state::{HubState, SyncSnapshot, progress_advances};
 use async_trait::async_trait;
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         Path, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use flock_core::{
-    now_unix_secs, FlockError, Result, RunState, SessionFilter, SessionRef, SessionsBatchPayload,
-    SessionGraphProgressPayload, UiSnapshotPayload, WsAdapterMessage, WsAdapterTransport, WsUiEvent,
+    FlockError, Result, RunState, SessionFilter, SessionGraphProgressPayload, SessionRef,
+    SessionsBatchPayload, UiSnapshotPayload, WsAdapterMessage, WsAdapterTransport, WsUiEvent,
+    now_unix_secs,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -18,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, Notify, RwLock};
+use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 pub type RpcResult = std::result::Result<Value, String>;
@@ -82,10 +83,73 @@ impl Drop for PendingRpcGuard {
     }
 }
 
+// Both bundled and out-of-process DSH adapters use the Hub's RPC transport.
+// Capture the prompt before sending it: completion can beat the RPC response.
+// Only identifiers travel back from the socket. Routing comes from the stored
+// parent, never from a recent message or an untrusted callback.
+#[derive(Clone)]
+struct InjectedTurn {
+    request_id: String,
+    message_id: String,
+    room_id: String,
+    started_at: i64,
+}
+
+impl InjectedTurn {
+    fn from_prompt(params: &Value) -> Option<Self> {
+        Some(Self {
+            request_id: params.get("request_id")?.as_str()?.to_owned(),
+            message_id: params.get("message_id")?.as_str()?.to_owned(),
+            room_id: params.get("room_id")?.as_str()?.to_owned(),
+            started_at: flock_core::now_unix_ms(),
+        })
+    }
+
+    fn matches(&self, frame: &Value) -> bool {
+        // Legacy clients only report the room and session.
+        [
+            ("room_id", &self.room_id),
+            ("message_id", &self.message_id),
+            ("request_id", &self.request_id),
+        ]
+        .iter()
+        .all(|(field, expected)| {
+            frame
+                .get(field)
+                .is_none_or(|id| id.is_null() || id.as_str() == Some(expected.as_str()))
+        })
+    }
+}
+
+type NativeSession = (String, String);
+type InjectedTurns = StdMutex<HashMap<NativeSession, InjectedTurn>>;
+
+struct InjectionGuard<'a> {
+    turns: &'a InjectedTurns,
+    key: NativeSession,
+    request_id: String,
+    committed: bool,
+}
+
+impl Drop for InjectionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            if turns
+                .get(&self.key)
+                .is_some_and(|t| t.request_id == self.request_id)
+            {
+                turns.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Generic WebSocket adapter connection bus backing `/ws/adapter/:peer_id` and implementing
 /// [`flock_core::WsAdapterTransport`].
 pub struct WsAdapterBus {
     adapters: RwLock<HashMap<String, AdapterHandle>>,
+    injected: InjectedTurns,
     ping_interval: Duration,
     pong_timeout: Duration,
 }
@@ -104,6 +168,7 @@ impl WsAdapterBus {
     pub fn with_keepalive(ping_interval: Duration, pong_timeout: Duration) -> Self {
         Self {
             adapters: RwLock::new(HashMap::new()),
+            injected: StdMutex::default(),
             ping_interval,
             pong_timeout,
         }
@@ -224,6 +289,39 @@ impl WsAdapterTransport for WsAdapterBus {
             rpc_id: rpc_id.clone(),
         };
 
+        // Cancel only the generation named at the start of the RPC. Another
+        // dispatch can begin while the acknowledgement is in flight.
+        let cancellation = (method == "cancel_session")
+            .then(|| {
+                let key = (
+                    peer_id.to_owned(),
+                    params["session_id"].as_str()?.to_owned(),
+                );
+                let turns = self.injected.lock().unwrap_or_else(|e| e.into_inner());
+                let id = turns.get(&key)?.request_id.clone();
+                Some((key, id))
+            })
+            .flatten();
+        let mut injection = if method == "inject_prompt"
+            && params["track_completion"] == true
+            && let Some(turn) = InjectedTurn::from_prompt(&params)
+            && let Some(sid) = params["session_id"].as_str()
+        {
+            let key = (peer_id.to_owned(), sid.to_owned());
+            let request_id = turn.request_id.clone();
+            self.injected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), turn);
+            Some(InjectionGuard {
+                turns: &self.injected,
+                key,
+                request_id,
+                committed: false,
+            })
+        } else {
+            None
+        };
         let msg = WsAdapterMessage::RpcRequest {
             id: rpc_id.clone(),
             method: method.to_string(),
@@ -244,7 +342,21 @@ impl WsAdapterTransport for WsAdapterBus {
             }
         };
         match tokio::time::timeout(timeout, exchange).await {
-            Ok(Some(Ok(val))) => Ok(val),
+            Ok(Some(Ok(val))) => {
+                if let Some(guard) = &mut injection {
+                    guard.committed = true;
+                }
+                if let Some((key, id)) = cancellation
+                    && val["cancelled"] == true
+                    && val.get("session_id").is_none_or(|sid| sid == &key.1)
+                {
+                    let mut turns = self.injected.lock().unwrap_or_else(|e| e.into_inner());
+                    if turns.get(&key).is_some_and(|t| t.request_id == id) {
+                        turns.remove(&key);
+                    }
+                }
+                Ok(val)
+            }
             Ok(Some(Err(err))) => Err(FlockError::Internal(format!(
                 "RPC {method} on peer '{peer_id}' failed: {err}"
             ))),
@@ -266,9 +378,11 @@ impl WsAdapterTransport for WsAdapterBus {
             .cloned()
             .ok_or_else(|| FlockError::NotFound(format!("peer '{peer_id}' is not connected")))?;
 
-        handle.tx.send(msg).await.map_err(|_| {
-            FlockError::Internal(format!("adapter disconnected for peer '{peer_id}'"))
-        })
+        handle
+            .tx
+            .send(msg)
+            .await
+            .map_err(|_| FlockError::Internal(format!("adapter disconnected for peer '{peer_id}'")))
     }
 }
 
@@ -462,12 +576,8 @@ async fn process_adapter_message(
     ) {
         state.touch_activity().await;
     }
-    let runtime_adapter = state
-        .store
-        .get_peer(peer_id)
-        .ok()
-        .flatten()
-        .and_then(|peer| state.runtime_adapter(peer.harness_kind));
+    let harness_kind = state.store.get_peer(peer_id)?.map(|peer| peer.harness_kind);
+    let runtime_adapter = harness_kind.and_then(|kind| state.runtime_adapter(kind));
 
     match &mut msg {
         WsAdapterMessage::Hello {
@@ -514,6 +624,49 @@ async fn process_adapter_message(
             summary,
             ..
         } => {
+            if harness_kind == Some(flock_core::HarnessKind::DshDesktop)
+                && matches!(run_state, RunState::Idle | RunState::Offline)
+            {
+                let key = (peer_id.to_owned(), session_id.clone());
+                if *run_state == RunState::Offline {
+                    state
+                        .ws_bus
+                        .injected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                } else if let Some(failed) = serde_json::from_str::<Value>(raw)?
+                    .get("failed_request_id")
+                    .and_then(Value::as_str)
+                {
+                    {
+                        let mut turns = state
+                            .ws_bus
+                            .injected
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if turns.get(&key).is_none_or(|t| t.request_id != failed) {
+                            return Ok(());
+                        }
+                        turns.remove(&key);
+                    }
+                    // A terminal error has no assistant output. Release the
+                    // adapter's dispatch reservation without completing a Goal.
+                    if let Some(adapter) = &runtime_adapter {
+                        adapter
+                            .on_ws_message(
+                                peer_id,
+                                &WsAdapterMessage::TurnCompleted {
+                                    peer_id: peer_id.into(),
+                                    session_id: session_id.clone(),
+                                    room_id: None,
+                                    content: String::new(),
+                                },
+                            )
+                            .await?;
+                    }
+                }
+            }
             let session = SessionRef {
                 peer_id: peer_id.to_string(),
                 session_id: session_id.clone(),
@@ -522,7 +675,7 @@ async fn process_adapter_message(
                 run_state: *run_state,
                 updated_at: normalize_ws_timestamp_secs(now_unix_secs()),
                 summary: summary.clone(),
-            
+
                 stalled: false,
                 busy_since: None,
             };
@@ -557,6 +710,24 @@ async fn process_adapter_message(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             if let Some(room_id) = valid_room {
+                if harness_kind == Some(flock_core::HarnessKind::DshDesktop) {
+                    let key = (peer_id.to_owned(), session_id.clone());
+                    let turns = state
+                        .ws_bus
+                        .injected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let frame = serde_json::from_str::<Value>(raw)?;
+                    if let Some(active) = turns.get(&key) {
+                        if !active.matches(&frame) {
+                            return Ok(());
+                        }
+                        *message_id = Some(active.message_id.clone());
+                    } else if !frame["request_id"].is_null() {
+                        // A cancelled or completed injection no longer owns this stream.
+                        return Ok(());
+                    }
+                }
                 state.broadcast_ui(WsUiEvent::StreamDelta(flock_core::StreamDeltaPayload {
                     peer_id: peer_id.to_string(),
                     session_id: session_id.clone(),
@@ -583,8 +754,64 @@ async fn process_adapter_message(
         } => {
             let pid = peer_id.to_string();
             let sid = session_id.clone();
-            let rid = room_id.clone();
+            let mut rid = room_id.clone();
             let body = content.clone();
+            if harness_kind == Some(flock_core::HarnessKind::DshDesktop) {
+                let key = (pid.clone(), sid.clone());
+                let frame: Value = serde_json::from_str(raw)?;
+                let turn = state
+                    .ws_bus
+                    .injected
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .filter(|t| t.matches(&frame))
+                    .cloned();
+                let Some(turn) = turn else {
+                    // Local, duplicate or stale completions must not release
+                    // the session or finish a Goal belonging to another turn.
+                    return Ok(());
+                };
+                rid = Some(turn.room_id.clone());
+                if !body.trim().is_empty() {
+                    let parent = state
+                        .store
+                        .get_message(&turn.message_id)?
+                        .filter(|m| m.room_id == turn.room_id)
+                        .ok_or_else(|| {
+                            FlockError::InvalidRequest("missing DSH reply parent".into())
+                        })?;
+                    let usage = flock_core::TokenUsage::from_provider_json(&frame["token_usage"]);
+                    crate::queue::post_direct_reply_if_missing(
+                        state,
+                        &pid,
+                        Some(sid.clone()),
+                        &parent.room_id,
+                        &parent.id,
+                        &parent.from_peer,
+                        parent.hop_count,
+                        turn.started_at,
+                        &body,
+                        usage,
+                    )
+                    .await?;
+                }
+                let mut turns = state
+                    .ws_bus
+                    .injected
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if turns
+                    .get(&key)
+                    .is_none_or(|t| t.request_id != turn.request_id)
+                {
+                    return Ok(());
+                }
+                turns.remove(&key);
+                // The adapter still owns Busy/Idle and injection ACK ordering.
+                // It must never republish a result already handled by the Hub.
+                content.clear();
+            }
             if let Some(ref adapter) = runtime_adapter {
                 adapter.on_ws_message(peer_id, &msg).await?;
             } else {
@@ -599,8 +826,7 @@ async fn process_adapter_message(
             }
             let st = Arc::clone(state);
             tokio::spawn(async move {
-                crate::goal::on_session_turn_completed(st, &pid, &sid, rid.as_deref(), &body)
-                    .await;
+                crate::goal::on_session_turn_completed(st, &pid, &sid, rid.as_deref(), &body).await;
             });
         }
         WsAdapterMessage::ApprovalBlocked {
@@ -619,7 +845,7 @@ async fn process_adapter_message(
                 run_state: RunState::WaitingApproval,
                 updated_at: normalize_ws_timestamp_secs(now_unix_secs()),
                 summary: existing.and_then(|s| s.summary),
-            
+
                 stalled: false,
                 busy_since: None,
             };
@@ -675,9 +901,9 @@ async fn process_adapter_message(
                 if *ok {
                     let _ = tx.send(Ok(result.take().unwrap_or(Value::Null)));
                 } else {
-                    let _ = tx.send(Err(
-                        error.take().unwrap_or_else(|| "unknown rpc error".to_string())
-                    ));
+                    let _ = tx.send(Err(error
+                        .take()
+                        .unwrap_or_else(|| "unknown rpc error".to_string())));
                 }
             }
         }
@@ -752,6 +978,37 @@ async fn send_ui_text(socket: &mut UiSink, text: String) -> Result<()> {
         .map_err(|err| FlockError::Internal(err.to_string()))
 }
 
+fn serialize_ui_event(state: &HubState, event: &WsUiEvent) -> Result<String> {
+    match event {
+        WsUiEvent::MessageCreated(row) => {
+            let mut messages = crate::inbox::format_room_messages(
+                &state.store,
+                std::slice::from_ref(&row.message),
+                None,
+            );
+            if let Some(mut payload) = messages.pop() {
+                // Keep the channel even if the row has aged out since broadcast.
+                payload["channel_id"] = Value::String(row.channel_id.clone());
+                return Ok(serde_json::to_string(&serde_json::json!({
+                    "type": "message_created",
+                    "payload": payload,
+                }))?);
+            }
+        }
+        WsUiEvent::StreamDelta(delta) => {
+            if let (Some(room), Some(parent)) = (&delta.room_id, &delta.message_id)
+                && let Some(channel) = state.store.message_channel_id(room, parent)?
+            {
+                let mut frame = serde_json::to_value(event)?;
+                frame["payload"]["channel_id"] = Value::String(channel);
+                return Ok(serde_json::to_string(&frame)?);
+            }
+        }
+        _ => {}
+    }
+    Ok(serde_json::to_string(event)?)
+}
+
 async fn handle_ui_socket(
     socket: WebSocket,
     state: Arc<HubState>,
@@ -787,7 +1044,7 @@ async fn handle_ui_socket(
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
-                if let Ok(text) = serde_json::to_string(&event)
+                if let Ok(text) = serialize_ui_event(&state, &event)
                     && send_ui_text(&mut ws_tx, text).await.is_err()
                 {
                     break;
@@ -969,7 +1226,12 @@ mod adapter_tests {
                 Err(tokio_tungstenite::tungstenite::Error::Http(res)) if res.status() == status
             ));
         }
-        assert!(state.ws_bus.is_active_connection("dsh", active.conn_id).await);
+        assert!(
+            state
+                .ws_bus
+                .is_active_connection("dsh", active.conn_id)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1000,7 +1262,12 @@ mod adapter_tests {
         // may win select, but both the wake ping and the next periodic ping are due.
         state
             .ws_bus
-            .send_message("dsh", WsAdapterMessage::Ping { ts: now_unix_secs() })
+            .send_message(
+                "dsh",
+                WsAdapterMessage::Ping {
+                    ts: now_unix_secs(),
+                },
+            )
             .await
             .unwrap();
 

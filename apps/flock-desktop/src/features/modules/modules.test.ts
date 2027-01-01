@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../PreferencesContext";
 import type { ModuleStatusSnapshot } from "../../types";
 import { ModulesPage } from "./ModulesPage";
@@ -95,6 +95,7 @@ const SAMPLE_MODULES: ModuleStatusSnapshot[] = [
 ];
 
 describe("modules feature", () => {
+  beforeEach(() => { vi.stubGlobal("navigator", { language: "en-US" }); });
   afterEach(() => setModulesSnapshot(null));
 
   it("blocks an existing isolation choice until explicitly cancelled or restored", () => {

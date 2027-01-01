@@ -24,11 +24,17 @@ export interface TimelineV2Labels {
   stale: string;
   located: string;
   missing: string;
+  legacyMissing: string;
+  unsupportedLookup: string;
+  supplement: string;
+  searchCurrentChannel: string;
+  channelOutsideHistory: string;
   limited: string;
   older: string;
   historyRange: string;
   direction: {
     unknown: string; none: string; replyTo: string; actionFor: string;
+    pendingFor: string; claimedNow: string; claimed: string; unclaimed: string;
     required: string; yes: string; no: string; request: string; turn: string;
     noReceipt: string; noProjection: string;
     stage: Record<"unknown" | "pending_answer" | "pending_summary" | "delivered", string>;
@@ -163,11 +169,16 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     historyRange: "This Hub only returns up to the latest {limit} messages per read.",
     direction: {
       unknown: "Unknown", none: "None", replyTo: "Reply to", actionFor: "Action for",
+      pendingFor: "Pending delivery to", claimedNow: "Claimed now", claimed: "Yes", unclaimed: "No",
       required: "Your action", yes: "Required", no: "Not required", request: "Request", turn: "Turn",
       noReceipt: "No receipt available", noProjection: "Direction missing from history",
       stage: { unknown: "Request status unknown", pending_answer: "Awaiting answer",
         pending_summary: "Awaiting summary", delivered: "Request delivered" },
     },
+    supplement: "Supplement request", searchCurrentChannel: "This channel",
+    unsupportedLookup: "This Hub could not locate the original message by ID.",
+    legacyMissing: "This message is outside the latest 500 messages.",
+    channelOutsideHistory: "The loaded history contains no messages from this channel.",
     closeHit: "Back to timeline",
     copyMessage: "Copy",
     copied: "Copied",
@@ -296,10 +307,15 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
     historyRange: "此 Hub 单次仅返回最近 {limit} 条以内的消息。",
     direction: {
       unknown: "未知", none: "无", replyTo: "期待回复给", actionFor: "待行动成员",
+      pendingFor: "待投递成员", claimedNow: "本次领取", claimed: "是", unclaimed: "否",
       required: "你是否需要行动", yes: "需要", no: "无需", request: "请求", turn: "轮次",
       noReceipt: "暂无投递记录", noProjection: "历史记录缺少方向信息",
       stage: { unknown: "请求状态未知", pending_answer: "待回答", pending_summary: "待汇总", delivered: "已交付" },
     },
+    supplement: "补充本请求", searchCurrentChannel: "当前频道",
+    unsupportedLookup: "此 Hub 无法按 ID 定位原消息。",
+    legacyMissing: "最近 500 条消息中找不到该消息。",
+    channelOutsideHistory: "已加载的历史记录中没有该频道的消息。",
     closeHit: "返回时间线",
     copyMessage: "复制",
     copied: "已复制",

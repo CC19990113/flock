@@ -137,6 +137,24 @@ it("ignores broken identities before deduplication and normalizes the stream tup
   expect(store.getSnapshot("A").recentWorkRecords.a1[0].text).toBe("first");
 });
 
+it("keeps two channels separate on one live session and ignores a conflicting completion", () => {
+  const store = createRoomStore(() => 100);
+  const live = () => Object.values(store.getSnapshot("A").liveStreams);
+  for (const channel_id of ["main", "review"]) {
+    store.dispatch({ type: "stream_delta", payload: { ...first, channel_id, message_id: null, delta: channel_id } });
+  }
+  expect(live().map(row => row.channel_id)).toEqual(["main", "review"]);
+  store.dispatch({ type: "message_created", payload: { ...answer, channel_id: "review", reply_to: null } });
+  expect(live().map(row => row.channel_id)).toEqual(["main"]);
+  store.dispatch({ type: "stream_delta", payload: { ...second, channel_id: "review" } });
+  const final = { ...answer, id: "a2", reply_to: second.message_id };
+  store.dispatch({ type: "message_created", payload: { ...final, channel_id: "main" } });
+  expect(live().map(row => row.channel_id)).toEqual(["main", "review"]);
+  store.dispatch({ type: "message_created", payload: { ...final, channel_id: "review" } });
+  expect(live().map(row => row.channel_id)).toEqual(["main"]);
+  expect(store.getSnapshot("A").recentWorkRecords.a2[0].text).toBe("second");
+});
+
 it("upgrades an unresolved history row only on a new explicit reply for the same sender", () => {
   const store = createRoomStore(() => 100);
   store.dispatch({ type: "stream_delta", payload: first });

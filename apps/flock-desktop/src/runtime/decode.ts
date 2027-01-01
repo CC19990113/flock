@@ -1,4 +1,4 @@
-import type { WsUiEvent } from "../types";
+import type { StatusResponse, WsUiEvent } from "../types";
 
 type Row = Record<string, unknown>;
 type Guard = (value: unknown) => boolean;
@@ -11,22 +11,47 @@ const list = (value: unknown, valid: Guard) => Array.isArray(value) && value.eve
 // Check identities, collections and fields consumed by the shared reducers.
 // Keep additive fields and valid empty arrays, never partially salvage a bad list.
 const identified = strings("id");
-const peer = (v: unknown) => identified(v) && strings("kind")(v.endpoint);
+const optionalId = (id: unknown) => id === undefined || (typeof id === "string" && id.trim() !== "");
+const peer = (v: unknown) => identified(v) && strings("kind")(v.endpoint) && optionalId(v.remote_node_id);
 const isString = (value: unknown) => typeof value === "string";
+const optionalString = (value: unknown) => value == null || typeof value === "string";
+const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const roomSummary = (v: unknown) => record(v) && isString(v.content) &&
+  ["completed", "open_issues", "next_steps"].every((key) => list(v[key], isString)) &&
+  isString(v.updated_by) && Number.isFinite(v.updated_at) && count(v.rev) &&
+  optionalString(v.conclusion) && optionalString(v.source_message_id) &&
+  optionalString(v.idempotency_key);
 const room = (v: unknown) => strings("id", "title")(v) &&
   (v.members === undefined || list(v.members, isString)) &&
   (v.default_cwd === undefined || isString(v.default_cwd)) &&
   (v.worktree_id === undefined || isString(v.worktree_id)) &&
   (v.peer_sessions === undefined || (record(v.peer_sessions) && Object.values(v.peer_sessions).every(isString))) &&
-  (v.peer_models === undefined || (record(v.peer_models) && Object.values(v.peer_models).every(isString)));
+  (v.peer_models === undefined || (record(v.peer_models) && Object.values(v.peer_models).every(isString))) &&
+  (v.summary === undefined || v.summary === null || roomSummary(v.summary)) &&
+  (v.summary_rev === undefined || count(v.summary_rev)) &&
+  optionalString(v.authority_hub_id) &&
+  (v.authority_epoch === undefined || count(v.authority_epoch));
 const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
-const optionalString = (value: unknown) => value == null || typeof value === "string";
 const tokenUsage = (value: unknown) => value == null || record(value);
+const delivery = strings("id", "message_id", "room_id", "from_peer", "target_peer", "status");
+const optionalIdentity = (value: unknown) => value == null || optionalId(value);
+const optionalFlag = (value: unknown) => value == null || typeof value === "boolean";
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
+  optionalId(v.id) && optionalId(v.room_id) && optionalId(v.channel_id) &&
+  (v.message_id === undefined || v.message_id === v.id) &&
+  [v.source_message_id, v.actor, v.expected_reply_to, v.request_id, v.root_request_id,
+    v.turn_id, v.parent_turn_id, v.round_id, v.return_channel_id, v.return_message_id,
+    v.return_peer, v.return_session].every(optionalIdentity) &&
+  [v.targets, v.requires_action_for, v.pending_for].every(ids => ids == null ||
+    list(ids, id => typeof id === "string" && id.trim() !== "")) &&
+  optionalFlag(v.claimed_now) && optionalFlag(v.action_required) &&
+  optionalString(v.request_status) && optionalString(v.purpose) &&
+  (v.request_stopped === undefined || typeof v.request_stopped === "boolean") &&
+  (v.deliveries === undefined || list(v.deliveries, row => delivery(row) &&
+    row.room_id === v.room_id && row.message_id === v.id)) &&
   optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name")) &&
   tokenUsage(v.token_usage);
-const delivery = strings("id", "message_id", "room_id", "from_peer", "target_peer", "status");
 const goal = (v: unknown) => record(v) && strings("id", "status")(v.goal) &&
   list(v.tasks, strings("id", "status")) && list(v.recent_events, record);
 const node = strings("node_id");
@@ -39,7 +64,12 @@ const roomApproval = (v: unknown) =>
   optionalString(v.scope) &&
   Number.isFinite(v.created_at);
 
-const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const roomChannel = (v: unknown) =>
+  strings("room_id", "channel_id", "canonical_key_json", "display_label", "created_by")(v) &&
+  typeof v.channel_id === "string" && v.channel_id.trim() !== "" &&
+  (v.channel_id !== "main" || v.canonical_key_json === "[]") &&
+  Number.isSafeInteger(v.created_at) && count(v.message_count) &&
+  (v.last_at == null || Number.isSafeInteger(v.last_at));
 const runStatus = (v: unknown) =>
   v === "succeeded" || v === "partial" || v === "failed" || v === "skipped_paused";
 const trigger = (v: unknown) => record(v) && (
@@ -74,18 +104,20 @@ export function decodeList<T>(value: unknown, key: string, valid: Guard = identi
 }
 
 export const rows = {
-  peer, room, worktree, session, message, delivery, goal, schedule, scheduleRun, node,
+  peer, room, roomChannel, worktree, session, message, delivery, target, goal, schedule, scheduleRun, node,
   approval: roomApproval,
   invite: strings("invite_id"),
   source: strings("source"),
   hit: (v: unknown) => strings("snippet")(v) && message(v.message),
 };
 
-export function decodeStatus<T>(value: T): T {
-  if (!record(value) || typeof value.paused !== "boolean" ||
-      !Number.isFinite(value.uptime_secs) || !list(value.peers, peer)) {
-    throw new Error("Invalid status response");
-  }
+function isStatus(value: unknown): value is StatusResponse {
+  return record(value) && typeof value.paused === "boolean" && Number.isFinite(value.uptime_secs) &&
+    optionalId(value.local_node_id) && list(value.peers, peer);
+}
+
+export function decodeStatus(value: unknown): StatusResponse {
+  if (!isStatus(value)) throw new Error("Invalid status response");
   return value;
 }
 
@@ -112,7 +144,7 @@ const payloads: Record<WsUiEvent["type"], Guard> = {
   room_deleted: identified,
   delivery_updated: delivery,
   stream_delta: (v) => strings("peer_id", "session_id", "delta")(v) &&
-    optionalString(v.room_id) && optionalString(v.message_id),
+    optionalString(v.room_id) && optionalIdentity(v.channel_id) && optionalString(v.message_id),
   approval_blocked: strings("peer_id", "session_id", "reason"),
   approval_requested: roomApproval,
   approval_resolved: roomApproval,
@@ -140,5 +172,10 @@ export const WS_EVENT_TYPES = Object.freeze(Object.keys(payloads) as WsUiEvent["
 export function decodeWsEvent(value: unknown): WsUiEvent | null {
   if (!record(value) || typeof value.type !== "string" ||
       !Object.prototype.hasOwnProperty.call(payloads, value.type)) return null;
-  return payloads[value.type as WsUiEvent["type"]](value.payload) ? value as WsUiEvent : null;
+  if (!payloads[value.type as WsUiEvent["type"]](value.payload)) return null;
+  const event = value as WsUiEvent;
+  if (event.type === "message_created" && event.payload.channel_id === undefined) {
+    return { ...event, payload: { ...event.payload, channel_id: "main" } };
+  }
+  return event;
 }

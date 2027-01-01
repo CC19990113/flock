@@ -4,6 +4,7 @@ pub mod error;
 pub mod federation;
 pub mod federation_iroh;
 mod federation_relay;
+pub mod federation_room_sync;
 pub(crate) mod federation_transport;
 mod github;
 pub mod goal;
@@ -20,6 +21,7 @@ mod process_logs;
 pub mod queue;
 pub mod relay;
 pub mod room_policy;
+pub mod rounds;
 pub mod routes;
 pub mod schedules;
 pub mod state;
@@ -369,6 +371,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
     let cors = auth::build_cors_layer();
 
     let peer_router = Router::new()
+        .route(
+            "/api/v1/rooms/{id}/summary",
+            put(routes::put_room_summary).delete(routes::clear_room_summary),
+        )
         .route("/api/v1/schedules", get(schedules::list_schedules))
         .route("/api/v1/schedules/{id}", get(schedules::get_schedule))
         .route(
@@ -413,11 +419,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route(
             "/api/v1/rooms/{id}/human-message/preview",
-            post(routes::preview_human_message),
+            post(routes::preview_human_channel_message),
         )
         .route(
             "/api/v1/rooms/{id}/human-message",
-            post(routes::post_human_message),
+            post(routes::post_human_channel_message),
         )
         .route(
             "/api/v1/rooms/{id}/ai-handoff",
@@ -696,19 +702,22 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms",
             get(routes::list_rooms).post(routes::create_room),
         )
+        .route("/api/v1/rooms/{id}", get(routes::get_room))
         .route("/api/v1/worktrees", get(worktrees::list_worktrees_route))
         .route("/api/v1/worktrees/{id}", get(worktrees::get_worktree_route))
         .route(
             "/api/v1/rooms/{id}/messages",
-            get(routes::get_room_messages).post(routes::post_room_message),
+            get(routes::get_room_messages).post(routes::post_room_channel_message),
         )
+        .route("/api/v1/rooms/{id}/channels", get(routes::get_room_channels))
+        .merge(rounds::router())
         .route("/api/v1/rooms/{id}/usage", get(routes::get_room_usage))
-        .route("/api/v1/rooms/{id}/wait", get(routes::wait_room_messages))
+        .route("/api/v1/rooms/{id}/wait", get(routes::wait_channel_messages))
         .route(
             "/api/v1/rooms/{id}/messages/{message_id}/work-record",
             get(routes::get_message_work_record),
         )
-        .route("/api/v1/messages", post(routes::post_message))
+        .route("/api/v1/messages", post(routes::post_channel_message))
         .route("/api/v1/messages/search", get(routes::search_messages))
         .route("/api/v1/approvals", get(routes::list_approvals))
         .route(
@@ -1016,14 +1025,12 @@ async fn log_tagged_tool_requests(
 
     let started = Instant::now();
     let timestamp_ms = now_unix_ms();
-    let peer_raw = req
-        .headers()
-        .get("x-flock-peer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("dsh")
-        .to_string();
+    // A malformed caller must not be attributed to the default peer or trigger a
+    // command-log write and broadcast, even when the downstream route rejects it.
+    let peer_raw = match routes::peer_from_headers(req.headers()) {
+        Ok(peer) => peer.unwrap_or("dsh").to_owned(),
+        Err(err) => return error::HubHttpError(err).into_response(),
+    };
 
     const MAX_LOG_REQ_BYTES: usize = 8 * 1024 * 1024;
     const MAX_LOG_RESP_BYTES: usize = 16 * 1024 * 1024;

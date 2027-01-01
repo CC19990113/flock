@@ -1,3 +1,6 @@
+mod room_sync;
+pub use room_sync::StagedHistory;
+
 use crate::{DELIVERY_COLUMNS, FlockStore, row_to_delivery};
 use flock_core::{
     now_unix_ms, FederationGoalLink, FederationInboundTask, FederationPairRequest,
@@ -5,6 +8,16 @@ use flock_core::{
     StoredPairRequest,
 };
 use rusqlite::{params, OptionalExtension};
+
+/// Inbound room changes authorized by the hub's final membership check.
+/// Absent fields leave the current room title and checkout untouched.
+pub struct FederatedRoomUpdate<'a> {
+    pub link: &'a FederationRoomLink,
+    pub new_room: Option<&'a flock_core::Room>,
+    pub history: Option<&'a StagedHistory<'a>>,
+    pub title: Option<&'a str>,
+    pub default_cwd: Option<&'a str>,
+}
 
 const REMOTE_HUB_COLUMNS: &str = "id, remote_node_id, display_name, os, url, fallback_urls_json, auth_token, peer_prefix, mode, enabled, auto_sync_peers, exposed_remote_peers_json, last_seen_at, last_error, created_at, updated_at";
 const PAIR_REQUEST_COLUMNS: &str = "request_id, from_node_id, from_name, from_os, from_url, from_ip, verification_code, status, callback_token, poll_secret, issued_token, token_consumed, created_at, expires_at";
@@ -485,10 +498,57 @@ impl FlockStore {
         deliveries: &[flock_core::DeliveryRecord],
         origin: Option<(&str, &str, &str)>,
     ) -> Result<()> {
+        self.publish_federated_message_with_room(new_message, link, deliveries, origin, None)?;
+        Ok(())
+    }
+
+    /// Commit dispatch metadata in the same transaction as the message and
+    /// its deduplication keys. Return the room only when its fields changed.
+    pub fn publish_federated_message_with_room(
+        &self,
+        new_message: Option<&flock_core::ChatMessage>,
+        link: Option<(&str, &str)>,
+        deliveries: &[flock_core::DeliveryRecord],
+        origin: Option<(&str, &str, &str)>,
+        room: Option<FederatedRoomUpdate<'_>>,
+    ) -> Result<Option<flock_core::Room>> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut changed_room = None;
+        if let Some(update) = room {
+            let id = &update.link.local_room_id;
+            if let Some(draft) = update.new_room {
+                let msg = new_message
+                    .filter(|msg| msg.room_id == *id && draft.id == *id)
+                    .ok_or_else(|| FlockError::InvalidRequest("missing initial room message".into()))?;
+                let mut members = vec![msg.from_peer.clone()];
+                members.extend(deliveries.iter().map(|d| d.target_peer.clone()));
+                // Strict INSERT: a draft must never adopt an existing room.
+                Self::insert_draft_room_on(&tx, draft, &members)?;
+                // Record keys are local aliases. Only authenticated node identities
+                // may bind the authority of a newly mirrored room.
+                if let Some(node) = update.link.verified_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    tx.execute("UPDATE rooms SET authority_hub_id = ?2 WHERE id = ?1", params![id, node])
+                        .map_err(|e| FlockError::Storage(e.to_string()))?;
+                }
+                if let Some(history) = update.history {
+                    Self::import_federation_history_on(&tx, id, history)?;
+                }
+                changed_room = Some(id);
+            }
+            Self::upsert_federation_room_link_on(&tx, update.link)?;
+            if update.title.is_some() || update.default_cwd.is_some() {
+                tx.execute(
+                    "UPDATE rooms SET title = COALESCE(?2, title), default_cwd = COALESCE(?3, default_cwd),
+                     updated_at = MAX(updated_at, ?4) WHERE id = ?1",
+                    params![id, update.title, update.default_cwd, now_unix_ms()],
+                )
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+                changed_room = Some(id);
+            }
+        }
         if let Some(msg) = new_message {
             Self::insert_message_on(&tx, msg)?;
             if let Some((hub, remote_id)) = link {
@@ -498,9 +558,26 @@ impl FlockStore {
         for delivery in deliveries {
             Self::insert_delivery_on(&tx, delivery, origin)?;
         }
+        if let Some(msg) = new_message {
+            // Only live publication establishes provenance. Historical imports
+            // above remain read-only rows with no invented request identity.
+            let channel = Self::message_channel_on(&tx, &msg.room_id, &msg.id)?
+                .ok_or_else(|| FlockError::Storage("missing federated message".into()))?;
+            super::room_requests::record_request_on(
+                &tx, msg, &channel, deliveries, &Default::default(),
+            )?;
+        } else {
+            for delivery in deliveries {
+                super::room_requests::extend_federated_request_on(&tx, delivery)?;
+            }
+        }
+        let updated = match changed_room {
+            Some(id) => Self::get_room_on(&tx, id)?,
+            None => None,
+        };
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(())
+        Ok(updated)
     }
 
     pub fn find_federated_delivery(
@@ -525,6 +602,13 @@ impl FlockStore {
 
     pub fn upsert_federation_room_link(&self, link: &FederationRoomLink) -> Result<()> {
         let conn = self.lock_conn()?;
+        Self::upsert_federation_room_link_on(&conn, link)
+    }
+
+    fn upsert_federation_room_link_on(
+        conn: &rusqlite::Connection,
+        link: &FederationRoomLink,
+    ) -> Result<()> {
         conn.execute(
             "INSERT INTO federation_room_links (
                 local_room_id, remote_hub_id, remote_room_id, remote_peer_id, local_peer_id,

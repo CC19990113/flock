@@ -67,6 +67,7 @@ export interface PeerProfile {
 }
 
 export interface PeerStatusSummary extends PeerProfile {
+  remote_node_id?: string;
   online: boolean;
   active_sessions: number;
   queued_deliveries: number;
@@ -224,6 +225,30 @@ export interface RoomTokenUsageSummary {
   by_peer: Record<string, TokenUsage>;
 }
 
+export interface RoomSummary {
+  content: string;
+  conclusion?: string | null;
+  completed: string[];
+  open_issues: string[];
+  next_steps: string[];
+  updated_by: string;
+  updated_at: number;
+  source_message_id?: string | null;
+  rev: number;
+  idempotency_key?: string | null;
+}
+
+export interface RoomSummaryWriteRequest {
+  content: string;
+  conclusion?: string | null;
+  completed?: string[];
+  open_issues?: string[];
+  next_steps?: string[];
+  source_message_id?: string | null;
+  base_rev?: number;
+  idempotency_key?: string | null;
+}
+
 export interface Room {
   id: string;
   title: string;
@@ -237,6 +262,22 @@ export interface Room {
   worktree_id?: string;
   peer_sessions?: Record<string, string>;
   peer_models?: Record<string, string>;
+  summary?: RoomSummary | null;
+  /** Can outlive the summary itself after a clear. */
+  summary_rev?: number;
+  authority_hub_id?: string | null;
+  authority_epoch?: number;
+}
+
+export interface RoomChannel {
+  room_id: string;
+  channel_id: string;
+  canonical_key_json: string;
+  display_label: string;
+  created_by: string;
+  created_at: number;
+  message_count: number;
+  last_at?: number | null;
 }
 
 export interface CreateRoomRequest {
@@ -360,18 +401,34 @@ export interface SessionFilter {
   offset?: number;
 }
 
+export type MessagePurpose = "message" | "question" | "progress" | "handoff" | "answer" | "final" | "system";
+
 export interface ChatMessage {
   id: string;
   room_id: string;
   // Optional read projections. WS events and older histories may omit them.
   actor?: string | null;
+  purpose?: MessagePurpose | null;
   targets?: string[] | null;
   expected_reply_to?: string | null;
   requires_action_for?: string[] | null;
   action_required?: boolean | null;
+  claimed_now?: boolean | null;
+  pending_for?: string[] | null;
+  deliveries?: DeliveryRecord[];
   request_id?: string | null;
+  root_request_id?: string | null;
   turn_id?: string | null;
+  parent_turn_id?: string | null;
+  round_id?: string | null;
+  return_channel_id?: string | null;
+  return_message_id?: string | null;
+  return_peer?: string | null;
+  return_session?: string | null;
+  request_stopped?: boolean;
   request_status?: "pending_answer" | "pending_summary" | "delivered" | null;
+  channel_id?: string;
+  source_message_id?: string | null;
   from_peer: string;
   from_session?: string | null;
   content: string;
@@ -394,6 +451,9 @@ export interface DeliveryRecord {
   id: string;
   message_id: string;
   room_id: string;
+  channel_id?: string;
+  request_id?: string | null;
+  turn_id?: string | null;
   from_peer: string;
   target_peer: string;
   target_session?: string | null;
@@ -429,6 +489,7 @@ export interface SleepStatusPayload {
 }
 
 export interface StatusResponse {
+  local_node_id?: string;
   paused: boolean;
   uptime_secs: number;
   peers_online: number;
@@ -446,6 +507,8 @@ export interface SendMessageRequest {
   from_session?: string;
   room_id?: string;
   room_title?: string;
+  channel_id?: string;
+  channel_peers?: string[];
   targets: TargetRoute[];
   content: string;
   reply_to?: string;
@@ -455,7 +518,15 @@ export interface SendMessageRequest {
 export interface SendMessageResponse {
   message_id: string;
   room_id: string;
+  channel_id: string;
+  request_id?: string | null;
+  root_request_id?: string | null;
+  turn_id?: string | null;
+  supplement_request_id?: string | null;
+  execution_started?: boolean;
+  purpose?: MessagePurpose | null;
   deliveries: DeliveryRecord[];
+  hints?: string[];
 }
 
 export type HumanReplyStrategy = "single" | "all" | "mention_only";
@@ -463,6 +534,11 @@ export type HumanReplyStrategy = "single" | "all" | "mention_only";
 export interface HumanMessageRequest {
   op_id: string;
   content: string;
+  channel_id?: string;
+  channel_peers?: string[];
+  routes?: TargetRoute[];
+  preview_fingerprint?: string;
+  supplement_request_id?: string;
   targets?: string[];
   reply_to?: string | null;
   reply_strategy?: HumanReplyStrategy;
@@ -472,6 +548,10 @@ export interface HumanMessageRequest {
 export interface HumanMessagePreview {
   room_id: string;
   op_id: string;
+  channel_id?: string | null;
+  channel_peers?: string[];
+  supplement_request_id?: string | null;
+  workspaces?: Record<string, string | null>;
   targets: TargetRoute[];
   reply_strategy: HumanReplyStrategy;
   mentioned_peers: string[];
@@ -483,6 +563,13 @@ export interface StopRequestResponse {
   request_id: string;
   stopped: true;
   deliveries: DeliveryRecord[];
+  targets?: {
+    delivery_id: string;
+    target_peer: string;
+    target_session?: string | null;
+    status: DeliveryStatus;
+    stop_status: "stopped" | "already_failed" | "already_received" | "unconfirmed";
+  }[];
 }
 
 export type HarnessTarget =
@@ -582,6 +669,7 @@ export interface StreamDeltaPayload {
   peer_id: string;
   session_id: string;
   room_id?: string | null;
+  channel_id?: string | null;
   message_id?: string | null;
   kind?: StreamDeltaKind;
   delta: string;
@@ -597,6 +685,7 @@ export interface LiveStreamState {
   peer_id: string;
   session_id: string;
   room_id: string;
+  channel_id?: string | null;
   message_id?: string | null;
   text: string;
   steps: WorkRecordStep[];
@@ -810,6 +899,8 @@ export interface GoalTaskInput {
 }
 
 export interface CreateGoalRequest {
+  /** Existing request to link when creating a Goal via the room endpoint. */
+  request_id?: string;
   title: string;
   description: string;
   acceptance?: string;

@@ -3,10 +3,10 @@ use flock_adapter_dsh::{DshLayout, DshRuntimeAdapter, normalize_dsh_timestamp_se
 use flock_core::{
     AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DispatchPreference, FlockError,
     HarnessKind, HarnessRuntimeAdapter, PeerEndpoint, PeerPermissions, PeerProfile, Result,
-    RunState, SessionFilter, SessionRef, SessionStrategy, WsAdapterMessage, WsAdapterTransport,
-    WsUiEvent, now_unix_ms,
+    RoomChannelKey, RunState, SessionFilter, SessionRef, SessionStrategy, WsAdapterMessage,
+    WsAdapterTransport, WsUiEvent, now_unix_ms,
 };
-use flock_store::FlockStore;
+use flock_store::{FlockStore, RoomChannelRole};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -414,6 +414,21 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
         .with_queue_notify(Arc::clone(&notify));
     let peer = dsh_peer(DispatchPreference::AppFirst, true);
 
+    // Real dispatches always reference a persisted parent. Use a subset so a
+    // fallback silently routed to main cannot satisfy this test.
+    let channel = store
+        .ensure_room_channel(
+            &room.id,
+            &RoomChannelKey::new(&[("node-a".into(), peer.id.clone())]).unwrap(),
+            "DSH",
+            "human",
+            RoomChannelRole::Authority,
+            None,
+        )
+        .unwrap();
+    let first = sample_msg("m-in-1", &room.id, "human", "Audit crate");
+    store.insert_message_in_channel(&first, &channel.channel_id).unwrap();
+
     // 1. New session dispatch: resolves cwd from caller_workspace, calls create_session + inject_prompt
     let outcome = adapter
         .dispatch(AdapterDispatchRequest {
@@ -424,7 +439,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
                 title: Some("Audit Task".to_string()),
                 cwd: None,
             },
-            messages: vec![sample_msg("m-in-1", &room.id, "human", "Audit crate")],
+            messages: vec![first],
             caller_workspace: Some("/repo/alpha".to_string()),
             is_new_session: true,
             timeout_secs: None,
@@ -457,6 +472,22 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
         RunState::Busy
     );
 
+    // Idle can arrive before TurnCompleted and must not discard the parent.
+    adapter
+        .on_ws_message(
+            "dsh",
+            &WsAdapterMessage::SessionStateChanged {
+                peer_id: "dsh".into(),
+                session_id: "dsh-created-1".into(),
+                run_state: RunState::Idle,
+                title: None,
+                workspace_path: None,
+                summary: None,
+            },
+        )
+        .await
+        .unwrap();
+
     // 2. TurnCompleted WITHOUT prior flock_send -> persists fallback reply + marks Idle + broadcasts
     adapter
         .on_ws_message(
@@ -480,23 +511,27 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
         RunState::Idle
     );
     let msgs = store.list_room_messages(&room.id, 20).unwrap();
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0].from_peer, "dsh");
-    assert_eq!(msgs[0].from_session.as_deref(), Some("dsh-created-1"));
-    assert_eq!(msgs[0].content, "Fallback summary reply.");
+    assert_eq!(msgs.len(), 2);
+    let fallback = msgs.iter().find(|m| m.from_peer == "dsh").unwrap();
+    assert_eq!(fallback.reply_to.as_deref(), Some("m-in-1"));
+    assert_eq!(fallback.from_session.as_deref(), Some("dsh-created-1"));
+    assert_eq!(fallback.content, "Fallback summary reply.");
 
     // Verify MessageCreated was broadcast
     let mut saw_message_created = false;
     while let Ok(ev) = ui_rx.try_recv() {
         if let WsUiEvent::MessageCreated(m) = ev
-            && m.content == "Fallback summary reply."
+            && m.message.id == fallback.id
         {
+            assert_eq!(m.channel_id, channel.channel_id);
             saw_message_created = true;
         }
     }
     assert!(saw_message_created);
 
     // 3. Second dispatch where DSH calls `flock_send` -> TurnCompleted MUST NOT duplicate reply!
+    let second = sample_msg("m-in-2", &room.id, "human", "Second turn");
+    store.insert_message_in_channel(&second, &channel.channel_id).unwrap();
     let outcome2 = adapter
         .dispatch(AdapterDispatchRequest {
             peer: peer.clone(),
@@ -507,7 +542,7 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
 
                 fallback_to_new: false,
             },
-            messages: vec![sample_msg("m-in-2", &room.id, "human", "Second turn")],
+            messages: vec![second],
             caller_workspace: Some("/repo/alpha".to_string()),
             is_new_session: false,
             timeout_secs: None,
@@ -547,10 +582,10 @@ async fn runtime_create_session_inject_prompt_and_echo_safe_turn_completed() {
         .await
         .unwrap();
 
-    // Still only 2 messages total (first fallback + explicit flock_send), ZERO duplicates!
+    // Two prompts, one fallback and one explicit reply, no duplicate.
     let msgs_after = store.list_room_messages(&room.id, 20).unwrap();
-    assert_eq!(msgs_after.len(), 2);
-    assert_eq!(msgs_after[1].id, "m-out-flock-send");
+    assert_eq!(msgs_after.len(), 4);
+    assert!(msgs_after.iter().any(|m| m.id == "m-out-flock-send"));
 }
 
 #[tokio::test]
@@ -649,8 +684,8 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
         "human-initiated TurnCompleted must never persist closing chatter into room"
     );
 
-    // 2. Dispatch for Room A, then SessionStateChanged(Idle) (e.g. aborted turn without TurnCompleted)
-    //    MUST clear stale active_dispatches so a later TurnCompleted does not persist or reuse Room A metadata.
+    // 2. Unlike Idle, Offline ends the dispatch. A late completion must not
+    //    persist or reuse Room A metadata after the session disconnects.
     let outcome = adapter
         .dispatch(AdapterDispatchRequest {
             peer: peer.clone(),
@@ -677,7 +712,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
             &WsAdapterMessage::SessionStateChanged {
                 peer_id: "dsh".to_string(),
                 session_id: "dsh-sess-stale".to_string(),
-                run_state: RunState::Idle,
+                run_state: RunState::Offline,
                 title: None,
                 workspace_path: None,
                 summary: None,
@@ -700,7 +735,7 @@ async fn runtime_turn_completed_ignores_human_initiated_turns_and_clears_stale_d
         .unwrap();
     assert!(
         store.list_room_messages(&room_a.id, 20).unwrap().is_empty(),
-        "SessionStateChanged(Idle) must clear stale active_dispatches"
+        "SessionStateChanged(Offline) must clear stale active_dispatches"
     );
 
     // 3. Cross-room mismatch: active dispatch for Room A, TurnCompleted arrives for Room B ->
