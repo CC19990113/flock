@@ -343,9 +343,20 @@ fn prepare_outbound_headers(
     convert_custom_headers(headers)
 }
 
+fn webhook_write_error_kind(err: &FlockError) -> &'static str {
+    match err {
+        FlockError::Storage(_) => "storage",
+        _ => "other",
+    }
+}
+
 fn persist_delivery_log(store: &FlockStore, log: &WebhookDeliveryLog) {
     if let Err(err) = store.insert_webhook_delivery_log(log) {
-        tracing::warn!(webhook_id = %log.webhook_id, error = %err, "failed to persist webhook delivery log");
+        tracing::warn!(
+            webhook_id = %log.webhook_id,
+            error_kind = webhook_write_error_kind(&err),
+            "failed to persist webhook delivery log"
+        );
     }
 }
 
@@ -866,9 +877,16 @@ async fn dispatch_inbound(
         }
     };
 
-    let _ = state
+    if let Err(err) = state
         .store
-        .touch_inbound_webhook_triggered(&webhook.id, now_unix_ms());
+        .touch_inbound_webhook_triggered(&webhook.id, now_unix_ms())
+    {
+        tracing::warn!(
+            webhook_id = %webhook.id,
+            error_kind = webhook_write_error_kind(&err),
+            "failed to update inbound webhook trigger time"
+        );
+    }
     Ok(Json(response))
 }
 

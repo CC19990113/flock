@@ -327,11 +327,14 @@ impl FlockStore {
     }
 
     pub fn insert_webhook_delivery_log(&self, log: &WebhookDeliveryLog) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         let http_status = log.http_status.map(i64::from);
         let duration_ms = i64::try_from(log.duration_ms).unwrap_or(i64::MAX);
         let attempts = i64::from(log.attempts);
-        conn.execute(
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
             "INSERT INTO webhook_delivery_logs (
                 id, webhook_id, event, status, http_status,
                 duration_ms, attempts, error_summary, created_at
@@ -350,7 +353,7 @@ impl FlockStore {
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
 
-        conn.execute(
+        tx.execute(
             "DELETE FROM webhook_delivery_logs
              WHERE webhook_id = ?1
                AND id NOT IN (
@@ -362,7 +365,7 @@ impl FlockStore {
             params![log.webhook_id, MAX_DELIVERY_LOGS_PER_WEBHOOK],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(())
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     pub fn list_webhook_delivery_logs(
