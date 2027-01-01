@@ -174,6 +174,10 @@ async fn late_tool_result_stays_on_its_own_turn_even_after_reply_and_next_questi
     link(&state, &room, &a);
     state
         .store
+        .set_room_members(&room, &["a:chatgpt".into()])
+        .unwrap();
+    state
+        .store
         .insert_message(&message(&room, "first", "question one"))
         .unwrap();
     state

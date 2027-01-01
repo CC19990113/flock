@@ -123,6 +123,10 @@ impl Hub {
         }
         for room in ["room-a", ROOM] {
             state.store.ensure_room(Some(room), None).unwrap();
+            state
+                .store
+                .set_room_members(room, &[AG.into(), "pi".into()])
+                .unwrap();
         }
         Self {
             state,
