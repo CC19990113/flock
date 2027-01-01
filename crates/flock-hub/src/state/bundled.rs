@@ -255,6 +255,7 @@ pub(super) fn runtimes(
     ws_bus: &Arc<WsAdapterBus>,
     ui_tx: &broadcast::Sender<WsUiEvent>,
     queue_notify: &Arc<Notify>,
+    hub_inbox: &Arc<HubInbox>,
     approval_broker: &Arc<crate::approvals::ApprovalBroker>,
     runtime_adapters: &mut HashMap<HarnessKind, Arc<dyn HarnessRuntimeAdapter>>,
 ) -> Bundled {
@@ -269,7 +270,14 @@ pub(super) fn runtimes(
         )
         .with_store(store.clone())
         .with_ui_tx(ui_tx.clone())
-        .with_queue_notify(Arc::clone(queue_notify)),
+        .with_queue_notify(Arc::clone(queue_notify))
+        .with_room_notify({
+            let inbox = Arc::clone(hub_inbox);
+            move |room_id| {
+                let inbox = Arc::clone(&inbox);
+                async move { inbox.notify_room(&room_id).await }
+            }
+        }),
     );
     let codex_layout = CodexLayout::from_installer_paths(&asset_paths.installer);
     let mut codex_builder = CodexRuntimeAdapter::new()

@@ -24,6 +24,8 @@ use flock_core::{
 use flock_store::FlockStore;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
@@ -143,6 +145,8 @@ impl Drop for ActiveDispatchRollbackGuard<'_> {
     }
 }
 
+type RoomNotify = dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
+
 /// Runtime adapter for DeepSeek Harness Desktop communicating over [`WsAdapterTransport`].
 pub struct DshRuntimeAdapter {
     layout: DshLayout,
@@ -150,6 +154,7 @@ pub struct DshRuntimeAdapter {
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
     queue_notify: Option<Arc<Notify>>,
+    room_notify: Option<Box<RoomNotify>>,
     inflight: Arc<StdMutex<HashSet<String>>>,
     list_cache: AsyncMutex<HashMap<String, (Instant, Vec<SessionRef>)>>,
     active_dispatches: StdMutex<HashMap<String, ActiveDispatch>>,
@@ -164,6 +169,7 @@ impl DshRuntimeAdapter {
             store: None,
             ui_tx: None,
             queue_notify: None,
+            room_notify: None,
             inflight: Arc::new(StdMutex::new(HashSet::new())),
             list_cache: AsyncMutex::new(HashMap::new()),
             active_dispatches: StdMutex::new(HashMap::new()),
@@ -182,6 +188,16 @@ impl DshRuntimeAdapter {
 
     pub fn with_queue_notify(mut self, queue_notify: Arc<Notify>) -> Self {
         self.queue_notify = Some(queue_notify);
+        self
+    }
+
+    /// Wake room waiters after a fallback reply has been persisted and published.
+    pub fn with_room_notify<F, Fut>(mut self, notify: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.room_notify = Some(Box::new(move |room_id| Box::pin(notify(room_id))));
         self
     }
 
@@ -825,6 +841,9 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                             };
                             store.insert_message(&reply_msg)?;
                             self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
+                            if let Some(notify) = &self.room_notify {
+                                notify(active.room_id).await;
+                            }
                         }
                 }
 
