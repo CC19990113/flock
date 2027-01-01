@@ -337,10 +337,20 @@ async fn busy_session_debounces_in_order_while_another_session_progresses() {
     let messages = &calls[1].messages;
     assert_eq!(calls[1].session_key, "main");
     assert_eq!(messages.len(), 3);
-    for (d, m) in [&a, &b, &c].into_iter().zip(messages) {
+    let header = format!("[Flock room={ROOM} channel_id=main label=\"Main\"]\n");
+    for (index, (d, m)) in [&a, &b, &c].into_iter().zip(messages).enumerate() {
         assert_eq!(m.id, d.message_id);
         assert_eq!(m.created_at, d.created_at);
-        assert_eq!(m, &h.message(&m.id));
+        let mut dispatch_copy = m.clone();
+        if index == 0 {
+            assert!(dispatch_copy.content.starts_with(&header));
+            dispatch_copy.content = dispatch_copy
+                .content
+                .strip_prefix(&header)
+                .expect("first dispatch message must have the exact main channel header")
+                .to_owned();
+        }
+        assert_eq!(&dispatch_copy, &h.message(&m.id));
         let done = h.row(d);
         assert_eq!(done.status, DeliveryStatus::Delivered);
         assert_eq!(done.attempts, 1);

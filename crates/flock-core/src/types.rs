@@ -1218,6 +1218,70 @@ pub struct WorktreeGcResult {
     pub freed_estimated_bytes: u64,
 }
 
+/// The unpartitioned room stream is never identified by a participant set.
+pub const MAIN_CHANNEL_ID: &str = "main";
+
+/// Stable node identity and peer identity on that node (not a local federation alias).
+pub type ChannelParticipant = (String, String);
+
+pub fn canonical_channel_key(participants: &[ChannelParticipant]) -> crate::Result<String> {
+    // Match the canonical identity contract: never persist aliases, routed
+    // `node:peer` labels, or broadcast tokens in place of a canonical peer.
+    let mut peers = Vec::new();
+    for (node, peer) in participants {
+        if [node, peer].iter().any(|id| {
+            id.is_empty()
+                || id.contains('\u{feff}')
+                || id.chars().any(|c| c.is_whitespace() || c.is_control())
+        }) || peer.starts_with('@')
+            || peer.contains(':')
+            || peer.eq_ignore_ascii_case("all")
+        {
+            return Err(crate::FlockError::InvalidRequest(
+                "channel_peers requires stable node and canonical peer identities".into(),
+            ));
+        }
+        if !peer.eq_ignore_ascii_case("human") {
+            peers.push((node, peer));
+        }
+    }
+    if peers.is_empty() {
+        return Err(crate::FlockError::InvalidRequest(
+            "a subset channel requires at least one participant".into(),
+        ));
+    }
+    // Tuple order is lexicographic UTF-8 byte order. JSON keeps both components
+    // unambiguous even when one contains punctuation or non-ASCII characters.
+    peers.sort_unstable();
+    peers.dedup();
+    Ok(serde_json::to_string(&peers)?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomChannel {
+    pub room_id: String,
+    pub channel_id: String,
+    pub canonical_key_json: String,
+    pub display_label: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub message_count: u64,
+    pub last_at: Option<i64>,
+}
+
+/// Channel-aware history without changing the adapter and federation v1 payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelMessage {
+    #[serde(flatten)]
+    pub message: ChatMessage,
+    #[serde(default = "default_channel_id")]
+    pub channel_id: String,
+}
+
+fn default_channel_id() -> String {
+    MAIN_CHANNEL_ID.to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,

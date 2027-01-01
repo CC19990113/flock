@@ -1,7 +1,7 @@
 use crate::auth::{AuthRole, SessionGraphCapability};
 use crate::error::{HubHttpError, SessionGraphFailure};
 use crate::goal::CallerIdentity;
-use crate::queue::validate_and_enqueue;
+use crate::queue::{ChannelSendRequest, ChannelSendResponse, validate_and_enqueue_channel};
 use crate::state::{HubState, SG_LIST_LIMIT, sessiongraph_source_for_harness};
 use axum::{
     Json,
@@ -529,7 +529,26 @@ pub async fn delete_room(
 #[derive(Debug, Deserialize)]
 pub struct RoomMessagesQuery {
     #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
     pub limit: Option<usize>,
+}
+
+pub async fn get_room_channels(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    // Provisioned subsets may exist before the first message. Keep them
+    // addressable by ID, but do not advertise empty streams in the room list.
+    let mut channels = state.store.list_room_channels(&id)?;
+    channels.retain(|c| c.channel_id == flock_core::MAIN_CHANNEL_ID || c.message_count > 0);
+    Ok(Json(json!({
+        "room_id": id,
+        "channels": channels,
+    })))
 }
 
 pub async fn get_room_messages(
@@ -542,7 +561,9 @@ pub async fn get_room_messages(
         .get_room(&id)?
         .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let messages = state.store.list_room_messages(&id, limit)?;
+    let messages = state
+        .store
+        .list_room_channel_history(&id, query.channel_id.as_deref(), limit)?;
     Ok(Json(json!({
         "room": room,
         "messages": messages,
@@ -559,6 +580,12 @@ pub async fn get_room_usage(
         .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
     let summary = state.store.room_token_usage(&id)?;
     Ok(Json(summary))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ChannelQuery {
+    #[serde(default)]
+    pub channel_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -585,12 +612,16 @@ pub struct GoalWaitQuery {
     pub timeout_secs: Option<u64>,
 }
 
-fn format_wait_messages_json(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
+pub(crate) fn format_wait_messages_json(
+    messages: &[flock_core::ChatMessage],
+    channel_id: &str,
+) -> Vec<Value> {
     messages
         .iter()
         .map(|m| {
             json!({
                 "room_id": m.room_id,
+                "channel_id": channel_id,
                 "message_id": m.id,
                 "from_peer": m.from_peer,
                 "from_session": m.from_session,
@@ -618,10 +649,23 @@ impl Drop for ActiveWaiterGuard<'_> {
 }
 
 pub async fn wait_room_messages(
+    id: Path<String>,
+    query: Query<RoomWaitQuery>,
+    state: State<Arc<HubState>>,
+) -> ApiResult<Value> {
+    wait_channel_messages(id, query, Query(ChannelQuery::default()), state).await
+}
+
+pub async fn wait_channel_messages(
     Path(id): Path<String>,
     Query(query): Query<RoomWaitQuery>,
+    Query(channel): Query<ChannelQuery>,
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<Value> {
+    let channel_id = channel
+        .channel_id
+        .as_deref()
+        .unwrap_or(flock_core::MAIN_CHANNEL_ID);
     let _waiter_guard = ActiveWaiterGuard::new(&state);
     let timeout_secs = query
         .timeout_secs
@@ -643,9 +687,10 @@ pub async fn wait_room_messages(
         });
     let res = state
         .hub_inbox
-        .wait_room_messages(
+        .wait_room_messages_in_channel(
             &state.store,
             &id,
+            channel_id,
             exclude.as_deref(),
             query.session_id.as_deref(),
             query.after_message_id.as_deref(),
@@ -656,24 +701,31 @@ pub async fn wait_room_messages(
         && let Some(ref peer_id) = exclude
     {
         let ids: Vec<String> = res.messages.iter().map(|m| m.id.clone()).collect();
-        crate::inbox::ack_consumed_room_deliveries(
+        crate::inbox::ack_consumed_channel_deliveries(
             &state,
             peer_id,
             query.session_id.as_deref(),
             &id,
+            channel_id,
             &ids,
         )
         .await;
     }
-    let messages = format_wait_messages_json(&res.messages);
+    let messages = format_wait_messages_json(&res.messages, channel_id);
     let mut payload = json!({
         "room_id": res.room_id,
+        "channel_id": channel_id,
         "timed_out": res.timed_out,
         "messages": messages,
     });
     if res.timed_out {
-        let snapshot =
-            crate::inbox::build_room_wait_snapshot(&state, &id, exclude.as_deref()).await;
+        let snapshot = crate::inbox::build_channel_wait_snapshot(
+            &state,
+            &id,
+            channel_id,
+            exclude.as_deref(),
+        )
+        .await;
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("status_snapshot".to_string(), snapshot);
         }
@@ -719,13 +771,17 @@ pub async fn wait_goal_events(
     if after_opt.is_none() && detail.goal.status.is_terminal() {
         let recent = state
             .store
-            .list_room_messages(&detail.goal.room_id, 5)
+            .list_room_messages_in_channel(
+                &detail.goal.room_id,
+                flock_core::MAIN_CHANNEL_ID,
+                5,
+            )
             .unwrap_or_default();
         return Ok(Json(json!({
             "goal_id": detail.goal.id,
             "room_id": detail.goal.room_id,
             "timed_out": false,
-            "messages": format_wait_messages_json(&recent),
+            "messages": format_wait_messages_json(&recent, flock_core::MAIN_CHANNEL_ID),
             "goal": crate::inbox::compact_goal_snapshot(&detail),
         })));
     }
@@ -756,7 +812,7 @@ pub async fn wait_goal_events(
     }
 
     let latest_detail = state.store.get_goal_detail(&id)?.unwrap_or(detail);
-    let messages = format_wait_messages_json(&res.messages);
+    let messages = format_wait_messages_json(&res.messages, flock_core::MAIN_CHANNEL_ID);
     let mut payload = json!({
         "goal_id": latest_detail.goal.id,
         "room_id": latest_detail.goal.room_id,
@@ -776,6 +832,17 @@ pub async fn wait_goal_events(
         }
     }
     Ok(Json(payload))
+}
+
+pub async fn post_room_channel_message(
+    Path(id): Path<String>,
+    state: State<Arc<HubState>>,
+    role: Extension<AuthRole>,
+    headers: HeaderMap,
+    Json(mut req): Json<ChannelSendRequest>,
+) -> ApiResult<ChannelSendResponse> {
+    req.request.room_id = Some(id);
+    post_channel_message(state, role, headers, Json(req)).await
 }
 
 pub async fn post_room_message(
@@ -963,11 +1030,22 @@ fn registered_message_peer(state: &HubState, raw: &str) -> flock_core::Result<St
 }
 
 pub async fn post_message(
+    state: State<Arc<HubState>>,
+    role: Extension<AuthRole>,
+    headers: HeaderMap,
+    Json(req): Json<SendMessageRequest>,
+) -> ApiResult<SendMessageResponse> {
+    let Json(sent) = post_channel_message(state, role, headers, Json(req.into())).await?;
+    Ok(Json(sent.response))
+}
+
+pub async fn post_channel_message(
     State(state): State<Arc<HubState>>,
     Extension(role): Extension<AuthRole>,
     headers: HeaderMap,
-    Json(mut req): Json<SendMessageRequest>,
-) -> ApiResult<SendMessageResponse> {
+    Json(mut send): Json<ChannelSendRequest>,
+) -> ApiResult<ChannelSendResponse> {
+    let req = &mut send.request;
     match role {
         AuthRole::Federation => {
             return Err(FlockError::PermissionDenied(
@@ -1010,7 +1088,7 @@ pub async fn post_message(
             }
         }
     }
-    let resp = validate_and_enqueue(&state, req).await?;
+    let resp = validate_and_enqueue_channel(&state, send).await?;
     Ok(Json(resp))
 }
 
