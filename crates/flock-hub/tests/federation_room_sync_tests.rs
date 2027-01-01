@@ -592,21 +592,84 @@ fn summary_is_authoritative_monotonic_and_idempotent() {
 }
 
 #[test]
+fn channel_members_are_sorted_by_utf8_and_deduplicated_on_both_ends() {
+    let mut authority = RoomSync::new("r", "a", 2);
+    let mut replica = RoomSync::new("r", "a", 2);
+    let wire = r#"[["node:a","z"],["node:a","é"],["é","a"],["中","b"]]"#;
+    let unsorted = r#"[["中","b"],["node:a","é"],["é","a"],["node:a","z"],["é","a"]]"#;
+    let row = authority.allocate_channel("a", wire).unwrap();
+    assert_eq!(row.canonical_key_json, wire);
+    assert_eq!(authority.allocate_channel("a", unsorted).unwrap(), row);
+    let mut incoming = row.clone();
+    incoming.canonical_key_json = unsorted.into();
+    assert!(
+        replica
+            .apply_channel("a", &[CHANNELS_CAPABILITY.into()], incoming)
+            .unwrap()
+    );
+    assert_eq!(replica.room_channels(), &[row]);
+}
+
+#[test]
+fn malformed_channel_members_and_routed_peer_ids_are_rejected() {
+    let mut authority = RoomSync::new("r", "a", 2);
+    for key in [
+        "[]",
+        "{}",
+        "null",
+        "[1]",
+        "[{}]",
+        "[[]]",
+        r#"[["node"]]"#,
+        r#"[["node","a","b"]]"#,
+        r#"[["node",3]]"#,
+        r#"[[true,"a"]]"#,
+        r#"[["","a"]]"#,
+        r#"[["node",""]]"#,
+        r#"[["n ode","a"]]"#,
+        r#"[["node","a b"]]"#,
+        r#"[["n\u0001","a"]]"#,
+        r#"[["node","a\u007f"]]"#,
+        r#"[["node","other:a"]]"#,
+        r#"[["node","a"],["node","b:c"]]"#,
+    ] {
+        assert!(authority.allocate_channel("a", key).is_err(), "{key}");
+    }
+    assert!(authority.room_channels().is_empty());
+}
+
+#[test]
 fn only_authority_allocates_short_ids_and_both_room_channel_keys_are_unique() {
     let mut authority = RoomSync::new("r", "a", 2);
     let mut replica = RoomSync::new("r", "a", 2);
     let caps = [CHANNELS_CAPABILITY.to_string()];
-    let key = r#"{"b":1,"a":2}"#;
+    let key = r#"[["node","a"],["node","b"]]"#;
     assert!(replica.allocate_channel("other", key).is_err());
     let row = authority.allocate_channel("a", key).unwrap();
     assert_eq!(
         row,
         authority
-            .allocate_channel("a", r#"{ "a":2, "b":1 }"#)
+            .allocate_channel("a", r#"[ ["node","b"], ["node","a"] ]"#)
             .unwrap()
     );
     assert_ne!(row.channel_id, MAIN_CHANNEL_ID);
     assert!(row.channel_id.len() <= 16);
+    assert_eq!(row.canonical_key_json, key);
+    for id in [
+        "",
+        "main",
+        "MAIN",
+        "MaIn",
+        "12345678901234567",
+        "a b",
+        "c:1",
+        "é",
+    ] {
+        let mut invalid = row.clone();
+        invalid.channel_id = id.into();
+        assert!(replica.apply_channel("a", &caps, invalid).is_err(), "{id}");
+    }
+    assert!(replica.room_channels().is_empty());
     assert!(replica.apply_channel("a", &[], row.clone()).is_err());
     assert!(replica.apply_channel("b", &caps, row.clone()).is_err());
     assert!(replica.apply_channel("a", &caps, row.clone()).unwrap());
@@ -615,7 +678,7 @@ fn only_authority_allocates_short_ids_and_both_room_channel_keys_are_unique() {
     conflict.channel_id = "c99".into();
     assert!(replica.apply_channel("a", &caps, conflict).is_err());
     let mut conflict = row.clone();
-    conflict.canonical_key_json = "{}".into();
+    conflict.canonical_key_json = r#"[["node","c"]]"#.into();
     assert!(replica.apply_channel("a", &caps, conflict).is_err());
     let mut conflict = row.clone();
     conflict.room_id = "other".into();

@@ -6,7 +6,7 @@ use flock_core::{
 };
 use flock_store::FlockStore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const MAIN_CHANNEL_ID: &str = "main";
 pub const CHANNELS_CAPABILITY: &str = "room_channels_v1";
@@ -189,7 +189,9 @@ pub struct RoomChannel {
 }
 
 /// Per-room merge state. The authority and epoch come from the local room
-/// binding, not from the incoming payload. No second SQL schema is owned here.
+/// binding, not from the incoming payload. Bind `authority_hub_id` to the stable
+/// global `node_id`, not a local hub record key. When integrating channels-store,
+/// filter history by channel before LIMIT in the store's `federation/room_sync.rs`.
 #[derive(Debug)]
 pub struct RoomSync {
     room_id: String,
@@ -310,7 +312,7 @@ impl RoomSync {
             &row.authority_hub_id,
             row.authority_epoch,
         )?;
-        if row.channel_id == MAIN_CHANNEL_ID
+        if row.channel_id.eq_ignore_ascii_case(MAIN_CHANNEL_ID)
             || row.channel_id.is_empty()
             || row.channel_id.len() > 16
             || !row
@@ -345,10 +347,21 @@ impl RoomSync {
 }
 
 fn canonical_key(key: &str) -> Result<String> {
-    let mut value: serde_json::Value = serde_json::from_str(key)?;
-    if !value.is_object() {
-        return Err(invalid("channel key must be a JSON object"));
+    let pairs: Vec<(String, String)> = serde_json::from_str(key).map_err(|_| {
+        invalid("channel key must be an array of [node_id, canonical_peer_id] pairs")
+    })?;
+    let mut members = BTreeSet::new();
+    let invalid_id =
+        |id: &str| id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control());
+    for (node, peer) in pairs {
+        if invalid_id(&node) || invalid_id(&peer) || peer.contains(':') {
+            return Err(invalid("invalid channel node_id or canonical_peer_id"));
+        }
+        members.insert((node, peer));
     }
-    value.sort_all_objects();
-    Ok(serde_json::to_string(&value)?)
+    if members.is_empty() {
+        return Err(invalid("channel key must contain at least one member"));
+    }
+    // Tuple ordering compares node then peer by UTF-8 bytes, as in channels-store.
+    Ok(serde_json::to_string(&members)?)
 }
