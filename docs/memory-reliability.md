@@ -1,6 +1,6 @@
 # Flock 记忆检索、恢复与 OpenViking 迁移
 
-[接口契约](sessiongraph.md) · [评测和适用范围](memory-evaluation.md)
+[接口契约](sessiongraph.md) · [记忆模型与检索](memory-models.md) · [评测和适用范围](memory-evaluation.md)
 
 默认无需模型。启动时用 `context` 获取规则，查资料用 `search`，需要核对历史时再加 `--history`。安装或升级这版不会切换外部服务、重写 Agent 规则或自动导入旧数据。
 
@@ -39,11 +39,14 @@ fm search 数据库 --workspace /work/team-a/api --history
 
 将上面的参数传给 `flock_memory`。只查笔记用 `mode=vault`，查历史摘要用 `cards`，查历史条目用 `search`。前两种本地笔记查询不支持远端节点。开局单独调用 `{"action":"context","workspace":"/work/team-a/api","adaptive":true}`，检查 `noteIds`、`truncated` 和正文。预算按 UTF-8 字节保守计量，MCP 还计入 JSON 开销。
 
-## 按需启用本机 E5
+## 复现早期评测的 Python E5 服务
 
-在独立 Python 环境准备 `numpy`、`onnxruntime` 和 `tokenizers`。将同一版本的 `tokenizer.json` 与 `model_quantized.onnx` 放在同一目录。脚本仅从磁盘加载文件，不下载权重。评测使用的版本见[报告](memory-evaluation.md)。在另一终端启动模型，目录参数改成本机实际路径。
+日常使用可直接[安装内置 ONNX 模型](memory-models.md)，无需 Python。下面的本机 HTTP 服务使用另一套权重和预处理，只用于复现[早期评测](memory-evaluation.md)。请勿把这里的前缀和阈值直接套到内置 E5。
+
+将同一版本的 `tokenizer.json` 与 `model_quantized.onnx` 放在同一目录。脚本仅从磁盘加载文件，不下载权重。以下命令沿用[报告](memory-evaluation.md)的 Python 3.11 依赖。在另一终端使用独立 Python 环境启动模型，目录参数改成本机实际路径。
 
 ```sh
+python3 -m pip install numpy==2.4.6 onnxruntime==1.23.2 tokenizers==0.22.2
 python3 scripts/local-e5-embeddings.py /path/to/e5 --port 11435
 ```
 
@@ -51,6 +54,7 @@ python3 scripts/local-e5-embeddings.py /path/to/e5 --port 11435
 
 ```json
 {
+  "provider": "http",
   "endpoint": "http://127.0.0.1:11435/v1/embeddings",
   "model": "multilingual-e5-small-zh-en-v1",
   "revision": "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
@@ -68,10 +72,15 @@ fm embed-backfill
 fm search 'embedded relational storage' --workspace /work/team-a/api
 ```
 
-- **数据范围**。启用后仅允许 HTTP 字面回环地址 `127.0.0.1` 或 `[::1]` 的 `/v1/embeddings`，不用系统代理、不跟随重定向。仅连接你信任的本机进程。回填会处理整个 Vault 的已发布标题和正文，包括各个分区。查询也可能发给该进程。疑似密钥输入会被跳过，检测无法覆盖所有敏感信息。模型服务本身不做身份验证。
-- **历史授权**。默认不处理历史。仅在 `history_workspaces` 列出允许的精确绝对路径后使用 `fm embed-backfill --history`。需要已有的关联索引。每批最多 16 条，最新优先，推理期间不持有 Vault 锁或数据库事务。普通回填重复到 `pending=0`，历史回填重复到 `more=false`，后者包含每页最多 256 条的缓存清理。`background=true` 让运行中的 sidecar 自动分批处理，空闲时约每分钟检查一次，失败后退避 5–300 秒。
-- **检索与降级**。语义检索用独立的 i8 缓存与词法排名融合。`context` 还需显式配置 `context_minimum_cosine`，值不低于搜索阈值且小于 1，并指定 `adaptive` 和查询词。查询推理超时 600 ms，回填超时 25 s。配置无效、模型断线或无匹配版本时，笔记走词法检索，历史保留原 Hash/FTS 通道。查询降级不会重写持久模型版本。显式回填失败会报告错误，可重试。
-- **关闭与清理**。移走配置即可停用后续推理。模型、版本、维数、端点或前缀变化会隔离缓存，历史授权列表也参与历史版本计算。查询会复核当前笔记 ETag 或摘要指纹。回填清理当前版本的失效行，未启用版本可能仍留在磁盘。彻底丢弃派生缓存时，先停止该目录的 sidecar 和回填进程，再移走 `.embedding-v1.sqlite3` 及同名 SQLite 附属文件。重新启用后再次回填。缓存、日志、归档和导入回执按原文同等保护。
+脚本只监听 `127.0.0.1`，不做身份验证。此配置让模型读取各分区的已发布笔记和查询词。回填时重复执行 `fm embed-backfill` 到 `pending=0`。配置示例关闭历史向量化和语义启动检索。其他地址、历史授权、后台处理和查询降级见[记忆模型与检索](memory-models.md)。
+
+## 关闭与清理
+
+执行 `fm embed-config --enabled false` 可暂停向量推理、回填和笔记发布后的自动同步。用 `fm embed-config --enabled true` 恢复，已有配置和向量仍可复用。需要同时停用精炼时执行 `fm refiner-config --mode off`。
+
+要移除向量设置，移走 Vault 下的 `embedding.json`。如需清除服务密钥，先执行 `fm embed-config --clear-api-key`。模型、版本、维数、端点、校准或实际前缀变化会隔离向量缓存，历史授权范围也参与历史版本计算。查询会复核当前笔记 ETag 或摘要指纹。回填清理当前版本的失效行，未启用版本可能仍留在磁盘。
+
+彻底丢弃派生缓存时，先停止该目录的 sidecar 和回填进程，再移走 `.embedding-v1.sqlite3` 及同名 SQLite 附属文件。重新启用后再次回填。缓存、凭据、日志、归档和导入回执按原文同等保护。
 
 ## 中断与索引修复
 
