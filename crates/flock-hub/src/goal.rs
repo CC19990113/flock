@@ -2135,6 +2135,13 @@ pub async fn on_session_turn_completed(
             .find_federation_inbound_task_by_worker_session(peer_id, session_id, room_id)
             .ok()
             .flatten()
+            .filter(|inbound| {
+                inbound.worker_session_id.as_deref() == Some(session_id)
+                    && room_id
+                        .map(str::trim)
+                        .filter(|rid| !rid.is_empty())
+                        .is_none_or(|rid| inbound.local_room_id == rid)
+            })
     } else {
         None
     };
