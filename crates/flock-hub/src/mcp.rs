@@ -2404,6 +2404,7 @@ impl FlockMcpServer {
                     params.fields,
                     params.operation == RoomSummaryOperation::Clear,
                 )
+                .await
             }
         }
         .map_err(map_flock_err)?;

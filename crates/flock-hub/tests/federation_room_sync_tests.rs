@@ -396,6 +396,7 @@ fn history_links_are_atomic_idempotent_and_source_scoped() {
     }
     assert_eq!(store.list_room_messages(&room, 10).unwrap().len(), 4);
     assert!(store.list_deliveries(None, 10).unwrap().is_empty());
+    assert!(store.get_room(&room).unwrap().unwrap().members.is_empty());
     let another = store.ensure_room(None, None).unwrap().id;
     let mut collision = rows;
     collision[0].id = "new".into();
@@ -420,6 +421,25 @@ fn snapshot_is_recent_text_only_bounded_and_strictly_before_the_send() {
     for i in 0..FEDERATION_HISTORY_LIMIT + 2 {
         store
             .insert_message(&message(&room, &format!("old-{i}"), "text"))
+            .unwrap();
+    }
+    let key = flock_core::RoomChannelKey::new(&[("n".into(), "pi".into())]).unwrap();
+    let subset = store
+        .ensure_room_channel(
+            &room,
+            &key,
+            "Private",
+            "pi",
+            flock_store::RoomChannelRole::Authority,
+            None,
+        )
+        .unwrap();
+    for i in 0..FEDERATION_HISTORY_LIMIT {
+        store
+            .insert_message_in_channel(
+                &message(&room, &format!("subset-{i}"), "other stream"),
+                &subset.channel_id,
+            )
             .unwrap();
     }
     store
@@ -598,10 +618,10 @@ fn channel_members_are_sorted_by_utf8_and_deduplicated_on_both_ends() {
     let wire = r#"[["node:a","z"],["node:a","é"],["é","a"],["中","b"]]"#;
     let unsorted = r#"[["中","b"],["node:a","é"],["é","a"],["node:a","z"],["é","a"]]"#;
     let row = authority.allocate_channel("a", wire).unwrap();
-    assert_eq!(row.canonical_key_json, wire);
+    assert_eq!(row.channel.canonical_key_json, wire);
     assert_eq!(authority.allocate_channel("a", unsorted).unwrap(), row);
     let mut incoming = row.clone();
-    incoming.canonical_key_json = unsorted.into();
+    incoming.channel.canonical_key_json = unsorted.into();
     assert!(
         replica
             .apply_channel("a", &[CHANNELS_CAPABILITY.into()], incoming)
@@ -632,6 +652,9 @@ fn malformed_channel_members_and_routed_peer_ids_are_rejected() {
         r#"[["node","a\u007f"]]"#,
         r#"[["node","other:a"]]"#,
         r#"[["node","a"],["node","b:c"]]"#,
+        r#"[["node","@alpha"]]"#,
+        r#"[["node","aLl"]]"#,
+        r#"[["node","HuMaN"]]"#,
     ] {
         assert!(authority.allocate_channel("a", key).is_err(), "{key}");
     }
@@ -652,36 +675,43 @@ fn only_authority_allocates_short_ids_and_both_room_channel_keys_are_unique() {
             .allocate_channel("a", r#"[ ["node","b"], ["node","a"] ]"#)
             .unwrap()
     );
-    assert_ne!(row.channel_id, MAIN_CHANNEL_ID);
-    assert!(row.channel_id.len() <= 16);
-    assert_eq!(row.canonical_key_json, key);
+    assert_ne!(row.channel.channel_id, MAIN_CHANNEL_ID);
+    assert!(row.channel.channel_id.len() <= 16);
+    assert_eq!(row.channel.canonical_key_json, key);
     for id in [
         "",
         "main",
         "MAIN",
         "MaIn",
-        "12345678901234567",
+        &"x".repeat(65),
         "a b",
         "c:1",
         "é",
     ] {
         let mut invalid = row.clone();
-        invalid.channel_id = id.into();
+        invalid.channel.channel_id = id.into();
         assert!(replica.apply_channel("a", &caps, invalid).is_err(), "{id}");
     }
     assert!(replica.room_channels().is_empty());
+    let mut max_id = row.clone();
+    max_id.channel.channel_id = "x".repeat(64);
+    assert!(
+        RoomSync::new("r", "a", 2)
+            .apply_channel("a", &caps, max_id)
+            .unwrap()
+    );
     assert!(replica.apply_channel("a", &[], row.clone()).is_err());
     assert!(replica.apply_channel("b", &caps, row.clone()).is_err());
     assert!(replica.apply_channel("a", &caps, row.clone()).unwrap());
     assert!(!replica.apply_channel("a", &caps, row.clone()).unwrap());
     let mut conflict = row.clone();
-    conflict.channel_id = "c99".into();
+    conflict.channel.channel_id = "c99".into();
     assert!(replica.apply_channel("a", &caps, conflict).is_err());
     let mut conflict = row.clone();
-    conflict.canonical_key_json = r#"[["node","c"]]"#.into();
+    conflict.channel.canonical_key_json = r#"[["node","c"]]"#.into();
     assert!(replica.apply_channel("a", &caps, conflict).is_err());
     let mut conflict = row.clone();
-    conflict.room_id = "other".into();
+    conflict.channel.room_id = "other".into();
     assert!(replica.apply_channel("a", &caps, conflict).is_err());
     assert_eq!(replica.room_channels(), std::slice::from_ref(&row));
     let mut renewed = row.clone();

@@ -445,12 +445,16 @@ pub struct RoomSummaryRequest {
     source_message_id: Option<String>,
     /// Expected room.summary_rev, including after a clear.
     base_rev: Option<u64>,
+    /// Room authority epoch, initially zero. This is not a round precondition.
     expected_authority_epoch: Option<u64>,
+    /// Optional round binding; requires the matching round epoch, initially one.
+    round_id: Option<String>,
+    expected_round_authority_epoch: Option<u64>,
     /// Retry the latest set or clear of the same kind without incrementing its revision again.
     idempotency_key: Option<String>,
 }
 
-pub(crate) fn write_room_summary(
+pub(crate) async fn write_room_summary(
     state: &HubState,
     id: &str,
     role: AuthRole,
@@ -510,13 +514,25 @@ pub(crate) fn write_room_summary(
             source_message_id: req.source_message_id,
         })
     };
+    let round = match (req.round_id.as_deref(), req.expected_round_authority_epoch) {
+        (None, None) => None,
+        (Some(id), Some(epoch)) if !id.trim().is_empty() => Some((id.trim(), epoch)),
+        _ => return Err(FlockError::InvalidRequest(
+            "supply round_id and expected_round_authority_epoch together".into(),
+        )),
+    };
+    let local_node = state.federation.config_snapshot().await.node_id;
     let (room, changed) = state.store.write_room_summary_guarded(
         id,
         &author,
         draft,
         req.base_rev,
         req.idempotency_key,
-        flock_store::SummaryGuards { expected_authority_epoch: req.expected_authority_epoch, ..Default::default() },
+        flock_store::SummaryGuards {
+            expected_authority_epoch: req.expected_authority_epoch,
+            local_node_id: Some(&local_node),
+            round,
+        },
     )?;
     if changed {
         state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
@@ -533,7 +549,7 @@ pub async fn put_room_summary(
 ) -> ApiResult<Room> {
     Ok(Json(write_room_summary(
         &state, &id, role, peer_from_headers(&headers)?, req, false,
-    )?))
+    ).await?))
 }
 
 pub async fn clear_room_summary(
@@ -549,7 +565,12 @@ pub async fn clear_room_summary(
     let req = if body.is_empty() {
         query
     } else {
-        if query.base_rev.is_some() || query.expected_authority_epoch.is_some() || query.idempotency_key.is_some() {
+        if query.base_rev.is_some()
+            || query.expected_authority_epoch.is_some()
+            || query.round_id.is_some()
+            || query.expected_round_authority_epoch.is_some()
+            || query.idempotency_key.is_some()
+        {
             return Err(FlockError::InvalidRequest(
                 "supply summary preconditions in the query or body, not both".into(),
             )
@@ -559,7 +580,7 @@ pub async fn clear_room_summary(
     };
     Ok(Json(write_room_summary(
         &state, &id, role, peer, req, true,
-    )?))
+    ).await?))
 }
 
 pub async fn update_room(

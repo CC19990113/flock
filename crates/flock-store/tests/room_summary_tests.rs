@@ -44,6 +44,55 @@ fn assert_conflict(error: FlockError, field: &str) {
 }
 
 #[test]
+fn bound_clear_checks_room_and_round_before_replaying_the_write() {
+    let store = store_with_room();
+    store
+        .set_room_members("r", &["pi".into(), "dsh".into()])
+        .unwrap();
+    let round = store
+        .claim_room_round("r", "root", "review", &[("a", "pi"), ("b", "dsh")], "pi")
+        .unwrap()
+        .round;
+    let clear = |author: &str, room_epoch, round_epoch| {
+        store.write_room_summary_guarded(
+            "r",
+            author,
+            None,
+            Some(0),
+            Some("clear".into()),
+            flock_store::SummaryGuards {
+                expected_authority_epoch: Some(room_epoch),
+                local_node_id: Some("a"),
+                round: Some((&round.round_id, round_epoch)),
+            },
+        )
+    };
+    assert!(matches!(
+        clear("dsh", 0, 1),
+        Err(FlockError::PermissionDenied(_))
+    ));
+    assert!(matches!(clear("pi", 1, 1), Err(FlockError::Conflict(_))));
+    assert!(matches!(clear("pi", 0, 0), Err(FlockError::Conflict(_))));
+    assert!(matches!(
+        store.clear_room_summary("r", Some(0), Some(1)),
+        Err(FlockError::Conflict(_))
+    ));
+    assert!(clear("pi", 0, 1).unwrap().1);
+    assert!(!clear("pi", 0, 1).unwrap().1);
+    store
+        .close_round("r", &round.round_id, "pi", Some(1))
+        .unwrap();
+    assert!(matches!(clear("pi", 0, 1), Err(FlockError::Conflict(_))));
+    let room = store.get_room("r").unwrap().unwrap();
+    assert_eq!((room.summary_rev, room.authority_epoch), (1, 0));
+    store.set_room_authority("r", Some("b"), true).unwrap();
+    assert!(matches!(
+        clear("human", 1, 1),
+        Err(FlockError::PermissionDenied(_))
+    ));
+}
+
+#[test]
 fn summary_revisions_advance_on_set_update_and_clear() {
     let store = store_with_room();
     let first = store
@@ -268,7 +317,10 @@ fn legacy_room_and_minimal_summary_json_have_compatible_defaults() {
     assert_eq!(room.authority_epoch, 0);
     let encoded = serde_json::to_value(room).unwrap();
     assert!(encoded.get("summary").is_none());
-    assert_eq!(encoded.get("authority_hub_id"), Some(&serde_json::Value::Null));
+    assert_eq!(
+        encoded.get("authority_hub_id"),
+        Some(&serde_json::Value::Null)
+    );
     assert_eq!(encoded["summary_rev"], 0);
     assert_eq!(encoded["authority_epoch"], 0);
 

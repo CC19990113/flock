@@ -18,6 +18,8 @@ pub struct RoomSummaryDraft {
 pub struct SummaryGuards<'a> {
     pub expected_authority_epoch: Option<u64>,
     pub local_node_id: Option<&'a str>,
+    /// Optional (round ID, round epoch), independent of the room epoch.
+    pub round: Option<(&'a str, u64)>,
 }
 
 impl FlockStore {
@@ -163,10 +165,39 @@ impl FlockStore {
         let idempotency_key = idempotency_key.filter(|key| !key.trim().is_empty());
         self.with_room_write(room_id, |tx, room, clear_key| {
             if let Some(author) = author {
-                if author != "human" && !room.members.iter().any(|member| member == author) {
+                if let Some(authority) = room.authority_hub_id.as_deref()
+                    && guards.local_node_id != Some(authority)
+                {
+                    return Err(FlockError::PermissionDenied(
+                        "only the room authority may write its summary".into(),
+                    ));
+                }
+                if author != "human"
+                    && !room
+                        .members
+                        .iter()
+                        .any(|member| member.eq_ignore_ascii_case(author))
+                {
                     return Err(FlockError::PermissionDenied(
                         "room summary requires room membership".into(),
                     ));
+                }
+                if let Some((round_id, epoch)) = guards.round {
+                    use crate::RoomRoundWriteError::{Denied, Store};
+                    crate::room_rounds::authorized_round(
+                        tx,
+                        room_id,
+                        round_id,
+                        author,
+                        Some(epoch),
+                    )
+                    .map_err(|err| match err {
+                        Store(err) => err,
+                        Denied(reason @ flock_core::RoomRoundDenial::ProposalOnly) => {
+                            FlockError::PermissionDenied(reason.to_string())
+                        }
+                        Denied(reason) => FlockError::Conflict(reason.to_string()),
+                    })?;
                 }
                 if let Some(source) = summary.as_ref().and_then(|d| d.source_message_id.as_ref()) {
                     let valid: bool = tx

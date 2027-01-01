@@ -277,19 +277,26 @@ impl HubInbox {
             })
     }
 
-    pub(crate) fn has_exact_room_peer_waiter(
+    /// Only a waiter on the delivery's own stream (or its reply parent's
+    /// stream before publication) is positive evidence of a live route.
+    pub(crate) fn has_exact_message_peer_waiter(
         &self,
         store: &FlockStore,
         room_id: &str,
+        message_id: &str,
         peer_id: &str,
         session_id: &str,
     ) -> bool {
+        let Ok(Some(channel_id)) = store.message_channel_id(room_id, message_id) else {
+            return false;
+        };
         self.active_room_peer_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&(
                 waiter_store_id(store),
                 room_id.into(),
+                channel_id,
                 peer_id.into(),
                 Some(session_id.into()),
             ))

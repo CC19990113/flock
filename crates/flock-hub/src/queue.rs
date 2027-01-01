@@ -1149,9 +1149,10 @@ async fn build_send_workspace_hints(
         }
         match &d.session_strategy {
             SessionStrategy::Existing { session_id, .. } => {
-                if !state.hub_inbox.has_exact_room_peer_waiter(
+                if !state.hub_inbox.has_exact_message_peer_waiter(
                     &state.store,
                     &d.room_id,
+                    &d.message_id,
                     &peer.id,
                     session_id,
                 ) && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
@@ -1533,7 +1534,7 @@ async fn cross_room_reply_session(
     // The adapter knows about native waiters, but not room-scoped MCP readers.
     if state
         .hub_inbox
-        .has_exact_room_peer_waiter(&state.store, room_id, &peer.id, sid)
+        .has_exact_message_peer_waiter(&state.store, room_id, &parent.id, &peer.id, sid)
     {
         return Ok(Some(sid.to_owned()));
     }
@@ -1602,9 +1603,10 @@ async fn resolve_initial_session(
                 && room_candidate(sid)
             {
                 if (local_reply
-                    && state.hub_inbox.has_exact_room_peer_waiter(
+                    && state.hub_inbox.has_exact_message_peer_waiter(
                         &state.store,
                         room_id,
+                        &parent.id,
                         &peer.id,
                         sid,
                     ))

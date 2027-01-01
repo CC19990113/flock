@@ -73,7 +73,11 @@ struct ClaimRequest {
 impl ClaimRequest {
     /// The unqualified coordinator and `local` participants use this Hub's
     /// registry. Remote peer IDs are opaque, even if they match a local alias.
-    fn resolve_local_aliases(&mut self, state: &HubState) -> flock_core::Result<()> {
+    fn resolve_local_aliases(
+        &mut self,
+        state: &HubState,
+        local_node: &str,
+    ) -> flock_core::Result<()> {
         // One registry snapshot per claim, not a database scan per participant.
         let peers = state.store.list_peers()?;
         let mut ids = HashMap::new();
@@ -93,7 +97,9 @@ impl ClaimRequest {
             resolve(coordinator);
         }
         for (node, peer) in &mut self.participants {
-            if node.trim() == LOCAL_NODE {
+            if node.trim() == LOCAL_NODE || node.trim() == local_node {
+                // Never serialize a host-relative placeholder across hubs.
+                *node = local_node.to_owned();
                 resolve(peer);
             }
         }
@@ -109,7 +115,8 @@ async fn claim(
     Json(mut req): Json<ClaimRequest>,
 ) -> ApiResult<ClaimRoundResult> {
     let caller = caller(&state, role, &headers)?;
-    req.resolve_local_aliases(&state)?;
+    let local_node = state.federation.config_snapshot().await.node_id;
+    req.resolve_local_aliases(&state, &local_node)?;
     let coordinator = req.coordinator_peer.as_deref().unwrap_or(&caller).trim();
     if coordinator.is_empty() {
         return Err(FlockError::InvalidRequest("coordinator_peer cannot be empty".into()).into());
@@ -119,7 +126,7 @@ async fn claim(
             || !req
                 .participants
                 .iter()
-                .any(|(node, peer)| node.trim() == LOCAL_NODE && peer.trim() == caller))
+                .any(|(node, peer)| node == &local_node && peer.trim() == caller))
     {
         return Err(FlockError::PermissionDenied(
             "a peer can only claim a round as a participating coordinator".into(),

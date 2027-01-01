@@ -93,7 +93,7 @@ fn find_round(conn: &Connection, room_id: &str, round_id: &str) -> Result<Option
     .map_err(storage)
 }
 
-fn authorized_round(
+pub(super) fn authorized_round(
     conn: &Connection,
     room_id: &str,
     round_id: &str,
@@ -188,8 +188,8 @@ impl FlockStore {
             .map_err(storage)
     }
 
-    /// Point-in-time guard, not a transferable grant. A future summary insert
-    /// must call `authorized_round` inside its own write transaction.
+    /// Point-in-time guard, not a transferable grant. Summary writes repeat
+    /// `authorized_round` inside their own write transaction.
     pub fn check_summary_publish_permission(
         &self,
         room_id: &str,

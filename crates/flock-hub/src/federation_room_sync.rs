@@ -6,9 +6,9 @@ use flock_core::{
 };
 use flock_store::FlockStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
-pub const MAIN_CHANNEL_ID: &str = "main";
+pub use flock_core::MAIN_CHANNEL_ID;
 pub const CHANNELS_CAPABILITY: &str = "room_channels_v1";
 pub const BOUNDARY_CAPABILITY: &str = "room_boundary_v1";
 pub const UNMATCHED_MESSAGE_ID: &str = "unmatched";
@@ -180,18 +180,16 @@ pub struct RoomSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoomChannel {
-    pub room_id: String,
-    pub channel_id: String,
-    pub canonical_key_json: String,
+pub struct ChannelPublication {
+    #[serde(flatten)]
+    pub channel: flock_core::RoomChannel,
     pub authority_hub_id: String,
     pub authority_epoch: u64,
 }
 
 /// Per-room merge state. The authority and epoch come from the local room
 /// binding, not from the incoming payload. Bind `authority_hub_id` to the stable
-/// global `node_id`, not a local hub record key. When integrating channels-store,
-/// filter history by channel before LIMIT in the store's `federation/room_sync.rs`.
+/// global `node_id`, not a local hub record key.
 #[derive(Debug)]
 pub struct RoomSync {
     room_id: String,
@@ -199,7 +197,7 @@ pub struct RoomSync {
     authority_epoch: u64,
     summary: Option<RoomSummary>,
     applied_keys: HashSet<String>,
-    room_channels: Vec<RoomChannel>,
+    room_channels: Vec<ChannelPublication>,
 }
 
 impl RoomSync {
@@ -261,19 +259,19 @@ impl RoomSync {
         Ok(true)
     }
 
-    pub fn room_channels(&self) -> &[RoomChannel] {
+    pub fn room_channels(&self) -> &[ChannelPublication] {
         &self.room_channels
     }
 
     /// Only the authority assigns short ids. Replicas may not derive an id from
     /// their own insertion order or silently resolve a key collision to main.
-    pub fn allocate_channel(&mut self, local_hub: &str, key: &str) -> Result<RoomChannel> {
-        self.check_authority(local_hub, &self.room_id, local_hub, self.authority_epoch)?;
+    pub fn allocate_channel(&mut self, local_node: &str, key: &str) -> Result<ChannelPublication> {
+        self.check_authority(local_node, &self.room_id, local_node, self.authority_epoch)?;
         let key = canonical_key(key)?;
         if let Some(row) = self
             .room_channels
             .iter_mut()
-            .find(|c| c.canonical_key_json == key)
+            .find(|c| c.channel.canonical_key_json == key)
         {
             row.authority_epoch = self.authority_epoch;
             return Ok(row.clone());
@@ -283,17 +281,22 @@ impl RoomSync {
         while self
             .room_channels
             .iter()
-            .any(|c| c.channel_id == channel_id)
+            .any(|c| c.channel.channel_id == channel_id)
         {
             n += 1;
             channel_id = format!("c{n}");
         }
-        let row = RoomChannel {
-            room_id: self.room_id.clone(),
+        let row = ChannelPublication {
+            channel: flock_core::RoomChannel {
+                room_id: self.room_id.clone(),
+                display_label: channel_id.clone(),
+                channel_id,
+                canonical_key_json: key,
+                created_by: local_node.to_owned(),
+                created_at: flock_core::now_unix_ms(),
+            },
             authority_hub_id: self.authority_hub_id.clone(),
             authority_epoch: self.authority_epoch,
-            channel_id,
-            canonical_key_json: key,
         };
         self.room_channels.push(row.clone());
         Ok(row)
@@ -303,29 +306,22 @@ impl RoomSync {
         &mut self,
         source: &str,
         capabilities: &[String],
-        mut row: RoomChannel,
+        mut row: ChannelPublication,
     ) -> Result<bool> {
         require(capabilities, CHANNELS_CAPABILITY)?;
         self.check_authority(
             source,
-            &row.room_id,
+            &row.channel.room_id,
             &row.authority_hub_id,
             row.authority_epoch,
         )?;
-        if row.channel_id.eq_ignore_ascii_case(MAIN_CHANNEL_ID)
-            || row.channel_id.is_empty()
-            || row.channel_id.len() > 16
-            || !row
-                .channel_id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
+        if !flock_core::valid_subset_channel_id(&row.channel.channel_id) {
             return Err(invalid("invalid or reserved channel_id"));
         }
-        row.canonical_key_json = canonical_key(&row.canonical_key_json)?;
+        row.channel.canonical_key_json = canonical_key(&row.channel.canonical_key_json)?;
         for current in &mut self.room_channels {
-            if current.channel_id == row.channel_id
-                && current.canonical_key_json == row.canonical_key_json
+            if current.channel.channel_id == row.channel.channel_id
+                && current.channel.canonical_key_json == row.channel.canonical_key_json
             {
                 if current.authority_epoch == row.authority_epoch {
                     return Ok(false);
@@ -334,8 +330,8 @@ impl RoomSync {
                 *current = row;
                 return Ok(true);
             }
-            if current.channel_id == row.channel_id
-                || current.canonical_key_json == row.canonical_key_json
+            if current.channel.channel_id == row.channel.channel_id
+                || current.channel.canonical_key_json == row.channel.canonical_key_json
             {
                 return Err(invalid("room channel id or canonical key conflict"));
             }
@@ -350,18 +346,5 @@ fn canonical_key(key: &str) -> Result<String> {
     let pairs: Vec<(String, String)> = serde_json::from_str(key).map_err(|_| {
         invalid("channel key must be an array of [node_id, canonical_peer_id] pairs")
     })?;
-    let mut members = BTreeSet::new();
-    let invalid_id =
-        |id: &str| id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control());
-    for (node, peer) in pairs {
-        if invalid_id(&node) || invalid_id(&peer) || peer.contains(':') {
-            return Err(invalid("invalid channel node_id or canonical_peer_id"));
-        }
-        members.insert((node, peer));
-    }
-    if members.is_empty() {
-        return Err(invalid("channel key must contain at least one member"));
-    }
-    // Tuple ordering compares node then peer by UTF-8 bytes, as in channels-store.
-    Ok(serde_json::to_string(&members)?)
+    flock_core::canonical_channel_key(&pairs)
 }

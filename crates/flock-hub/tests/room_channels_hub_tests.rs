@@ -90,7 +90,7 @@ fn canonical_pairs_are_unambiguous_and_main_is_not_the_full_set() {
     assert_eq!(channels[0].channel.channel_id, MAIN_CHANNEL_ID);
     assert_eq!(channels[0].message_count, 0);
     assert_eq!(channels[0].last_at, None);
-    assert_ne!(channels[0].canonical_key_json, full.canonical_key_json);
+    assert_ne!(channels[0].channel.canonical_key_json, full.canonical_key_json);
 }
 
 #[test]

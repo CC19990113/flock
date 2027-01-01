@@ -294,6 +294,7 @@ fn existing_database_gains_rounds_on_open_and_deletion_cascades() {
 }
 
 struct Api {
+    node_id: String,
     client: Client,
     base: String,
     admin: String,
@@ -309,9 +310,11 @@ impl Api {
             HubState::with_tokens(store_with_rooms(), Some(peer.clone()), Some(admin.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/api/v1/rooms", listener.local_addr().unwrap());
+        let node_id = state.federation.config_snapshot().await.node_id;
         let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
+            node_id,
             client: Client::new(),
             base,
             admin,
@@ -434,7 +437,12 @@ async fn http_claim_resolves_local_aliases_but_not_remote_namesakes() {
     assert_eq!(first["round"]["coordinator_peer"], "chatgpt");
     assert_eq!(
         first["round"]["canonical_participants_json"],
-        r#"[["local","chatgpt"],["local","dsh"],["remote","codex"]]"#
+        canonicalize_participants(&[
+            (api.node_id.as_str(), "chatgpt"),
+            (api.node_id.as_str(), "dsh"),
+            ("remote", "codex")
+        ])
+        .unwrap()
     );
     body["coordinator_peer"] = json!("dsh");
     body["participants"] = json!([
