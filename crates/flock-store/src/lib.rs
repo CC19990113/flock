@@ -19,6 +19,7 @@ pub use diagnostics::*;
 pub use diagnostic_sink::*;
 pub use flock_core::RoomSummary;
 pub use room_summary::{RoomSummaryDraft, SummaryGuards};
+pub use federation::FederatedRoomUpdate;
 pub use projection::ProjectionLockLease;
 pub use room_channels::RoomChannelRole;
 pub use room_rounds::{ClaimRoundResult, RoomRoundWriteError};
@@ -1327,33 +1328,20 @@ impl FlockStore {
 
     // --- Rooms & Messages ---
 
-    pub fn ensure_room(&self, room_id: Option<&str>, title: Option<&str>) -> Result<Room> {
+    /// Allocate a room identity for routing without making the room visible.
+    pub fn draft_room(room_id: Option<&str>, title: Option<&str>) -> Room {
         let id = room_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("room-{}", Uuid::new_v4()));
         let now = now_unix_ms();
-        let conn = self.lock_conn()?;
-        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
-        if let Some(existing) = conn
-            .query_row(&select_sql, params![id], row_to_room)
-            .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))?
-        {
-            return Ok(existing);
-        }
         let room_title = title
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("Room {}", id.chars().take(12).collect::<String>()));
-        conn.execute(
-            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json) VALUES (?1, ?2, 0, ?3, ?4, '[]', '[]', NULL, NULL, '{}')",
-            params![id, room_title, now, now],
-        )
-        .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(Room {
+        Room {
             id,
             title: room_title,
             archived: false,
@@ -1370,7 +1358,38 @@ impl FlockStore {
             authority_hub_id: None,
             authority_epoch: 0,
             summary_rev: 0,
-        })
+        }
+    }
+
+    fn insert_draft_room_on(conn: &Connection, room: &Room, members: &[String]) -> Result<()> {
+        conn.execute(
+            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json)
+             VALUES (?1, ?2, 0, ?3, ?3, ?4, ?5, NULL, NULL, '{}')",
+            params![
+                room.id,
+                room.title,
+                room.created_at,
+                serde_json::to_string(&room.cloud_opt_in_peers)?,
+                serde_json::to_string(&normalize_room_members(members))?,
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn ensure_room(&self, room_id: Option<&str>, title: Option<&str>) -> Result<Room> {
+        let room = Self::draft_room(room_id, title);
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
+        if let Some(existing) = conn
+            .query_row(&select_sql, params![room.id], row_to_room)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        {
+            return Ok(existing);
+        }
+        Self::insert_draft_room_on(&conn, &room, &[])?;
+        Ok(room)
     }
 
     pub fn create_room(
@@ -1437,12 +1456,16 @@ impl FlockStore {
 
     pub fn get_room(&self, room_id: &str) -> Result<Option<Room>> {
         let conn = self.lock_conn()?;
+        Self::get_room_on(&conn, room_id)
+    }
+
+    fn get_room_on(conn: &Connection, room_id: &str) -> Result<Option<Room>> {
         let sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
         let room = conn
             .query_row(&sql, params![room_id], row_to_room)
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
-        room.map(|room| hydrate_room(&conn, room)).transpose()
+        room.map(|room| hydrate_room(conn, room)).transpose()
     }
 
     pub fn list_rooms(&self) -> Result<Vec<Room>> {

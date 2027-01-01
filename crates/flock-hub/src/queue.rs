@@ -7,7 +7,7 @@ pub use channels::{ChannelSendRequest, ChannelSendResponse};
 use flock_core::{
     AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DEFAULT_MAX_AUTONOMOUS_HOPS,
     DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessRuntimeAdapter,
-    MAIN_CHANNEL_ID, PeerEndpoint, PeerProfile, Result, RunState, SendMessageRequest,
+    MAIN_CHANNEL_ID, PeerEndpoint, PeerProfile, Result, Room, RunState, SendMessageRequest,
     SendMessageResponse, SessionRef, SessionStrategy, TargetRoute, TokenUsage, WsAdapterTransport,
     WsUiEvent, now_unix_ms, now_unix_secs,
 };
@@ -87,13 +87,51 @@ fn infer_room_default_cwd(
     None
 }
 
+async fn resolve_inferred_cwd(
+    state: &Arc<HubState>,
+    from_peer: &str,
+    from_session: Option<&str>,
+    deliveries: &[DeliveryRecord],
+) -> Option<String> {
+    let inferred = infer_room_default_cwd(&state.store, from_peer, from_session, deliveries);
+    resolve_inbound_workspace(state, from_peer, inferred.as_deref(), None).await
+}
+
+pub(crate) fn is_goal_system_peer(peer: &str) -> bool {
+    matches!(peer, crate::goal::GOAL_SYSTEM_PEER | "goal-system")
+}
+
+/// Compare canonical IDs, never the caller-supplied alias. The store normalizes
+/// member IDs to lowercase, including the members hydrated from legacy history.
+pub(crate) fn require_room_member(room: &Room, peer_id: &str) -> Result<()> {
+    if room.members.iter().any(|id| id.eq_ignore_ascii_case(peer_id)) {
+        return Ok(());
+    }
+    Err(FlockError::PermissionDenied(format!(
+        "peer '{peer_id}' is not a member of room '{}'",
+        room.id
+    )))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct FederatedDispatchOrigin<'a> {
-    pub hub: &'a str,
-    pub origin_room_id: &'a str,
+    pub room_link: &'a flock_core::FederationRoomLink,
+    pub original_cwd: Option<&'a str>,
+    pub mapped_cwd: Option<&'a str>,
     pub message_link: Option<(&'a str, &'a str)>,
     pub delivery_id: Option<&'a str>,
     pub is_human: bool,
+    /// A draft is only made visible with the first successful publication.
+    pub new_room: Option<&'a Room>,
+}
+
+impl<'a> FederatedDispatchOrigin<'a> {
+    fn workspace_for(self, room: &Room) -> Option<&'a str> {
+        // A concurrent PATCH may have supplied a checkout during resolution.
+        self.mapped_cwd.filter(|_| {
+            room.worktree_id.is_none() && room.default_cwd.as_deref() == self.original_cwd
+        })
+    }
 }
 
 pub(crate) async fn validate_and_enqueue_federated(
@@ -154,9 +192,8 @@ async fn validate_and_enqueue_inner(
     let raw_from_peer = explicit_from_peer
         .or(inferred_from_session_peer.as_deref())
         .unwrap_or("human");
-    let is_human = flock_core::normalize_peer_alias(raw_from_peer).as_deref() == Some("human");
-    let is_system_goal =
-        raw_from_peer == crate::goal::GOAL_SYSTEM_PEER || raw_from_peer == "goal-system";
+    let is_human = origin.is_none()
+        && flock_core::normalize_peer_alias(raw_from_peer).as_deref() == Some("human");
 
     let (from_peer, caller_profile) = if !is_human {
         let p = state.store.resolve_peer(raw_from_peer)?;
@@ -175,6 +212,10 @@ async fn validate_and_enqueue_inner(
         ("human".to_string(), None)
     };
 
+    // Neither a registered peer/alias nor a federated sender is the internal Goal worker.
+    let is_system_goal =
+        origin.is_none() && caller_profile.is_none() && is_goal_system_peer(raw_from_peer);
+
     let requested_room_id = req
         .room_id
         .as_deref()
@@ -182,18 +223,15 @@ async fn validate_and_enqueue_inner(
         .filter(|s| !s.is_empty());
 
     let resolved_room_id = if let Some(rid) = requested_room_id {
-        if state.store.get_room(rid).ok().flatten().is_some() {
+        if state.store.get_room(rid)?.is_some() {
             Some(rid.to_string())
         } else if origin.is_none() {
             // If a local peer (or caller) passed a remote origin room_id instead of the local
             // mapped room ID, remap it to the existing non-archived local room for that link.
-            let links = state
-                .store
-                .find_room_links_by_remote_room(rid)
-                .unwrap_or_default();
+            let links = state.store.find_room_links_by_remote_room(rid)?;
             let mut candidates: Vec<(bool, String)> = Vec::new();
             for link in links {
-                if let Ok(Some(mapped_room)) = state.store.get_room(&link.local_room_id)
+                if let Some(mapped_room) = state.store.get_room(&link.local_room_id)?
                     && !mapped_room.archived
                 {
                     candidates.push((link.local_peer_id == from_peer, mapped_room.id));
@@ -214,8 +252,24 @@ async fn validate_and_enqueue_inner(
 
     let existing_room_before = resolved_room_id
         .as_deref()
-        .and_then(|id| state.store.get_room(id).ok().flatten());
+        .map(|id| state.store.get_room(id))
+        .transpose()?
+        .flatten();
     let existed = existing_room_before.is_some();
+    let draft = origin.and_then(|o| o.new_room);
+    // Never recreate a previously linked room deleted during routing.
+    if let Some(origin) = origin
+        && draft.is_none()
+        && !existed
+    {
+        return Err(FlockError::NotFound(format!(
+            "unknown room '{}'",
+            origin.room_link.local_room_id
+        )));
+    }
+    let bootstrap = !existed;
+    let existing_room_before = existing_room_before.or_else(|| draft.cloned());
+    let autonomous = !is_human && !is_system_goal;
 
     let existing_message = if let (Some((hub, remote_id)), Some(room_id)) = (
         origin.and_then(|origin| origin.message_link),
@@ -348,10 +402,18 @@ async fn validate_and_enqueue_inner(
         None => None,
     };
 
-    // Pre-enqueue guard: validate callability and CloudPull room opt-in BEFORE ensure_room(),
-    // so a rejected send can never create an orphan room or partial state.
+    // Preflight the entire fan-out before ensure_room or any other write. Keep
+    // the resolved profiles so an alias cannot change identity during routing.
+    let restricted_room = existing_room_before
+        .as_ref()
+        .filter(|_| autonomous && !bootstrap);
+    if let Some(room) = restricted_room {
+        require_room_member(room, &from_peer)?;
+    }
+    let mut target_profiles = Vec::with_capacity(targets.len());
     for target in &mut targets {
         if target.peer_id.trim().eq_ignore_ascii_case("human") {
+            target_profiles.push(None);
             continue;
         }
         // Adapters and waiters trim IDs. Normalize before both session resolution
@@ -367,6 +429,9 @@ async fn validate_and_enqueue_inner(
         let target_peer = state.store.resolve_peer(&target.peer_id)?.ok_or_else(|| {
             FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id))
         })?;
+        if let Some(room) = restricted_room {
+            require_room_member(room, &target_peer.id)?;
+        }
         // The v1 federation and CloudPull wire formats have no channel identity.
         // Never silently turn a channel delivery into a main-room wakeup there.
         if !channel.is_main() && !matches!(target_peer.endpoint, PeerEndpoint::Local) {
@@ -400,11 +465,15 @@ async fn validate_and_enqueue_inner(
                 )));
             }
         }
+        target_profiles.push(Some(target_peer));
     }
 
-    let mut room = state
-        .store
-        .ensure_room(resolved_room_id.as_deref(), initial_title.as_deref())?;
+    let mut room = match existing_room_before {
+        Some(room) => room,
+        None => state
+            .store
+            .ensure_room(resolved_room_id.as_deref(), initial_title.as_deref())?,
+    };
 
     if room.archived {
         return Err(FlockError::InvalidRequest(format!(
@@ -413,35 +482,8 @@ async fn validate_and_enqueue_inner(
         )));
     }
 
-    // Re-verify CloudPull opt-in against the persisted room before mutating anything.
-    for target in &targets {
-        if target.peer_id.trim().eq_ignore_ascii_case("human") {
-            continue;
-        }
-        let Some(target_peer) = state.store.resolve_peer(&target.peer_id)? else {
-            continue;
-        };
-        if matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. })
-            && !room.cloud_opt_in_peers.iter().any(|p| p == &target_peer.id)
-        {
-            return Err(FlockError::PermissionDenied(format!(
-                "room '{}' has not opted in for cloud peer '{}'",
-                room.id, target_peer.id
-            )));
-        }
-    }
-
     // Announce creation, title and membership changes together after publication.
     let mut room_changed = !existed;
-    if existed
-        && let Some(ref new_title) = explicit_title
-        && (room.title == room.id || room.title.starts_with("Room "))
-        && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
-    {
-        room = updated;
-        room_changed = true;
-    }
-
     // This snapshot is only for routing. An adapter may await a long time before
     // the send is ready to publish; never use this snapshot as its loop guard.
     let recent_msgs = if !is_human
@@ -463,14 +505,17 @@ async fn validate_and_enqueue_inner(
         &room.id,
         &recent_msgs,
     );
+    let routing_cwd = origin
+        .and_then(|o| o.workspace_for(&room))
+        .or(room.default_cwd.as_deref());
 
     // Validate every target before writing anything
     let mut validated_targets: Vec<(TargetRoute, Option<PeerProfile>, Option<String>)> =
         Vec::with_capacity(targets.len());
     let mut routing_hints = Vec::new();
 
-    for target in &targets {
-        if target.peer_id.trim().eq_ignore_ascii_case("human") {
+    for (target, profile) in targets.iter().zip(target_profiles) {
+        let Some(target_peer) = profile else {
             if is_human && targets.len() > 1 {
                 continue;
             }
@@ -497,16 +542,8 @@ async fn validate_and_enqueue_inner(
                 None,
             ));
             continue;
-        }
+        };
 
-        let target_peer = state.store.resolve_peer(&target.peer_id)?.ok_or_else(|| {
-            FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id))
-        })?;
-        if !channel.is_main() && !matches!(target_peer.endpoint, PeerEndpoint::Local) {
-            return Err(FlockError::InvalidRequest(
-                "channel delivery requires a channel-aware remote transport".into(),
-            ));
-        }
         let canonical_target_id = target_peer.id.clone();
         if !is_human && from_peer == canonical_target_id {
             let self_echo = match &target.session_strategy {
@@ -519,12 +556,6 @@ async fn validate_and_enqueue_inner(
             if self_echo {
                 continue;
             }
-        }
-
-        if !target_peer.permissions.can_be_called {
-            return Err(FlockError::PermissionDenied(format!(
-                "target peer '{canonical_target_id}' has can_be_called=false"
-            )));
         }
 
         if !is_human
@@ -573,7 +604,7 @@ async fn validate_and_enqueue_inner(
                 match &mut strategy {
                     SessionStrategy::New { cwd, .. } => {
                         if cwd.as_deref().is_none_or(|p| p.trim().is_empty())
-                            || *cwd == room.default_cwd
+                            || cwd.as_deref() == routing_cwd
                         {
                             *cwd = Some(wt.path);
                         }
@@ -713,8 +744,8 @@ async fn validate_and_enqueue_inner(
         )));
     }
 
-    let autonomous = !is_human && !is_system_goal && !origin.is_some_and(|o| o.is_human);
-    if autonomous && hop_limit == 0 && channel.id.is_none() {
+    let guard_hops = autonomous && !origin.is_some_and(|o| o.is_human);
+    if guard_hops && hop_limit == 0 && channel.id.is_none() {
         // Do not allocate a new subset if even its first hop is forbidden.
         return Err(FlockError::HopLimitExceeded { hops: 1, max_hops: 0 });
     }
@@ -734,7 +765,7 @@ async fn validate_and_enqueue_inner(
     });
     let mut direct_remote_hubs: HashSet<String> = HashSet::new();
     if let Some(origin) = origin {
-        direct_remote_hubs.insert(origin.hub.to_string());
+        direct_remote_hubs.insert(origin.room_link.remote_hub_id.clone());
     }
     for (_, peer_opt, _) in &validated_targets {
         if let Some(tp) = peer_opt
@@ -790,6 +821,17 @@ async fn validate_and_enqueue_inner(
         deliveries.push(delivery);
     }
 
+    // Stage the session-derived fallback too. A federated dispatch must not
+    // backfill a checkout in a separate write after releasing the room gate.
+    let fallback_cwd = if origin.is_some() && routing_cwd.is_none() && room.worktree_id.is_none() {
+        resolve_inferred_cwd(state, &from_peer, sanitized_from_session.as_deref(), &deliveries).await
+    } else {
+        None
+    };
+
+    // PATCH holds the write side. Recheck after async session resolution,
+    // before changing even a placeholder title or publishing any route.
+    let room_guard = state.worktree_gate.read().await;
     // A reader must never infer a private message is an untargeted room event.
     state.hub_inbox.attach_delivery_state(state)?;
     {
@@ -802,7 +844,7 @@ async fn validate_and_enqueue_inner(
         if is_new_message {
             message.created_at = now_ms;
         }
-        if autonomous {
+        if guard_hops {
             let recent = state
                 .store
                 .list_room_messages_in_channel(&room.id, &channel_id, 12)?;
@@ -838,7 +880,37 @@ async fn validate_and_enqueue_inner(
             }
         }
         let _delivery_guard = state.lock_delivery_updates();
+        if draft.is_none() {
+            room = state
+                .store
+                .get_room(&room.id)?
+                .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
+        }
+        let restricted = autonomous && (!bootstrap || !room.members.is_empty());
+        if restricted {
+            require_room_member(&room, &from_peer)?;
+        }
+        for (delivery, &(human, cloud, _, _)) in deliveries.iter().zip(&routes) {
+            if restricted && !human {
+                require_room_member(&room, &delivery.target_peer)?;
+            }
+            if cloud && !room.cloud_opt_in_peers.contains(&delivery.target_peer) {
+                return Err(FlockError::PermissionDenied(format!(
+                    "room '{}' has not opted in for cloud peer '{}'",
+                    room.id, delivery.target_peer
+                )));
+            }
+        }
+        let title = explicit_title.as_deref().filter(|_| {
+            existed && (room.title == room.id || room.title.starts_with("Room "))
+        });
         if origin.is_none() {
+            if let Some(new_title) = title
+                && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
+            {
+                room = updated;
+                room_changed = true;
+            }
             state
                 .store
                 .insert_message_in_channel(&message, &channel_id)?;
@@ -887,14 +959,29 @@ async fn validate_and_enqueue_inner(
             }
         }
         if let Some(origin) = origin {
-            state.store.publish_federated_message(
+            let link = origin.room_link;
+            let update = flock_store::FederatedRoomUpdate {
+                link,
+                new_room: draft,
+                title,
+                default_cwd: origin.workspace_for(&room).or_else(|| {
+                    fallback_cwd.as_deref().filter(|_| {
+                        room.default_cwd.is_none() && room.worktree_id.is_none()
+                    })
+                }),
+            };
+            if let Some(updated) = state.store.publish_federated_message_with_room(
                 is_new_message.then_some(&message),
                 origin.message_link,
                 &deliveries,
-                origin
-                    .delivery_id
-                    .map(|id| (origin.hub, id, origin.origin_room_id)),
-            )?;
+                origin.delivery_id.map(|id| {
+                    (link.remote_hub_id.as_str(), id, link.remote_room_id.as_str())
+                }),
+                Some(update),
+            )? {
+                room = updated;
+                room_changed = true;
+            }
         }
         // This is the only unread copy of a pull-only delivery marked Delivered.
         // Make it visible with its row so a fast room reader cannot skip past it.
@@ -918,21 +1005,25 @@ async fn validate_and_enqueue_inner(
             target_peer_ids.push(peer_id.to_owned());
         }
     }
-    if !target_peer_ids.is_empty()
+    // Federated bootstrap already committed its members with the message.
+    // An autonomous send must never re-add a peer removed by the room owner.
+    if origin.is_none()
+        && (!autonomous || bootstrap)
+        && !target_peer_ids.is_empty()
         && let Some(updated_room) = state.store.add_room_members(&room.id, &target_peer_ids)?
     {
         room_changed |= updated_room.members != room.members;
         room = updated_room;
     }
-    if room.default_cwd.is_none() {
-        let inferred_cwd = infer_room_default_cwd(
-            &state.store,
+    drop(room_guard);
+    if origin.is_none() && room.default_cwd.is_none() {
+        let inferred_cwd = resolve_inferred_cwd(
+            state,
             &from_peer,
             sanitized_from_session.as_deref(),
             &deliveries,
-        );
-        let inferred_cwd =
-            resolve_inbound_workspace(state, &from_peer, inferred_cwd.as_deref(), None).await;
+        )
+        .await;
         if let Some(ref cwd) = inferred_cwd
             && let Some(updated_room) =
                 state
@@ -4350,6 +4441,9 @@ mod tests {
             .unwrap();
         store
             .ensure_room(Some("room-app-only"), Some("App"))
+            .unwrap();
+        store
+            .set_room_members("room-app-only", &[agy.id.clone(), codex.id.clone()])
             .unwrap();
         store
             .insert_message(&ChatMessage {

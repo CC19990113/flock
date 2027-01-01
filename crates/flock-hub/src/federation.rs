@@ -6741,6 +6741,29 @@ async fn handle_inbound_dispatch(
         )));
     }
 
+    let from_peer_label = resolve_sender_display_for_remote_origin(
+        state,
+        &origin_node_id,
+        &req.origin_peer_id,
+        caller.verified_node_id,
+        caller.token_id,
+    )
+    .await;
+    // Keep the checked room as a snapshot. The queue reloads it under the
+    // membership gate after workspace, attachment and session resolution.
+    let existing_room = if let Some(id) = existing_room_id.as_deref() {
+        let room = state.store.get_room(id)?.ok_or_else(|| {
+            FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into())
+        })?;
+        let sender = state.store.resolve_peer(&from_peer_label)?;
+        let sender_id = sender.as_ref().map_or(from_peer_label.as_str(), |p| &p.id);
+        crate::queue::require_room_member(&room, sender_id)?;
+        crate::queue::require_room_member(&room, &target_peer.id)?;
+        Some(room)
+    } else {
+        None
+    };
+
     let title_hint = req
         .origin_room_title
         .as_deref()
@@ -6749,10 +6772,11 @@ async fn handle_inbound_dispatch(
         .map(|t| format!("[Remote] {t}"))
         .unwrap_or_else(|| format!("[Remote] {}", req.origin_room_id));
 
-    let mut room = state
-        .store
-        .ensure_room(existing_room_id.as_deref(), Some(&title_hint))?;
-    if existing_room_id.is_none() {
+    let room = if let Some(room) = existing_room {
+        room
+    } else {
+        // A failed first dispatch must not leave a titled room or announce it.
+        let mut room = flock_store::FlockStore::draft_room(None, Some(&title_hint));
         // Security invariant: only auto-opt-in registered CloudPull peer(s) on a brand-new room
         // created by an authenticated inbound dispatch — never on pre-existing rooms.
         if let Some(ref cloud_peer) = caller_cloud_peer {
@@ -6762,17 +6786,12 @@ async fn handle_inbound_dispatch(
             {
                 opt_in_peers.push(target_peer.id.clone());
             }
-            if let Some(updated_room) = state
-                .store
-                .set_room_cloud_opt_in_peers(&room.id, &opt_in_peers)?
-            {
-                room = updated_room;
-            }
+            room.cloud_opt_in_peers = opt_in_peers;
         }
-        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
-    }
+        room
+    };
 
-    state.store.upsert_federation_room_link(&FederationRoomLink {
+    let room_link = FederationRoomLink {
         local_room_id: room.id.clone(),
         remote_hub_id: hub_key.clone(),
         remote_room_id: req.origin_room_id.clone(),
@@ -6781,7 +6800,7 @@ async fn handle_inbound_dispatch(
         origin_token_id: caller.token_id.map(str::to_string),
         verified_node_id: caller.verified_node_id.map(str::to_string),
         updated_at: now_unix_ms(),
-    })?;
+    };
 
     let origin_message_id = req
         .origin_message_id
@@ -6817,16 +6836,8 @@ async fn handle_inbound_dispatch(
         ));
     }
 
-    let from_peer_label = resolve_sender_display_for_remote_origin(
-        state,
-        &origin_node_id,
-        &req.origin_peer_id,
-        caller.verified_node_id,
-        caller.token_id,
-    )
-    .await;
-
     let mut strategy = req.session_strategy;
+    let mut mapped_cwd = None;
     if matches!(target_peer.endpoint, PeerEndpoint::Local) {
         let explicit_cwd = match &strategy {
             SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|p| !p.trim().is_empty()),
@@ -6854,15 +6865,8 @@ async fn handle_inbound_dispatch(
         if let SessionStrategy::New { cwd, .. } = &mut strategy {
             *cwd = mapped.clone();
         }
-        if needs_room_cwd
-            && mapped.is_some()
-            && let Some(updated) =
-                state
-                    .store
-                    .set_room_workspace(&room.id, mapped.as_deref(), None)?
-        {
-            room = updated;
-            state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+        if needs_room_cwd {
+            mapped_cwd = mapped;
         }
     }
 
@@ -6894,11 +6898,13 @@ async fn handle_inbound_dispatch(
             ),
         },
         crate::queue::FederatedDispatchOrigin {
-            hub: &hub_key,
-            origin_room_id: &req.origin_room_id,
+            room_link: &room_link,
+            original_cwd: room.default_cwd.as_deref(),
+            mapped_cwd: mapped_cwd.as_deref(),
             message_link: origin_message_id.map(|id| (message_hub_key, id)),
             delivery_id: origin_delivery_id,
             is_human: req.origin_peer_id.eq_ignore_ascii_case("human"),
+            new_room: existing_room_id.is_none().then_some(&room),
         },
     )
     .await?;
@@ -8451,7 +8457,20 @@ async fn receive_push(
                 Some(&remote_peer_id),
             )
             .await;
-            let mapped_from_peer = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
+            // A push publishes directly rather than using the queue. Never
+            // interpret an unmapped remote peer ID as a local member's ID.
+            let label = if hub_opt.is_some() {
+                map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id)
+            } else if let Some(node) = source_node_id {
+                resolve_sender_display_for_remote_origin(
+                    state, node, &remote_peer_id, Some(node), None,
+                )
+                .await
+            } else {
+                return Ok(None);
+            };
+            let mapped_from_peer = state.store.resolve_peer(&label)?.map_or(label, |p| p.id);
+            crate::queue::require_room_member(&room, &mapped_from_peer)?;
 
             let hub_key = hub_opt
                 .as_ref()
@@ -8508,12 +8527,20 @@ async fn receive_push(
                 created_at: now_unix_ms(),
                 token_usage: None,
             };
-            state.store.publish_federated_message(
-                Some(&chat_msg),
-                remote_id.map(|id| (hub_key, id)),
-                &[],
-                None,
-            )?;
+            let room = {
+                let _room_guard = state.worktree_gate.read().await;
+                let Some(current) = state.store.get_room(&origin_room_id)? else {
+                    return Ok(None);
+                };
+                crate::queue::require_room_member(&current, &mapped_from_peer)?;
+                state.store.publish_federated_message(
+                    Some(&chat_msg),
+                    remote_id.map(|id| (hub_key, id)),
+                    &[],
+                    None,
+                )?;
+                current
+            };
             drop(_guard);
             state.broadcast_ui(WsUiEvent::MessageCreated(chat_msg.clone()));
             state.hub_inbox.notify_room(&origin_room_id).await;
@@ -8523,7 +8550,9 @@ async fn receive_push(
                 let mut woke_agy = false;
                 let mut woke_pull = false;
                 for prev in recent.iter().rev() {
-                    if prev.id == chat_msg.id {
+                    if prev.id == chat_msg.id
+                        || crate::queue::require_room_member(&room, &prev.from_peer).is_err()
+                    {
                         continue;
                     }
                     if !woke_agy

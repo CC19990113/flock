@@ -301,12 +301,19 @@ fn resolve_mcp_send_caller(
             .flatten()
     });
 
-    resolved.ok_or_else(|| {
+    let peer = resolved.ok_or_else(|| {
         ErrorData::invalid_params(
             "missing peer identity: connect to /mcp?peer=<peer_id>, provide x-flock-peer header, or pass from_peer (MCP never defaults to human)",
             None,
         )
-    })
+    })?;
+    // Unlike the internal Goal worker, MCP callers supply their own identity.
+    if crate::queue::is_goal_system_peer(&peer) {
+        return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+            "MCP callers cannot claim the Goal system identity".into(),
+        )));
+    }
+    Ok(peer)
 }
 
 fn auth_role_from_ctx(ctx: &RequestContext<RoleServer>) -> AuthRole {
@@ -5868,6 +5875,16 @@ srv.shutdown()
                 .unwrap_err(),
         );
 
+        for reserved in [crate::goal::GOAL_SYSTEM_PEER, "goal-system"] {
+            let ctx = request_ctx_with_uri(&base, "/mcp", AuthRole::Peer, &[]);
+            assert_permission_denied(
+                server
+                    .flock_send(ctx, Parameters(make_params(Some(reserved), None)))
+                    .await
+                    .unwrap_err(),
+            );
+        }
+
         // 6. Percent-encoded ?peer= query resolves canonically (not human).
         let encoded_ctx = request_ctx_with_uri(&base, "/mcp?peer=cb%5Falias", AuthRole::Peer, &[]);
         let res = server
@@ -5885,7 +5902,22 @@ srv.shutdown()
         assert_eq!(msg.from_peer, "codebuddy_cn");
 
         // 7. Missing header/query/from_peer BUT unique from_session infers peer instead of human.
+        // Session inference must not give a non-member access to an existing room.
         let session_ctx = request_ctx_with_uri(&base, "/mcp", AuthRole::Peer, &[]);
+        assert_permission_denied(
+            server
+                .flock_send(
+                    session_ctx.clone(),
+                    Parameters(make_params(None, Some("sid-chatgpt-only"))),
+                )
+                .await
+                .unwrap_err(),
+        );
+        server
+            .state
+            .store
+            .add_room_members(&msg.room_id, &["chatgpt".into()])
+            .unwrap();
         let res = server
             .flock_send(
                 session_ctx,
