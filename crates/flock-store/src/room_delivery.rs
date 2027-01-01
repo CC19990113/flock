@@ -38,6 +38,12 @@ pub(super) fn init_room_delivery_schema(conn: &Connection) -> Result<()> {
              ON deliveries(target_peer, status, created_at) WHERE local_pull = 1;",
     )
     .map_err(storage)?;
+    FlockStore::ensure_column_exists(
+        conn,
+        "room_returns",
+        "native_fallback",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     // A #71 delivery inserted while paused may already be stranded even
     // when its room was later resumed. Only touch the known pause markers.
     FlockStore::refresh_pause_on(conn, None, true)?;

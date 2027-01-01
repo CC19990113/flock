@@ -521,6 +521,29 @@ async fn t21_human_preview_and_send_refuse_unsupported_subchannel_transport() {
 }
 
 #[tokio::test]
+async fn t02_preview_and_send_reject_a_temporary_session_as_existing() {
+    let h = Hub::new().await;
+    for key in ["__new__", "__new__:R:pending", "  __new__  "] {
+        let body = json!({
+            "op_id":"temporary","content":"review","targets":["codex"],
+            "routes":[{"peer_id":"codex","session_strategy":{"kind":"existing","session_id":key}}]
+        });
+        for path in [PREVIEW, SEND] {
+            expect(h.post(path, &body), StatusCode::BAD_REQUEST).await;
+        }
+    }
+    assert!(
+        h.state
+            .store
+            .get_message_op("human", "temporary")
+            .unwrap()
+            .is_none()
+    );
+    assert!(h.state.store.list_room_messages("R", 5).unwrap().is_empty());
+    assert!(h.state.store.list_deliveries(None, 5).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn t02_session_binding_change_requires_reconfirmation_even_with_the_same_targets() {
     let h = Hub::new().await;
     let mut body = json!({
@@ -735,4 +758,26 @@ async fn t02_legacy_human_operation_replays_but_cannot_change_channel() {
     assert_eq!(h.state.store.list_room_messages("R", 5).unwrap().len(), 1);
     assert_eq!(h.state.store.list_deliveries(None, 5).unwrap().len(), 1);
     assert_eq!(h.state.store.list_room_channels("R").unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn t12_antigravity_native_wait_cannot_assume_the_last_registered_session() {
+    let h = Hub::new().await;
+    let session = serde_json::from_value(json!({
+        "peer_id":"antigravity","session_id":"ag-other-window","run_state":"idle"
+    }))
+    .unwrap();
+    h.state.store.upsert_session(&session).unwrap();
+    for arguments in [
+        json!({"timeout_secs":1}),
+        json!({"timeout_secs":1, "session_id":"  "}),
+        json!({"timeout_secs":1, "session_id":"__new__"}),
+        json!({"timeout_secs":1, "session_id":"__new__:pending"}),
+    ] {
+        let error = h
+            .tool(Some("antigravity"), "flock_wait_inbox", arguments)
+            .await
+            .unwrap_err();
+        assert!(error.contains("requires an explicit session_id"), "{error}");
+    }
 }

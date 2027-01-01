@@ -843,6 +843,55 @@ fn usage(total_tokens: u64) -> flock_core::TokenUsage {
 }
 
 #[test]
+fn t10_late_distinct_final_retains_transcript_but_is_the_only_effective_result() {
+    let store = FlockStore::open_in_memory().unwrap();
+    store.ensure_room(Some("R"), None).unwrap();
+    post(&store, "a", false);
+    post(&store, "b", false);
+    let mut native = answer("native", "a", "native transcript");
+    native.token_usage = Some(usage(33));
+    assert!(fallback(&store, &native));
+    assert!(fallback(&store, &answer("other", "b", "native transcript")));
+    assert!(
+        explicit(
+            &store,
+            &answer("progress", "a", "checking"),
+            Some("progress")
+        )
+        .0
+    );
+    let final_msg = answer("last", "a", "final decision");
+    assert!(explicit(&store, &final_msg, Some("final")).0);
+    assert!(!fallback(
+        &store,
+        &answer("repeat", "a", "native transcript")
+    ));
+    let purpose = |id| {
+        store
+            .room_request("R", id)
+            .unwrap()
+            .unwrap()
+            .purpose
+            .unwrap()
+    };
+    assert_eq!(purpose("last"), "final");
+    assert_eq!(purpose("native"), "message");
+    assert_eq!(purpose("progress"), "progress");
+    assert_eq!(purpose("other"), "answer");
+    assert_eq!(
+        store.get_message("native").unwrap().unwrap().content,
+        native.content
+    );
+    let tokens = store
+        .list_room_messages("R", 10)
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| m.token_usage.map(|u| u.total_tokens))
+        .sum::<u64>();
+    assert_eq!(tokens, 33);
+}
+
+#[test]
 fn t10_explicit_final_has_priority_progress_and_questions_do_not_swallow_the_same_text() {
     let store = FlockStore::open_in_memory().unwrap();
     store.ensure_room(Some("R"), None).unwrap();

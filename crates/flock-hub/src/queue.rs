@@ -15,7 +15,7 @@ use flock_core::{
     DeliveryRecord, DeliveryStatus, DispatchPreference, FlockError, HarnessRuntimeAdapter,
     MAIN_CHANNEL_ID, PeerEndpoint, PeerProfile, Result, Room, RunState, SendMessageRequest,
     SendMessageResponse, SessionRef, SessionStrategy, TargetRoute, TokenUsage, WsAdapterTransport,
-    WsUiEvent, now_unix_ms, now_unix_secs,
+    WsUiEvent, is_new_session_key, now_unix_ms, now_unix_secs,
 };
 use flock_store::{AWAITING_DISPATCH_START, LOCAL_HANDOFF_PREFIX, LOCAL_PULL_PENDING};
 use serde_json::{Value, json};
@@ -286,7 +286,19 @@ async fn validate_and_enqueue_inner(
     origin: Option<FederatedDispatchOrigin<'_>>,
     idempotency: Option<HumanIdempotency>,
 ) -> Result<ChannelSendResponse> {
-    let req = channel_req.request;
+    let mut req = channel_req.request;
+    if let Some(source) = &channel_req.parent_message_id {
+        if req.reply_to.as_ref().is_some_and(|id| id != source) {
+            return Err(FlockError::InvalidRequest(
+                "parent_message_id conflicts with reply_to".into(),
+            ));
+        }
+        // Finals answer the immediate question. Preserve its channel, affinity
+        // and return deduplication even if the caller supplied only a source.
+        if channel_req.purpose.as_deref() == Some("final") {
+            req.reply_to = Some(source.clone());
+        }
+    }
     let has_attachments = req
         .attachments
         .as_ref()
@@ -546,7 +558,7 @@ async fn validate_and_enqueue_inner(
         .or_else(|| derive_room_title_from_content(&req.content));
 
     // Validate the parent before creating a room or inheriting hops or session affinity.
-    let parent_msg = match req.reply_to.as_deref() {
+    let source_msg = match req.reply_to.as_deref().or(channel_req.parent_message_id.as_deref()) {
         Some(id) => Some(
             state
                 .store
@@ -554,12 +566,19 @@ async fn validate_and_enqueue_inner(
                 .filter(|m| Some(m.room_id.as_str()) == resolved_room_id.as_deref())
                 .ok_or_else(|| {
                     FlockError::InvalidRequest(
-                        "reply_to must identify a message in this room".into(),
+                        if req.reply_to.is_some() {
+                            "reply_to must identify a message in this room"
+                        } else {
+                            "parent_message_id must identify a message in this room"
+                        }.into(),
                     )
                 })?,
         ),
         None => None,
     };
+
+    // A transfer carries hop ancestry, but only a direct reply inherits affinity.
+    let parent_msg = source_msg.as_ref().filter(|_| req.reply_to.is_some());
 
     // Preflight the entire fan-out before ensure_room or any other write. Keep
     // the resolved profiles so an alias cannot change identity during routing.
@@ -797,7 +816,7 @@ async fn validate_and_enqueue_inner(
         // Existing also keeps the Auto rechecks and adapter fallback from turning
         // this reply into a new session if the waiter leaves before dispatch.
         if matches!(strategy, SessionStrategy::Auto)
-            && let Some(parent) = parent_msg.as_ref()
+            && let Some(parent) = parent_msg
             && let Some(session_id) =
                 cross_room_reply_session(state, &target_peer, &room.id, parent).await?
         {
@@ -1063,7 +1082,7 @@ async fn validate_and_enqueue_inner(
             };
             if is_new_message {
                 message.hop_count =
-                    compute_autonomous_hop_count(false, now_ms, parent_msg.as_ref(), recent.last());
+                    compute_autonomous_hop_count(false, now_ms, source_msg.as_ref(), recent.last());
             }
             if message.hop_count > hop_limit {
                 return Err(FlockError::HopLimitExceeded {
@@ -1074,23 +1093,37 @@ async fn validate_and_enqueue_inner(
             // A federated ID distinguishes a retry from another send of the same text.
             let content = message.content.trim();
             if !origin.is_some_and(|o| o.message_link.is_some()) && !content.is_empty() {
+                // Cross-channel transfers have no direct reply_to. Compare their
+                // persisted source too, so a second request may reuse the text.
+                let mut echoed_by = HashSet::new();
+                for prior in &recent {
+                    if now_ms.saturating_sub(prior.created_at) > ECHO_GUARD_WINDOW_MS
+                        || prior.content.trim() != content
+                    {
+                        continue;
+                    }
+                    let prior_source = match &prior.reply_to {
+                        Some(parent) => Some(parent.clone()),
+                        None => state.store.room_request(&room.id, &prior.id)?
+                            .and_then(|r| r.source_message_id),
+                    };
+                    if prior_source.as_ref() == source_msg.as_ref().map(|m| &m.id) {
+                        echoed_by.insert(prior.from_peer.as_str());
+                    }
+                }
                 for d in &deliveries {
                     // The store correlates returns by source turn, attempt and route,
                     // including the case where the native callback won the race.
                     let is_return = message.from_session.is_some()
-                        && parent_msg.as_ref().is_some_and(|parent| {
+                        && parent_msg.is_some_and(|parent| {
                             parent.from_peer == d.target_peer
                                 && (parent.from_peer == "human"
                                     || (parent.from_session.is_some()
                                         && parent.from_session == d.target_session))
                         });
                     if !is_return
-                        && recent.iter().any(|m| {
-                            now_ms.saturating_sub(m.created_at) <= ECHO_GUARD_WINDOW_MS
-                                && m.content.trim() == content
-                                && m.reply_to == message.reply_to
-                                && (m.from_peer == from_peer || m.from_peer == d.target_peer)
-                        })
+                        && (echoed_by.contains(from_peer.as_str())
+                            || echoed_by.contains(d.target_peer.as_str()))
                     {
                         return Err(FlockError::EchoGuard(format!(
                             "duplicate or echoed message between '{from_peer}' and '{}' suppressed",
@@ -1170,7 +1203,8 @@ async fn validate_and_enqueue_inner(
                 round_topic: channel_req.round_topic.as_deref(),
                 purpose: channel_req.purpose.as_deref(),
             };
-            let (created, saved, rows, id) = state.store.publish_room_request(
+            let mut refreshed = Vec::new();
+            let (created, saved, rows, id) = state.store.publish_room_request_with_updates(
                 &message,
                 channel_id.as_deref(),
                 allocation_key.as_ref(),
@@ -1185,7 +1219,9 @@ async fn validate_and_enqueue_inner(
                     )
                 }),
                 &ownership,
+                &mut refreshed,
             )?;
+            refresh_return_messages(state, refreshed);
             if !created {
                 return Ok(ChannelSendResponse {
                     channel_id: id,
@@ -1435,10 +1471,6 @@ fn delivery_targets_cloud_pull(state: &HubState, d: &DeliveryRecord) -> bool {
         .is_some_and(|p| matches!(p.endpoint, PeerEndpoint::CloudPull { .. }))
 }
 
-fn is_new_session_key(session_key: &str) -> bool {
-    session_key == "__new__" || session_key.starts_with("__new__:")
-}
-
 async fn resolve_caller_workspace(
     state: &Arc<HubState>,
     from_peer: &str,
@@ -1525,7 +1557,7 @@ fn infer_sender_session_from_deliveries(
                 .target_session
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))?;
+                .filter(|s| !s.is_empty() && !is_new_session_key(s))?;
             if is_session_owned_by_other_peer(
                 state,
                 from_peer,
@@ -2704,15 +2736,34 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             tokio::spawn(async move {
                 let _owner = owner;
                 // Keep all calls for this session in order, including singleton remote sends.
-                for batch in
-                    dispatched.chunk_by(|a, b| same_dispatch_batch(&peer.endpoint, a, b, &channels))
-                {
+                let mut sent = false;
+                let mut batches = dispatched.chunk_by(|a, b| {
+                    same_dispatch_batch(&peer.endpoint, a, b, &channels)
+                });
+                while let Some(batch) = batches.next() {
                     let active: Vec<_> = batch
                         .iter()
                         .filter(|d| still_dispatched(&state_clone, d))
                         .cloned()
                         .collect();
                     if !active.is_empty() {
+                        // An injection ACK can finish the dispatch while the native
+                        // turn remains Busy. Defer subsequent prompts without
+                        // spending their first attempt or passing a waiting sibling.
+                        if sent
+                            && matches!(peer.endpoint, PeerEndpoint::Local)
+                            && !is_new_session_key(&session_key)
+                            && !matches!(
+                                is_target_idle(&state_clone, &peer, &session_key).await,
+                                Ok(true)
+                            )
+                        {
+                            let _guard = state_clone.lock_delivery_updates();
+                            for row in batch.iter().chain(batches.flatten()) {
+                                release_unstarted(&state_clone, row);
+                            }
+                            break;
+                        }
                         dispatch_batch(
                             Arc::clone(&state_clone),
                             peer.clone(),
@@ -2721,6 +2772,7 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                             &active,
                         )
                         .await;
+                        sent = true;
                     }
                 }
             });
@@ -3121,7 +3173,7 @@ async fn dispatch_batch(
     let result = match (adapter, request) {
         (Some(adapter), Some(Ok(req))) => {
             let dispatch = async {
-                match send_runtime_request(&state, &adapter, &peer, &messages, req).await {
+                match send_runtime_request(&state, &adapter, &peer, first_delivery, &messages, req).await {
                     Ok(RuntimeDispatchResult::Delivered { session_id, .. }) => Ok(session_id),
                     Ok(RuntimeDispatchResult::DeferredBusy(reason)) => {
                         Err(FlockError::Internal(reason))
@@ -3215,13 +3267,28 @@ pub(crate) async fn dispatch_ws_adapter(
     first_msg: &ChatMessage,
     prompt_text: &str,
 ) -> Result<Option<String>> {
+    let track_completion = state
+        .store
+        .get_peer(peer_id)?
+        .is_some_and(|p| p.harness_kind == flock_core::HarnessKind::DshDesktop);
     let target_session = if !is_new_session_key(session_key) {
         session_key.to_string()
     } else {
-        let (title, cwd) = match &first_delivery.session_strategy {
+        let (title, mut cwd) = match &first_delivery.session_strategy {
             SessionStrategy::New { title, cwd } => (title.clone(), cwd.clone()),
             _ => (None, None),
         };
+        if track_completion {
+            cwd = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            if cwd.is_none() {
+                cwd = resolve_caller_workspace(
+                    state,
+                    &first_msg.from_peer,
+                    first_msg.from_session.as_deref(),
+                )
+                .await;
+            }
+        }
         let created = state
             .ws_bus
             .send_rpc(
@@ -3234,15 +3301,37 @@ pub(crate) async fn dispatch_ws_adapter(
                 Duration::from_secs(10),
             )
             .await?;
-        extract_session_id(&created).ok_or_else(|| {
-            FlockError::Internal("create_session RPC response missing session_id".to_string())
-        })?
+        let sid = extract_session_id(&created)
+            .filter(|sid| !sid.trim().is_empty() && !is_new_session_key(sid))
+            .ok_or_else(|| {
+                FlockError::Internal("create_session RPC response missing session_id".to_string())
+            })?;
+        // Completion may precede the injection ACK. Give its reply a real
+        // parent session before the adapter can emit the first frame.
+        state.bind_discovered_session(first_delivery, &sid)?;
+        if track_completion {
+            let session = SessionRef {
+                peer_id: peer_id.into(),
+                session_id: sid.clone(),
+                title: created["title"].as_str().map(str::to_owned).or(title),
+                workspace_path: created["workspace_path"]
+                    .as_str()
+                    .or_else(|| created["cwd"].as_str())
+                    .filter(|path| !path.trim().is_empty())
+                    .map(str::to_owned)
+                    .or(cwd),
+                run_state: RunState::Idle,
+                updated_at: now_unix_secs(),
+                summary: None,
+                stalled: false,
+                busy_since: None,
+            };
+            state.store.upsert_session(&session)?;
+            state.broadcast_ui(WsUiEvent::SessionUpdated(session));
+        }
+        sid
     };
 
-    let track_completion = state
-        .store
-        .get_peer(peer_id)?
-        .is_some_and(|p| p.harness_kind == flock_core::HarnessKind::DshDesktop);
     // DSH correlates its completion by injection, including across retries.
     let request_id = if track_completion {
         Uuid::new_v4().to_string()
@@ -3272,6 +3361,15 @@ pub(crate) async fn dispatch_ws_adapter(
         )
         .await?;
 
+    if track_completion
+        && let Err(error) = state
+            .ws_bus
+            .mark_dsh_busy_if_pending(state, peer_id, &target_session, &request_id)
+    {
+        // The prompt was accepted. Retrying a failed status write would
+        // execute this same request a second time.
+        tracing::warn!(%peer_id, %target_session, %error, "failed to record DSH Busy state");
+    }
     Ok(Some(target_session))
 }
 
@@ -3308,7 +3406,7 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
         timeout_secs,
     )
     .await?;
-    send_runtime_request(state, adapter, peer, messages, request).await
+    send_runtime_request(state, adapter, peer, first_delivery, messages, request).await
 }
 
 async fn prepare_runtime_request(
@@ -3390,6 +3488,7 @@ async fn send_runtime_request(
     state: &Arc<HubState>,
     adapter: &Arc<dyn HarnessRuntimeAdapter>,
     peer: &PeerProfile,
+    claim: &DeliveryRecord,
     messages: &[ChatMessage],
     request: AdapterDispatchRequest,
 ) -> Result<RuntimeDispatchResult> {
@@ -3411,19 +3510,30 @@ async fn send_runtime_request(
     }
 
     let actual_sid = outcome.actual_session_id.trim();
-    let delivered_session = (!actual_sid.is_empty()).then(|| actual_sid.to_string());
+    let delivered_session = (!actual_sid.is_empty() && !is_new_session_key(actual_sid))
+        .then(|| actual_sid.to_string());
+    // Some adapters report a native ID only on exit. Bind it before saving
+    // stdout, so the return row can refer to this exact attempt either way.
+    if let Some(sid) = delivered_session.as_deref()
+        && claim.target_session.as_deref().is_none_or(is_new_session_key)
+        && let Err(error) = state.bind_discovered_session(claim, sid)
+    {
+        tracing::warn!(delivery_id = %claim.id, %error, "could not bind completed session");
+    }
     let real_usage = outcome.token_usage.clone().filter(|u| !u.is_zero());
 
     let attach_usage = || {
-        if let Some(usage) = &real_usage {
-            let _ = state.store.attach_return_usage(
+        if let Some(usage) = &real_usage
+            && let Ok(Some(updated)) = state.store.attach_return_usage_with_update(
                 &first_msg.room_id,
                 &first_msg.id,
                 &peer.id,
                 delivered_session.as_deref(),
                 dispatch_started_at,
                 usage,
-            );
+            )
+        {
+            state.broadcast_message_created(updated);
         }
     };
     if let Some(ref reply) = outcome.direct_reply {
@@ -3661,6 +3771,16 @@ fn handoff_notice(reply: &ChatMessage, reason: &str) -> ChatMessage {
     }
 }
 
+/// Refresh the existing UI row only. An amendment must never wake a
+/// waiter, re-dispatch a prompt, or fan out another federation event.
+fn refresh_return_messages(state: &HubState, ids: Vec<String>) {
+    for id in ids {
+        if let Ok(Some(updated)) = state.store.get_message(&id) {
+            state.broadcast_message_created(updated);
+        }
+    }
+}
+
 fn publish_handoff(
     state: &Arc<HubState>,
     reply: &ChatMessage,
@@ -3693,11 +3813,13 @@ fn publish_handoff(
             target.route = None;
         }
     }
-    state.store.publish_handoff_reply_with_return(
+    let mut refreshed = Vec::new();
+    let published = state.store.publish_handoff_reply_with_updates(
         reply,
         started_at,
         local_node_id,
         back,
+        &mut refreshed,
         |snapshot| {
             // The query scopes this set to the same author, session and dispatch.
             let turn = (
@@ -3762,7 +3884,9 @@ fn publish_handoff(
                 blocked.map(|reason| handoff_notice(reply, reason)),
             )
         },
-    )
+    )?;
+    refresh_return_messages(state, refreshed);
+    Ok(published)
 }
 
 /// Build only the route proven by this turn's persisted parent. Unknown or

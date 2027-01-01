@@ -1128,7 +1128,7 @@ pub struct ReportStatusParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitInboxParams {
-    /// Optional Antigravity conversation/session ID to listen on (Antigravity native background wakeup; also receives Goal attention wakeups for Goals created by this session).
+    /// Required for native Antigravity inbox waits and to claim deliveries bound to a session. Room and goal observers may omit it.
     #[serde(default)]
     pub session_id: Option<String>,
     /// Optional Flock room ID to long-poll for new replies from other peers (supported for all peers: Antigravity, DSH, Codex, Claude, Grok, CodeBuddy CN, ZCode, Qoder, Kimi Code, and Pi).
@@ -2510,7 +2510,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Long-poll wait for incoming Flock messages or Goal progress. Supports ALL peers: pass `goal_id` (or `room_id` + optional `after_message_id`) to wait for Goal events or room replies (returns `status_snapshot` on timeout so long tasks can safely re-arm), omit both on Antigravity for native `session_id` background wakeup (300s default, up to 1800s), or omit on other peers for pull-inbox."
+        description = "Long-poll wait for incoming Flock messages or Goal progress. Supports ALL peers: pass `goal_id` (or `room_id` + optional `after_message_id`) to wait for Goal events or room replies (returns `status_snapshot` on timeout so long tasks can safely re-arm), omit both and supply the exact Antigravity `session_id` for native background wakeup (300s default, up to 1800s), or omit on other peers for pull-inbox."
     )]
     pub async fn flock_wait_inbox(
         &self,
@@ -2720,24 +2720,26 @@ impl FlockMcpServer {
             }));
         }
 
+        // Native waits consume a session's messages. The most recently active
+        // session may belong to another window, so it cannot identify this caller.
+        let session_id = params
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty() && !flock_core::is_new_session_key(sid))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "native Antigravity inbox requires an explicit session_id; use room_id or goal_id to observe without claiming a session",
+                    None,
+                )
+            })?;
         let adapter = self.state.antigravity_adapter();
-        let session_id = match params.session_id.as_deref() {
-            Some(sid) => sid.to_string(),
-            None => resolve_latest_antigravity_session(&self.state, &adapter)
-                .await
-                .ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        "session_id was omitted and no active Antigravity session is registered yet; pass session_id explicitly or pass room_id/goal_id for room/goal waiting",
-                        None,
-                    )
-                })?,
-        };
         let timeout_secs = params
             .timeout_secs
             .unwrap_or(DEFAULT_ANTIGRAVITY_WAIT_SECS)
             .clamp(1, MAX_WAIT_INBOX_SECS);
         let resp = adapter
-            .wait_inbox(&session_id, timeout_secs)
+            .wait_inbox(session_id, timeout_secs)
             .await
             .map_err(map_flock_err)?;
         let messages = crate::inbox::format_native_messages(

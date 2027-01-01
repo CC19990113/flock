@@ -58,6 +58,16 @@ fn seed(state: &HubState) {
 }
 
 async fn send(state: &Arc<HubState>, room: &str, peer: &str, text: &str) -> DeliveryRecord {
+    send_with_parent(state, room, peer, text, None).await
+}
+
+async fn send_with_parent(
+    state: &Arc<HubState>,
+    room: &str,
+    peer: &str,
+    text: &str,
+    parent: Option<&str>,
+) -> DeliveryRecord {
     let sent = validate_and_enqueue(
         state,
         SendMessageRequest {
@@ -65,7 +75,7 @@ async fn send(state: &Arc<HubState>, room: &str, peer: &str, text: &str) -> Deli
             room_title: None,
             from_peer: Some("human".into()),
             from_session: None,
-            reply_to: None,
+            reply_to: parent.map(str::to_owned),
             content: text.into(),
             targets: vec![TargetRoute {
                 peer_id: peer.into(),
@@ -400,4 +410,56 @@ async fn t12_rest_and_mcp_distinguish_receipts_from_history_beyond_1000_deliveri
         state.store.get_delivery(&owned.id).unwrap().unwrap().status,
         DeliveryStatus::Delivered
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn t08_resume_wakes_the_bound_wait_already_observing_a_paused_reply() {
+    for room_first in [false, true] {
+        let state = open(FlockStore::open_in_memory().unwrap());
+        seed(&state);
+        let parent: ChatMessage = serde_json::from_value(json!({
+            "id":"question","room_id":"R","from_peer":"pi","from_session":"C2",
+            "content":"need review","created_at":1
+        }))
+        .unwrap();
+        state.store.insert_message(&parent).unwrap();
+        pause(&state, room_first, true).await;
+        pause(&state, !room_first, true).await;
+        let mut room = Box::pin(state.hub_inbox.wait_room_messages(
+            &state.store,
+            "R",
+            Some("pi"),
+            Some("C2"),
+            Some("question"),
+            60,
+        ));
+        let mut pull = Box::pin(state.hub_inbox.wait_peer_inbox_for_session("pi", "C2", 60));
+        assert!(poll!(&mut room).is_pending());
+        assert!(poll!(&mut pull).is_pending());
+
+        let d = send_with_parent(&state, "R", "pi", "review", Some("question")).await;
+        let row = || state.store.get_delivery(&d.id).unwrap().unwrap();
+        assert!(poll!(&mut room).is_pending());
+        assert!(poll!(&mut pull).is_pending());
+        assert_eq!(row().attempts, 0);
+        assert_eq!(row().delivered_at, None);
+        pause(&state, room_first, false).await;
+        assert!(poll!(&mut room).is_pending());
+        assert!(poll!(&mut pull).is_pending());
+        assert_eq!(row().attempts, 0);
+        assert_eq!(row().delivered_at, None);
+        pause(&state, !room_first, false).await;
+
+        // Poll the competing Pull first. Only the exact room waiter can act.
+        assert!(poll!(&mut pull).is_pending());
+        let std::task::Poll::Ready(Ok(page)) = poll!(&mut room) else {
+            panic!("the pending reply did not wake after the last pause was released");
+        };
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, d.message_id);
+        assert_eq!(page.formatted(&state.store)[0]["action_required"], true);
+        assert_eq!(row().status, DeliveryStatus::Delivered);
+        assert_eq!(row().target_session.as_deref(), Some("C2"));
+        assert!(poll!(&mut pull).is_pending());
+    }
 }

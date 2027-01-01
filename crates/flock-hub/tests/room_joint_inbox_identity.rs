@@ -103,24 +103,11 @@ async fn t03_bound_reply_has_exactly_one_receipt_even_with_anonymous_and_old_win
 
 #[tokio::test(flavor = "current_thread")]
 async fn human_observes_published_replies_without_a_session_or_a_second_receipt() {
-    for registered in [false, true] {
+    for parent in [None, Some("question")] {
         let state = HubState::new(FlockStore::open_in_memory().unwrap());
         let store = &state.store;
         store.ensure_room(Some("R"), None).unwrap();
-        if registered {
-            store
-                .upsert_peer(&PeerProfile {
-                    id: "human".into(),
-                    display_name: "person".into(),
-                    harness_kind: HarnessKind::ChatGpt,
-                    aliases: vec![],
-                    capabilities: vec![],
-                    description: String::new(),
-                    endpoint: PeerEndpoint::Local,
-                    permissions: PeerPermissions::default(),
-                })
-                .unwrap();
-        }
+        assert!(store.get_peer("human").unwrap().is_none());
         spawn_queue_worker(state.clone());
         let inbox = state.hub_inbox();
         let mut wait =
@@ -128,7 +115,7 @@ async fn human_observes_published_replies_without_a_session_or_a_second_receipt(
         assert!(poll!(&mut wait).is_pending());
         for msg in [
             json!({"id":"question", "room_id":"R", "from_peer":"human","content":"need review","created_at":1}),
-            json!({"id":"answer", "room_id":"R", "from_peer":"chatgpt","reply_to":"question","content":"review","created_at":2}),
+            json!({"id":"answer", "room_id":"R", "from_peer":"chatgpt","reply_to":parent,"content":"review","created_at":2}),
         ] {
             store
                 .insert_message(&serde_json::from_value(msg).unwrap())
@@ -143,10 +130,11 @@ async fn human_observes_published_replies_without_a_session_or_a_second_receipt(
         store.insert_delivery(&delivery).unwrap();
         inbox.notify_room("R").await;
         let std::task::Poll::Ready(Ok(mut page)) = poll!(&mut wait) else {
-            panic!("missing human reply, registered={registered}");
+            panic!("missing human report, parent={parent:?}");
         };
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.messages[0].id, "answer");
+        assert_eq!(page.messages[0].reply_to.as_deref(), parent);
         page.acknowledge(&state, flock_core::MAIN_CHANNEL_ID, None)
             .await;
         assert_eq!(page.formatted(store)[0]["action_required"], false);

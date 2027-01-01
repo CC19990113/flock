@@ -149,11 +149,12 @@ async fn antigravity_adapter_hook_bridge(
             .filter(|s| flock_core::antigravity::validate_session_id(s));
 
         if ((is_stop && !continuation_active) || is_pre_invocation_first)
-            && !state.store.is_paused().unwrap_or(false)
+            && matches!(state.store.is_paused(), Ok(false))
             && let Some(conv_id) = conv_id
             // Staging while a waiter is listening could reset its deliveries to WaitingIdle
             // and cause duplicate delivery.
             && !state.antigravity_adapter().inbox().has_waiter(conv_id).await
+            && state.antigravity_adapter().inbox().pending_count(conv_id).await == 0
             && let Ok(pending) = state.store.list_pending_deliveries()
         {
             let mut staged_msgs = Vec::new();
@@ -191,6 +192,19 @@ async fn antigravity_adapter_hook_bridge(
                 let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
                     continue;
                 };
+                let Ok(Some(channel_id)) = state.store.message_channel_id(&d.room_id, &msg.id) else {
+                    continue;
+                };
+                // A hook is a claimant, just like a waiting room window. It
+                // cannot steal a pending Pull or another session's receipt.
+                let _guard = state.lock_delivery_updates();
+                if d.wait_reason.as_deref() == Some(flock_store::LOCAL_PULL_PENDING)
+                    || !crate::inbox::can_claim(&state, &channel_id, &d, Some(conv_id), &msg)
+                    || state.hub_inbox.absorbs(&d, &msg, &channel_id, &state)
+                    || !matches!(state.store.session_dispatch_active(&d.target_peer, conv_id), Ok(false))
+                {
+                    continue;
+                }
                 let reserved = DeliveryRecord {
                     status: DeliveryStatus::Dispatched,
                     target_session: Some(conv_id.to_string()),
@@ -207,6 +221,9 @@ async fn antigravity_adapter_hook_bridge(
                     state.broadcast_ui(WsUiEvent::DeliveryUpdated(dispatched.clone()));
                     staged_deliveries.push((dispatched, conv_id.to_string()));
                     staged_msgs.push(msg);
+                    // A hook has a single transcript tail and return owner.
+                    // Keep all other requests pending for their own turn.
+                    break;
                 }
             }
             if !staged_msgs.is_empty() {
@@ -283,21 +300,15 @@ async fn antigravity_adapter_hook_bridge(
     if accepted {
         let now = now_unix_ms();
         for (d, conv_id) in &staged_deliveries {
-            if let Ok(Some(updated)) = state.store.update_delivery(
-                &d.id,
-                DeliveryStatus::Delivered,
-                Some(conv_id),
-                None,
-                Some(None),
-                Some(None),
-                Some(Some(now)),
-            ) {
-                let updated = state
-                    .store
-                    .set_delivery_wait_reason(&updated.id, None)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(updated);
+            let received = DeliveryRecord {
+                status: DeliveryStatus::Delivered,
+                target_session: Some(conv_id.clone()),
+                wait_reason: None,
+                last_error: None,
+                delivered_at: Some(now),
+                ..d.clone()
+            };
+            if let Ok(Some(updated)) = state.store.update_delivery_if_current(d, &received, false) {
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
                 crate::queue::notify_origin_delivery_status(&state, &updated);
             }
@@ -325,27 +336,28 @@ async fn antigravity_adapter_hook_bridge(
         } else {
             "app_hook_rejected: Stop hook did not continue turn"
         };
-        for (d, _) in &staged_deliveries {
-            if let Ok(Some(updated)) = state.store.update_delivery(
-                &d.id,
-                DeliveryStatus::WaitingIdle,
-                None,
-                None,
-                None,
-                Some(None),
-                None,
-            ) {
-                let _ = state
-                    .store
-                    .set_delivery_wait_reason(&updated.id, Some(rejected_reason));
-                let refreshed = state
-                    .store
-                    .get_delivery(&updated.id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(updated);
-                state.broadcast_ui(WsUiEvent::DeliveryUpdated(refreshed.clone()));
-                crate::queue::notify_origin_delivery_status(&state, &refreshed);
+        for (d, conv_id) in &staged_deliveries {
+            state.antigravity_adapter().inbox()
+                .remove_messages_by_id(Some(conv_id), std::slice::from_ref(&d.message_id)).await;
+            let unknown = !resp_parts.status.is_success() || parsed_hook_resp.is_none();
+            let rejected = DeliveryRecord {
+                status: if unknown {
+                    DeliveryStatus::Dispatched
+                } else if state.store.request_is_stopped(&d.message_id).unwrap_or(true) {
+                    DeliveryStatus::Cancelled
+                } else {
+                    DeliveryStatus::WaitingIdle
+                },
+                wait_reason: Some(if unknown {
+                    flock_store::DISPATCH_RESULT_UNKNOWN
+                } else {
+                    rejected_reason
+                }.into()),
+                ..d.clone()
+            };
+            if let Ok(Some(updated)) = state.store.update_delivery_if_current(d, &rejected, false) {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                crate::queue::notify_origin_delivery_status(&state, &updated);
             }
         }
     }

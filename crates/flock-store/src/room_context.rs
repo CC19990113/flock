@@ -179,7 +179,7 @@ impl FlockStore {
         let Some(session_id) = delivery
             .target_session
             .as_deref()
-            .filter(|s| !s.trim().is_empty() && !s.starts_with("__new__"))
+            .filter(|s| !s.trim().is_empty() && !flock_core::is_new_session_key(s))
         else {
             return Ok(None);
         };
@@ -190,7 +190,7 @@ impl FlockStore {
             || direct
                 .from_session
                 .as_deref()
-                .is_none_or(|s| s.trim().is_empty() || s.starts_with("__new__"))
+                .is_none_or(|s| s.trim().is_empty() || flock_core::is_new_session_key(s))
         {
             return Ok(None);
         }

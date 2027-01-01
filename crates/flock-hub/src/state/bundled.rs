@@ -33,7 +33,9 @@ use flock_adapter_zcode::{
     ZCodeSessionScanner,
 };
 use flock_assets::HarnessAssetProvider;
-use flock_core::{DeliveryRecord, DeliveryStatus, SessionStrategy};
+use flock_core::DeliveryRecord;
+#[cfg(test)]
+use flock_core::{DeliveryStatus, SessionStrategy};
 
 /// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
 /// first-class Antigravity, DSH, Codex, Claude, Grok Build, CodeBuddy CN, ZCode, Qoder,
@@ -429,7 +431,7 @@ impl HubState {
         dispatch: F,
     ) -> F::Output {
         if !matches!(peer.endpoint, PeerEndpoint::Local)
-            || !(session_key == "__new__" || session_key.starts_with("__new__:"))
+            || !flock_core::is_new_session_key(session_key)
             || batch.iter().any(|claim| {
                 claim.target_peer != peer.id
                     || claim.target_session.as_deref().is_some_and(|s| s != session_key)
@@ -462,44 +464,6 @@ impl HubState {
             }
         };
         discovery.scope(Arc::new(report), dispatch).await
-    }
-
-    fn bind_discovered_session(&self, claim: &DeliveryRecord, sid: &str) -> Result<()> {
-        let guard = self.lock_delivery_updates();
-        let Some(row) = self.store.get_delivery(&claim.id)? else {
-            return Ok(());
-        };
-        if row.status != DeliveryStatus::Dispatched
-            || row.attempts != claim.attempts
-            || row.wait_reason != claim.wait_reason
-            || row.updated_at != claim.updated_at
-            || row.room_id != claim.room_id
-            || row.target_peer != claim.target_peer
-            || row.message_id != claim.message_id
-            || row.session_strategy != claim.session_strategy
-            || matches!(row.session_strategy, SessionStrategy::Existing { .. })
-            || row.target_session != claim.target_session
-            || !crate::queue::auto_session_is_available(
-                &self.store,
-                &self.active_room_peer_sessions,
-                &row.room_id,
-                &row.target_peer,
-                sid,
-            )
-        {
-            return Ok(());
-        }
-
-        // Update the binding before Busy becomes observable. Only the normal
-        // completion path can mark this attempt delivered.
-        let mut next = row.clone();
-        next.target_session = Some(sid.to_owned());
-        if let Some(updated) = self.store.update_delivery_if_current(&row, &next, false)? {
-            self.record_active_room_peer_session(&row.room_id, &row.target_peer, sid);
-            drop(guard);
-            self.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
-        }
-        Ok(())
     }
 
     /// Direct accessor for the registered [`DshRuntimeAdapter`].

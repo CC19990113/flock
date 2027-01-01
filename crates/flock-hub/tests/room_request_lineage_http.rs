@@ -19,8 +19,13 @@ fn route(peer: &str, session: &str) -> Value {
     json!({"peer_id":peer,"session_strategy":{"kind":"existing","session_id":session}})
 }
 
-#[tokio::test]
-async fn t17_http_proves_transfer_origin_and_stops_only_the_selected_branch() {
+async fn review_room() -> (
+    std::sync::Arc<HubState>,
+    String,
+    String,
+    Client,
+    tokio::task::JoinHandle<()>,
+) {
     let store = FlockStore::open_in_memory().unwrap();
     let members = ["review-lead", "review-helper", "observer"].map(String::from);
     for id in &members {
@@ -43,9 +48,14 @@ async fn t17_http_proves_transfer_origin_and_stops_only_the_selected_branch() {
             .unwrap();
     }
     for (peer, session) in [("review-lead", "lead-session"), ("review-helper", "C2")] {
-        store.upsert_session(&serde_json::from_value(json!({
-            "peer_id":peer, "session_id":session, "updated_at":flock_core::now_unix_ms()
-        })).unwrap()).unwrap();
+        store
+            .upsert_session(
+                &serde_json::from_value(json!({
+                    "peer_id":peer, "session_id":session, "updated_at":flock_core::now_unix_ms()
+                }))
+                .unwrap(),
+            )
+            .unwrap();
     }
     let room = store.create_room(None, &members, None, None).unwrap().id;
     let state = HubState::new(store);
@@ -59,6 +69,125 @@ async fn t17_http_proves_transfer_origin_and_stops_only_the_selected_branch() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
+    (state, base, room, client, server)
+}
+
+#[tokio::test]
+async fn t16_same_transfer_text_is_scoped_to_the_source_request() {
+    let (state, base, room, client, server) = review_room().await;
+    let url = format!("{base}/rooms/{room}/messages");
+    let ask = json!({
+        "from_peer":"human", "content":"Review.",
+        "targets":[route("review-lead","lead-session")]
+    });
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let root = post(&client, &url, &ask).await;
+        let handoff = json!({
+            "from_peer":"review-lead","from_session":"lead-session",
+            "content":"Check the edge cases in C2.",
+            "parent_message_id":root["message_id"],
+            "channel_peers":["review-helper","review-lead"],
+            "targets":[route("review-helper","C2")]
+        });
+        let child = post(&client, &url, &handoff).await;
+        assert_eq!(child["root_request_id"], root["message_id"]);
+        assert_eq!(child["parent_turn_id"], root["deliveries"][0]["id"]);
+        assert_eq!(child["deliveries"][0]["target_session"], "C2");
+        let msg = state
+            .store
+            .get_message(child["message_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.reply_to, None);
+        assert_eq!(msg.hop_count, 1);
+        let replay = client.post(&url).json(&handoff).send().await.unwrap();
+        assert!(replay.status().is_client_error());
+        assert!(replay.text().await.unwrap().contains("duplicate or echoed"));
+        seen.push(child);
+    }
+    assert_eq!(seen[0]["channel_id"], seen[1]["channel_id"]);
+    assert_ne!(seen[0]["root_request_id"], seen[1]["root_request_id"]);
+    assert_ne!(seen[0]["turn_id"], seen[1]["turn_id"]);
+    assert_eq!(state.store.list_room_messages(&room, 10).unwrap().len(), 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn t10_final_cannot_be_redirected_by_a_transfer_parent() {
+    let (state, base, room, client, server) = review_room().await;
+    let url = format!("{base}/rooms/{room}/messages");
+    let root = post(
+        &client,
+        &url,
+        &json!({
+            "from_peer":"human", "content":"Review.",
+            "targets":[route("review-lead","lead-session")]
+        }),
+    )
+    .await;
+    let mut final_reply = json!({
+        "from_peer":"review-lead","from_session":"lead-session",
+        "content":"Final conclusion.","purpose":"final",
+        "parent_message_id":root["message_id"],
+        "channel_peers":["review-helper","review-lead"],
+        "targets":[{"peer_id":"human"}]
+    });
+    let rejected = client.post(&url).json(&final_reply).send().await.unwrap();
+    assert!(
+        rejected.status().is_client_error(),
+        "{}",
+        rejected.text().await.unwrap()
+    );
+    assert_eq!(state.store.list_room_channels(&room).unwrap().len(), 1);
+    assert_eq!(state.store.list_room_messages(&room, 5).unwrap().len(), 1);
+    final_reply.as_object_mut().unwrap().remove("channel_peers");
+    let saved = post(&client, &url, &final_reply).await;
+    assert_eq!(saved["channel_id"], "main");
+    assert_eq!(saved["request_id"], root["message_id"]);
+    let msg = state
+        .store
+        .get_message(saved["message_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.reply_to.as_deref(), root["message_id"].as_str());
+    assert_eq!(saved["deliveries"][0]["status"], "delivered");
+    assert_eq!(saved["deliveries"][0]["target_peer"], "human");
+    let replay = post(&client, &url, &final_reply).await;
+    assert_eq!(replay["message_id"], saved["message_id"]);
+    assert_eq!(replay["deliveries"], saved["deliveries"]);
+
+    let subset = post(
+        &client,
+        &url,
+        &json!({
+            "from_peer":"human", "content":"Review in the subset.",
+            "channel_peers":["review-helper","review-lead"],
+            "targets":[route("review-lead","lead-session")]
+        }),
+    )
+    .await;
+    assert_ne!(subset["channel_id"], "main");
+    final_reply["parent_message_id"] = subset["message_id"].clone();
+    final_reply["channel_id"] = json!("main");
+    let rejected = client.post(&url).json(&final_reply).send().await.unwrap();
+    assert!(rejected.status().is_client_error());
+    final_reply.as_object_mut().unwrap().remove("channel_id");
+    final_reply["reply_to"] = root["message_id"].clone();
+    let conflicting = client.post(&url).json(&final_reply).send().await.unwrap();
+    assert!(conflicting.status().is_client_error());
+    final_reply.as_object_mut().unwrap().remove("reply_to");
+    let answer = post(&client, &url, &final_reply).await;
+    assert_eq!(answer["channel_id"], subset["channel_id"]);
+    assert_eq!(answer["request_id"], subset["message_id"]);
+    assert_ne!(answer["message_id"], saved["message_id"]);
+    assert_eq!(state.store.list_room_messages(&room, 5).unwrap().len(), 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn t17_http_proves_transfer_origin_and_stops_only_the_selected_branch() {
+    let (state, base, room, client, server) = review_room().await;
     let url = format!("{base}/rooms/{room}/messages");
     let main = post(
         &client,

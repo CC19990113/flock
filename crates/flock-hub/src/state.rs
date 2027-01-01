@@ -21,7 +21,8 @@ use bundled::isolated_test_sessiongraph;
 #[cfg(feature = "bundled-adapters")]
 pub use bundled::{default_installer_registry, new_sessiongraph_engine};
 use flock_core::{
-    ApplyResult, ChannelMessage, ChatMessage, CommandLogEntry, DEFAULT_IDLE_SLEEP_MINUTES, DispatchPreference, DoctorReport,
+    ApplyResult, ChannelMessage, ChatMessage, CommandLogEntry, DEFAULT_IDLE_SLEEP_MINUTES,
+    DeliveryRecord, DeliveryStatus, DispatchPreference, DoctorReport, SessionStrategy,
     FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, InboundMode,
     PeerEndpoint, PeerProfile, PeerStatusSummary, Result, RunState, SessionFilter,
     SessionGraphProgressPayload, SessionGraphSourceProgress, SessionGraphSyncRequest,
@@ -1370,7 +1371,7 @@ impl HubState {
         let rid = room_id.trim();
         let pid = peer_id.trim();
         let sid = session_id.trim();
-        if rid.is_empty() || pid.is_empty() || sid.is_empty() || sid.starts_with("__new__:") {
+        if rid.is_empty() || pid.is_empty() || sid.is_empty() || flock_core::is_new_session_key(sid) {
             return;
         }
         let mut map = self
@@ -1394,6 +1395,40 @@ impl HubState {
             .unwrap_or_else(|e| e.into_inner());
         map.get(&(room_id.trim().to_string(), peer_id.trim().to_string()))
             .cloned()
+    }
+
+    /// Bind only the original, already started reservation. CLI discovery,
+    /// WS creation and the final adapter outcome may arrive in any order.
+    pub(crate) fn bind_discovered_session(&self, claim: &DeliveryRecord, sid: &str) -> Result<()> {
+        let guard = self.lock_delivery_updates();
+        let Some(row) = self.store.get_delivery(&claim.id)? else {
+            return Ok(());
+        };
+        if &row != claim
+            || row.status != DeliveryStatus::Dispatched
+            || row.wait_reason.is_some()
+            || row.target_session.as_deref().is_some_and(|s| !flock_core::is_new_session_key(s))
+            || matches!(row.session_strategy, SessionStrategy::Existing { .. })
+            || !crate::queue::auto_session_is_available(
+                &self.store,
+                &self.active_room_peer_sessions,
+                &row.room_id,
+                &row.target_peer,
+                sid,
+            )
+        {
+            return Ok(());
+        }
+
+        // Binding alone never confirms delivery.
+        let mut next = row.clone();
+        next.target_session = Some(sid.to_owned());
+        if let Some(updated) = self.store.update_delivery_if_current(&row, &next, false)? {
+            self.record_active_room_peer_session(&row.room_id, &row.target_peer, sid);
+            drop(guard);
+            self.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+        }
+        Ok(())
     }
 
     pub fn broadcast_message_created(&self, message: ChatMessage) {

@@ -182,6 +182,32 @@ impl WsAdapterBus {
         self.pong_timeout
     }
 
+    /// WS-only dispatch has no runtime adapter to publish Busy. Serialize
+    /// with the matching completion, cancellation and failed-request frames
+    /// so an early terminal event always wins over a late injection ACK.
+    pub(crate) fn mark_dsh_busy_if_pending(
+        &self,
+        state: &HubState,
+        peer: &str,
+        sid: &str,
+        request_id: &str,
+    ) -> Result<()> {
+        let turns = self.injected.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (peer.to_owned(), sid.to_owned());
+        if turns.get(&key).is_none_or(|t| t.request_id != request_id) {
+            return Ok(());
+        }
+        if let Some(mut session) = state.store.get_session(peer, sid)?
+            && session.run_state == RunState::Idle
+        {
+            session.run_state = RunState::Busy;
+            session.updated_at = now_unix_secs();
+            state.store.upsert_session(&session)?;
+            state.broadcast_ui(WsUiEvent::SessionUpdated(session));
+        }
+        Ok(())
+    }
+
     /// Registers a new adapter socket handle for `peer_id`.
     ///
     /// If an older connection for `peer_id` is replaced, all in-flight RPCs on the replaced

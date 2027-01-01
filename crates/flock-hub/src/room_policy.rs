@@ -415,7 +415,7 @@ pub async fn resolve_human_channel(
             if let Some(sid) = prior
                 .target_session
                 .as_deref()
-                .filter(|s| !s.starts_with("__new__:"))
+                .filter(|s| !s.trim().is_empty() && !flock_core::is_new_session_key(s))
             {
                 target.session_strategy = SessionStrategy::Existing {
                     session_id: sid.to_owned(),
@@ -479,7 +479,7 @@ pub async fn resolve_human_channel(
                 *session_id = session_id.trim().to_owned();
                 *fallback_to_new = false;
                 if session_id.is_empty()
-                    || session_id.starts_with("__new__:")
+                    || flock_core::is_new_session_key(session_id)
                     || !peer.permissions.allow_reuse_session
                 {
                     return Err(invalid(format!(

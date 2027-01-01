@@ -8,15 +8,21 @@ use flock_core::{
     now_unix_secs,
 };
 use flock_hub::{
-    HubState,
-    queue::{run_queue_tick, validate_and_enqueue},
+    HubState, build_router,
+    queue::{
+        ChannelSendRequest, run_queue_tick, validate_and_enqueue, validate_and_enqueue_channel,
+    },
 };
 use flock_store::FlockStore;
+use futures_util::StreamExt;
+use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use uuid::Uuid;
 
 const ROOM: &str = "joint-return";
 const AUTHOR: &str = "claude";
@@ -112,7 +118,11 @@ impl Hub {
 
     fn from_store(store: FlockStore) -> Self {
         let (tx, starts) = mpsc::unbounded_channel();
-        let mut state = HubState::new(store);
+        let mut state = HubState::with_tokens(
+            store,
+            Some(Uuid::new_v4().to_string()),
+            Some(Uuid::new_v4().to_string()),
+        );
         let cli = Arc::new(Cli(tx));
         Arc::get_mut(&mut state)
             .unwrap()
@@ -167,12 +177,24 @@ impl Hub {
         text: &str,
         parent: Option<&str>,
     ) -> DeliveryRecord {
+        self.send_as(SID, target, session_strategy, text, parent)
+            .await
+    }
+
+    async fn send_as(
+        &self,
+        session: &str,
+        target: &str,
+        session_strategy: SessionStrategy,
+        text: &str,
+        parent: Option<&str>,
+    ) -> DeliveryRecord {
         let human = target == AUTHOR;
         let req = SendMessageRequest {
             room_id: Some(ROOM.into()),
             room_title: None,
             from_peer: Some(if human { HUMAN } else { AUTHOR }.into()),
-            from_session: (!human).then(|| SID.into()),
+            from_session: (!human).then(|| session.into()),
             targets: vec![TargetRoute {
                 peer_id: target.into(),
                 session_strategy,
@@ -250,6 +272,124 @@ impl Hub {
         assert_eq!(d.target_peer, HUMAN);
         assert_eq!(d.status, DeliveryStatus::Delivered);
     }
+
+    async fn explicit_final(&self, parent: &str, content: &str) -> DeliveryRecord {
+        let mut req = ChannelSendRequest::from(SendMessageRequest {
+            room_id: Some(ROOM.into()),
+            room_title: None,
+            from_peer: Some(AUTHOR.into()),
+            from_session: Some(SID.into()),
+            targets: vec![TargetRoute {
+                peer_id: HUMAN.into(),
+                session_strategy: SessionStrategy::Auto,
+                model: None,
+            }],
+            content: content.into(),
+            reply_to: Some(parent.into()),
+            attachments: None,
+        });
+        req.purpose = Some("final".into());
+        let mut result = validate_and_enqueue_channel(&self.state, req)
+            .await
+            .unwrap();
+        assert_eq!(result.response.deliveries.len(), 1);
+        result.response.deliveries.remove(0)
+    }
+}
+
+type UiSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_message(ws: &mut UiSocket, kind: &str) -> Value {
+    timeout(LIMIT, async {
+        loop {
+            let event = ws.next().await.unwrap().unwrap();
+            if event.is_text() {
+                let frame: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+                if frame["type"] == kind {
+                    return frame["payload"].clone();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usage_once() {
+    let mut h = Hub::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router =
+        build_router(h.state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let token = h.state.admin_token.as_deref().unwrap();
+    let (mut socket, _) = connect_async(format!("ws://{addr}/ws/ui?token={token}"))
+        .await
+        .unwrap();
+    next_message(&mut socket, "snapshot").await;
+    for (name, body, first) in [
+        ("promote", FINAL, false),
+        ("different", "updated", false),
+        ("usage", FINAL, true),
+    ] {
+        let d = h.send(AUTHOR, existing(SID), name, None).await;
+        assert_eq!(
+            next_message(&mut socket, "message_created").await["id"],
+            d.message_id
+        );
+        let turn = h.start(&d).await;
+        let tool = if first {
+            let tool = h.explicit_final(&d.message_id, body).await;
+            let frame = next_message(&mut socket, "message_created").await;
+            assert_eq!(frame["purpose"], "final");
+            assert_eq!(frame["id"], tool.message_id);
+            assert!(frame["token_usage"].is_null());
+            Some(tool)
+        } else {
+            None
+        };
+        let native = h.finish(&d, turn, SID).await;
+        let frame = next_message(&mut socket, "message_created").await;
+        assert_eq!(frame["id"], native.id);
+        assert_eq!(frame["channel_id"], "main");
+        assert_eq!(frame["turn_id"], d.id);
+        assert_eq!(frame["request_id"], d.message_id);
+        assert_eq!(frame["token_usage"]["total_tokens"], 13);
+        assert_eq!(frame["purpose"], if first { "final" } else { "answer" });
+        let tool = match tool {
+            Some(tool) => tool,
+            None => {
+                let tool = h.explicit_final(&d.message_id, body).await;
+                let amended = next_message(&mut socket, "message_created").await;
+                assert_eq!(amended["id"], native.id);
+                assert_eq!(amended["token_usage"]["total_tokens"], 13);
+                assert_eq!(
+                    amended["purpose"],
+                    if body == FINAL { "final" } else { "message" }
+                );
+                if body != FINAL {
+                    let final_frame = next_message(&mut socket, "message_created").await;
+                    assert_eq!(final_frame["id"], tool.message_id);
+                    assert_eq!(final_frame["purpose"], "final");
+                    assert_eq!(final_frame["content"], body);
+                }
+                tool
+            }
+        };
+        assert_eq!(tool.message_id == native.id, body == FINAL);
+        h.assert_human_receipt(&tool);
+        assert_eq!(h.explicit_final(&d.message_id, body).await, tool);
+    }
+    // A fourth message is a deterministic fence for any redundant broadcasts.
+    let fence = h.send(AUTHOR, existing(SID), "fence", None).await;
+    assert_eq!(
+        next_message(&mut socket, "message_created").await["id"],
+        fence.message_id
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -367,6 +507,61 @@ async fn t10_native_first_late_explicit_returns_the_same_result() {
     assert_eq!(explicit.message_id, native.id);
     assert_eq!(h.final_for(&d.message_id, SID), native);
     h.assert_human_receipt(&explicit);
+}
+
+#[tokio::test]
+async fn t10_new_session_known_only_at_completion_matches_tool_in_both_orders() {
+    for explicit_first in [false, true] {
+        let mut h = Hub::new();
+        let dir = tempfile::tempdir().unwrap();
+        let d = h
+            .send(
+                AUTHOR,
+                SessionStrategy::New {
+                    title: None,
+                    cwd: Some(dir.path().to_str().unwrap().into()),
+                },
+                "inspect",
+                None,
+            )
+            .await;
+        let turn = h.start(&d).await;
+        assert!(turn.input.is_new_session);
+        let tool = if explicit_first {
+            Some(
+                h.send_as(
+                    "fresh",
+                    HUMAN,
+                    SessionStrategy::Auto,
+                    FINAL,
+                    Some(&d.message_id),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let native = h.finish(&d, turn, "fresh").await;
+        let tool = match tool {
+            Some(row) => row,
+            None => {
+                h.send_as(
+                    "fresh",
+                    HUMAN,
+                    SessionStrategy::Auto,
+                    FINAL,
+                    Some(&d.message_id),
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            tool.message_id, native.id,
+            "explicit_first={explicit_first}"
+        );
+        assert_eq!(h.final_for(&d.message_id, "fresh").id, native.id);
+        h.assert_human_receipt(&tool);
+    }
 }
 
 #[tokio::test]

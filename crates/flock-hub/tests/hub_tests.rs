@@ -37,6 +37,23 @@ async fn start_test_hub() -> (String, Arc<HubState>, tempfile::TempDir) {
     (format!("127.0.0.1:{addr}", addr = addr.port()), state, dir)
 }
 
+fn register_test_session(state: &HubState, peer: &str, session: &str) {
+    state
+        .store
+        .upsert_session(&SessionRef {
+            peer_id: peer.into(),
+            session_id: session.into(),
+            title: None,
+            workspace_path: None,
+            run_state: RunState::Idle,
+            updated_at: now_unix_secs(),
+            summary: None,
+            stalled: false,
+            busy_since: None,
+        })
+        .unwrap();
+}
+
 async fn connect_mock_adapter(
     base_ws: &str,
 ) -> (
@@ -92,7 +109,7 @@ async fn connect_mock_adapter(
 }
 
 #[tokio::test]
-async fn test_busy_aware_3_msgs_debounce_reset_and_single_batch() {
+async fn test_busy_aware_3_msgs_debounce_reset_and_distinct_turns() {
     let (addr, state, _dir) = start_test_hub().await;
     let http = reqwest::Client::new();
     let ws_url = format!("ws://{addr}/ws/adapter/dsh");
@@ -227,21 +244,55 @@ async fn test_busy_aware_3_msgs_debounce_reset_and_single_batch() {
         "debounce must have reset to full 2s"
     );
 
-    // Wait remaining ~1.3s for single batched delivery
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    let calls = injected.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1, "must dispatch ONE single batched prompt");
-    let prompt_text = calls[0].1["text"].as_str().unwrap();
-    assert!(prompt_text.contains("batch-part-1"));
-    assert!(prompt_text.contains("batch-part-2"));
-    assert!(prompt_text.contains("batch-part-3"));
-
-    for id in &delivery_ids {
-        assert_eq!(
-            state.store.get_delivery(id).unwrap().unwrap().status,
-            DeliveryStatus::Delivered
-        );
+    // Each independent request owns a turn and a result, even when all
+    // three crossed the same debounce deadline on one DSH session.
+    for (index, id) in delivery_ids.iter().enumerate() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let d = state.store.get_delivery(id).unwrap().unwrap();
+            if d.status == DeliveryStatus::Delivered {
+                assert_eq!(d.attempts, 1, "a busy sibling must not spend this turn's attempts");
+                let calls = injected.lock().unwrap();
+                assert_eq!(calls.len(), index + 1, "only one turn may be active");
+                let params = &calls[index].1;
+                assert_eq!(params["session_id"], "sess-1");
+                assert_eq!(params["message_id"], d.message_id);
+                assert_eq!(params["channel_id"], "main");
+                let prompt = params["text"].as_str().unwrap();
+                assert!(prompt.contains(&format!("batch-part-{}", index + 1)));
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "delivery stalled: {d:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ws_tx
+            .send(WsAdapterMessage::TurnCompleted {
+                peer_id: "dsh".into(),
+                session_id: "sess-1".into(),
+                room_id: room_id.clone(),
+                content: format!("finished part {}", index + 1),
+            })
+            .await
+            .unwrap();
     }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let history = state
+            .store
+            .list_room_messages(room_id.as_deref().unwrap(), 10)
+            .unwrap();
+        if history.len() == 6 {
+            for (index, reply) in history[3..].iter().enumerate() {
+                assert_eq!(reply.from_peer, "dsh");
+                assert_eq!(reply.reply_to.as_ref(), Some(&history[index].id));
+                assert_eq!(reply.content, format!("finished part {}", index + 1));
+            }
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "missing replies: {history:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(injected.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -362,6 +413,10 @@ async fn test_hop_limit_permissions_and_echo_guard() {
         .await
         .unwrap();
 
+    state
+        .store
+        .add_room_members("hop-room", &["dsh".into()])
+        .unwrap();
     // Hop 1: antigravity -> dsh (ok)
     let r1: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
@@ -885,7 +940,10 @@ async fn test_antigravity_register_env_wait_inbox_and_zero_interference_ls() {
 
     let wait_res = wait_handle.await.unwrap();
     assert_eq!(wait_res["timed_out"], false);
-    assert_eq!(wait_res["messages"][0]["content"], "reply from dsh");
+    assert_eq!(
+        wait_res["messages"][0]["content"],
+        "[Flock room=agy-room channel_id=main label=\"Main\"]\nreply from dsh"
+    );
 
     // Test CreateConversation (New strategy) omits "model"
     http.post(format!("http://{addr}/api/v1/messages"))
@@ -966,22 +1024,30 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
 
     let http = reqwest::Client::new();
 
-    // Start wait-inbox on conv-origin
-    let wait_http = http.clone();
-    let wait_url = format!(
-        "http://{addr}/api/v1/adapters/antigravity/wait-inbox?session=conv-origin&timeout_secs=5"
-    );
-    let wait_handle = tokio::spawn(async move {
-        wait_http
-            .get(&wait_url)
-            .send()
-            .await
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap()
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    #[cfg(feature = "bundled-adapters")]
+    let wait_handle = {
+        // Start the native listener on conv-origin before routing any reply.
+        let wait_http = http.clone();
+        let wait_url = format!(
+            "http://{addr}/api/v1/adapters/antigravity/wait-inbox?session=conv-origin&timeout_secs=5"
+        );
+        let wait_handle = tokio::spawn(async move {
+            wait_http
+                .get(&wait_url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !state.antigravity_adapter().inbox().has_waiter("conv-origin").await {
+            assert!(tokio::time::Instant::now() < deadline, "missing native listener");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        wait_handle
+    };
 
     // conv-origin initiates message to dsh in room-affinity-1
     let init_resp: SendMessageResponse = http
@@ -1011,9 +1077,41 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
         .unwrap();
     assert_eq!(init_resp.room_id, "room-affinity-1");
 
+    // A minimal Hub has no native Antigravity worker. Its room listener must
+    // still receive the reply for conv-origin, with the same Auto affinity.
+    #[cfg(not(feature = "bundled-adapters"))]
+    let wait_handle = {
+        let wait_http = http.clone();
+        let wait_url = format!(
+            "http://{addr}/api/v1/rooms/room-affinity-1/wait?session_id=conv-origin&after_message_id={}&timeout_secs=5",
+            init_resp.message_id
+        );
+        let wait_handle = tokio::spawn(async move {
+            wait_http
+                .get(wait_url)
+                .header("x-flock-peer", "antigravity")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !state.hub_inbox().has_room_waiter("room-affinity-1") {
+            assert!(tokio::time::Instant::now() < deadline, "missing room listener");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        wait_handle
+    };
+
     // DSH replies to antigravity using SessionStrategy::Auto (without specifying session_id)
+    register_test_session(&state, "dsh", "dsh-sess-1");
     let reply_resp: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".to_string()),
             from_session: Some("dsh-sess-1".to_string()),
@@ -1043,6 +1141,12 @@ async fn test_room_affinity_routes_reply_to_origin_waiter() {
 
     let wait_res = wait_handle.await.unwrap();
     assert_eq!(wait_res["timed_out"], false);
+    #[cfg(feature = "bundled-adapters")]
+    assert_eq!(
+        wait_res["messages"][0]["content"],
+        "[Flock room=room-affinity-1 channel_id=main label=\"Main\"]\npong back to origin"
+    );
+    #[cfg(not(feature = "bundled-adapters"))]
     assert_eq!(wait_res["messages"][0]["content"], "pong back to origin");
 }
 
@@ -2648,6 +2752,10 @@ async fn test_peer_can_reply_directly_to_human_in_room() {
     let http = reqwest::Client::new();
 
     let room = state.store.ensure_room(Some("room-human-reply"), None).unwrap();
+    state
+        .store
+        .add_room_members(&room.id, &["antigravity".into()])
+        .unwrap();
     let human_msg = flock_core::ChatMessage {
         id: "msg-human-1".to_string(),
         room_id: room.id.clone(),
@@ -2663,8 +2771,10 @@ async fn test_peer_can_reply_directly_to_human_in_room() {
     state.store.insert_message(&human_msg).unwrap();
 
     // Peer replies directly to "human" -> stored in room and marked Delivered immediately
+    register_test_session(&state, "antigravity", "conv-123");
     let reply_resp: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".to_string()),
             from_session: Some("conv-123".to_string()),
@@ -2791,8 +2901,10 @@ async fn test_ai_specified_room_title_on_create_and_placeholder_rename() {
     let http = reqwest::Client::new();
 
     // 1. AI specifies room_title when creating a new room
+    register_test_session(&state, "antigravity", "conv-1");
     let resp: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".to_string()),
             from_session: Some("conv-1".to_string()),
@@ -2822,8 +2934,13 @@ async fn test_ai_specified_room_title_on_create_and_placeholder_rename() {
         .store
         .ensure_room(Some("room-placeholder-1"), None)
         .unwrap();
+    state
+        .store
+        .add_room_members("room-placeholder-1", &["antigravity".into()])
+        .unwrap();
     let _resp2: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".to_string()),
             from_session: Some("conv-1".to_string()),
@@ -3780,8 +3897,10 @@ async fn test_antigravity_hook_lifecycle_session_list_and_stop_continue() {
     assert_eq!(sess_busy["run_state"], "busy");
 
     // 3. Send a message while Busy -> stays pending (Busy-Aware Idle Delivery)
+    register_test_session(&state, "dsh", "dsh-sess-1");
     let send_resp: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".to_string()),
             from_session: Some("dsh-sess-1".to_string()),
@@ -3802,6 +3921,8 @@ async fn test_antigravity_hook_lifecycle_session_list_and_stop_continue() {
         })
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap()
         .json()
         .await
@@ -4020,8 +4141,10 @@ async fn test_mcp_flock_wait_inbox_wakes_and_returns_formatted_payload() {
     );
 
     // Send a Flock message targeting conv-mcp-wait-1
+    register_test_session(&state, "dsh", "dsh-thread-9");
     let sent: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".to_string()),
             from_session: Some("dsh-thread-9".to_string()),
@@ -4058,7 +4181,10 @@ async fn test_mcp_flock_wait_inbox_wakes_and_returns_formatted_payload() {
     assert_eq!(msgs[0]["message_id"], sent.message_id);
     assert_eq!(msgs[0]["from_peer"], "dsh");
     assert_eq!(msgs[0]["from_session"], "dsh-thread-9");
-    assert_eq!(msgs[0]["content"], "Wake up via MCP flock_wait_inbox!");
+    assert_eq!(
+        msgs[0]["content"],
+        "[Flock room=room-mcp-wake channel_id=main label=\"Main\"]\nWake up via MCP flock_wait_inbox!"
+    );
 }
 
 #[tokio::test]
@@ -4350,6 +4476,69 @@ async fn test_stop_hook_bridge_skips_when_waiter_active_and_respects_permissions
     let del_noreuse = state.store.get_delivery("del-noreuse-1").unwrap().unwrap();
     assert_eq!(del_noreuse.status, DeliveryStatus::WaitingIdle);
     assert_eq!(del_noreuse.attempts, 0);
+
+    // A transcript has a single reply owner. An invocation may take exactly
+    // one request from the bound session, never a removed member's request.
+    agy.permissions.allow_reuse_session = true;
+    state.store.upsert_peer(&agy).unwrap();
+    let sid = "conv-single-owner";
+    for (room, msg, delivery) in [
+        ("room-removed", "msg-removed", "del-removed"),
+        ("room-hook", "msg-first", "del-first"),
+        ("room-hook", "msg-second", "del-second"),
+    ] {
+        seed_pending(
+            room,
+            msg,
+            delivery,
+            Some(sid),
+            SessionStrategy::Existing {
+                session_id: sid.into(),
+                fallback_to_new: false,
+            },
+        );
+    }
+    state.store.set_room_members("room-removed", &["dsh".into()]).unwrap();
+    let pre_invocation = || {
+        http.post(&hook_url).json(&json!({
+            "event": "PreInvocation",
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": sid,
+                "invocationNum": 0
+            }
+        }))
+    };
+    state.store.set_room_paused("room-hook", true).unwrap();
+    let paused: Value = pre_invocation().send().await.unwrap().json().await.unwrap();
+    assert_eq!(paused, json!({}));
+    state.store.set_room_paused("room-hook", false).unwrap();
+    let pre: Value = pre_invocation().send().await.unwrap().json().await.unwrap();
+    let prompt = pre["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert_ne!(prompt.contains("payload-msg-first"), prompt.contains("payload-msg-second"));
+    let (taken, pending) = if prompt.contains("payload-msg-first") {
+        ("del-first", "del-second")
+    } else {
+        ("del-second", "del-first")
+    };
+    let receipt = state.store.get_delivery(taken).unwrap().unwrap();
+    assert_eq!((receipt.status, receipt.attempts), (DeliveryStatus::Delivered, 1));
+    let other = state.store.get_delivery(pending).unwrap().unwrap();
+    assert!(other.status.is_pending());
+    assert_eq!(other.attempts, 0);
+    assert!(other.delivered_at.is_none());
+    let next: Value = http.post(&hook_url).json(&json!({
+        "event": "Stop",
+        "payload": {"hookEventName": "Stop", "conversationId": sid, "continuationActive": false}
+    })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(next["decision"], "continue");
+    assert!(next.to_string().contains(&format!("payload-{}", other.message_id)));
+    let second = state.store.get_delivery(pending).unwrap().unwrap();
+    assert_eq!((second.status, second.attempts), (DeliveryStatus::Delivered, 1));
+    assert_eq!(state.store.get_delivery(taken).unwrap().unwrap(), receipt);
+    let foreign = state.store.get_delivery("del-removed").unwrap().unwrap();
+    assert_eq!(foreign.attempts, 0);
+    assert!(foreign.delivered_at.is_none());
 }
 
 #[tokio::test]
@@ -6069,8 +6258,10 @@ async fn test_mcp_flock_wait_inbox_room_long_poll_and_fast_reply_no_race() {
 
     // 2. codebuddy_cn sends outbound message into a room (targeting dsh)
     let room_id = "room-universal-wait-1";
+    register_test_session(&state, "codebuddy_cn", "cbcn-gui-1");
     let sent1: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "codebuddy_cn")
         .json(&SendMessageRequest {
             from_peer: Some("codebuddy_cn".to_string()),
             from_session: Some("cbcn-gui-1".to_string()),
@@ -6092,6 +6283,10 @@ async fn test_mcp_flock_wait_inbox_room_long_poll_and_fast_reply_no_race() {
         .await
         .unwrap();
 
+    state
+        .store
+        .add_room_members(room_id, &["claude".into()])
+        .unwrap();
     // 3. Fast-reply race: DSH replies BEFORE codebuddy_cn calls flock_wait_inbox!
     let fast_reply_id = "msg-dsh-fast-reply-1";
     state
@@ -6263,8 +6458,10 @@ async fn test_pull_inbox_peer_delivery_skips_failing_cli_and_wakes_waiter() {
 
     // Connect codebuddy_cn MCP and wait on room_id after its outbound post
     let room_id = "room-pull-inbox-1";
+    register_test_session(&state, "codebuddy_cn", "cbcn-gui-session");
     let sent_out: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "codebuddy_cn")
         .json(&SendMessageRequest {
             from_peer: Some("codebuddy_cn".to_string()),
             from_session: Some("cbcn-gui-session".to_string()),
@@ -6286,9 +6483,11 @@ async fn test_pull_inbox_peer_delivery_skips_failing_cli_and_wakes_waiter() {
         .await
         .unwrap();
 
-    // Now DSH replies to codebuddy_cn -> must mark Delivered immediately via PullInbox (zero failed CLI retries)
+    // The reply remains queued until the matching GUI session reads it.
+    register_test_session(&state, "dsh", "dsh-1");
     let reply_res: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".to_string()),
             from_session: Some("dsh-1".to_string()),
@@ -6312,18 +6511,19 @@ async fn test_pull_inbox_peer_delivery_skips_failing_cli_and_wakes_waiter() {
 
     assert_eq!(reply_res.deliveries.len(), 1);
     assert_eq!(reply_res.deliveries[0].target_peer, "codebuddy_cn");
-    assert_eq!(
-        reply_res.deliveries[0].status,
-        DeliveryStatus::Delivered,
-        "Pull-Inbox target must be marked Delivered immediately without failing CLI spawn"
-    );
+    let pending = &reply_res.deliveries[0];
+    assert_eq!(pending.status, DeliveryStatus::Queued);
+    assert_eq!(pending.wait_reason.as_deref(), Some(flock_store::LOCAL_PULL_PENDING));
+    assert_eq!(pending.attempts, 0);
+    assert_eq!(pending.target_session.as_deref(), Some("cbcn-gui-session"));
 
     // Wait via /api/v1/rooms/:id/wait retrieves the Pull-Inbox reply cleanly
     let polled: Value = http
         .get(format!(
-            "http://{addr}/api/v1/rooms/{room_id}/wait?after_message_id={}&exclude_peer=codebuddy_cn&timeout_secs=3",
+            "http://{addr}/api/v1/rooms/{room_id}/wait?after_message_id={}&exclude_peer=codebuddy_cn&session_id=cbcn-gui-session&timeout_secs=3",
             sent_out.message_id
         ))
+        .header("x-flock-peer", "codebuddy_cn")
         .send()
         .await
         .unwrap()
@@ -6335,6 +6535,8 @@ async fn test_pull_inbox_peer_delivery_skips_failing_cli_and_wakes_waiter() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0]["message_id"], reply_res.message_id);
     assert_eq!(msgs[0]["content"], "Answer ready in Pull-Inbox!");
+    assert_eq!(msgs[0]["claimed_now"], true);
+    assert_eq!(msgs[0]["deliveries"][0]["status"], "delivered");
 
     // Wait briefly and ensure queue worker did not turn it into Failed
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -6359,6 +6561,7 @@ async fn hub_resolves_peer_aliases_across_http_and_queue_and_rejects_conflicts()
 
     // Update codebuddy_cn with aliases ["cbcn", "buddy"]
     let mut cbcn = state.store.get_peer("codebuddy_cn").unwrap().unwrap();
+    cbcn.permissions.dispatch_preference = flock_core::DispatchPreference::AppOnly;
     cbcn.aliases = vec![" @CBCN ".to_string(), "buddy".to_string()];
     let update_resp = client
         .put(format!("http://{addr}/api/v1/peers/codebuddy_cn"))
@@ -6409,7 +6612,16 @@ async fn hub_resolves_peer_aliases_across_http_and_queue_and_rejects_conflicts()
         .unwrap();
     assert_eq!(send_res.deliveries.len(), 1);
     assert_eq!(send_res.deliveries[0].target_peer, "codebuddy_cn");
-    assert_eq!(send_res.deliveries[0].status, DeliveryStatus::Delivered);
+    let pending = &send_res.deliveries[0];
+    assert_eq!(pending.status, DeliveryStatus::Queued);
+    assert_eq!(pending.wait_reason.as_deref(), Some(flock_store::LOCAL_PULL_PENDING));
+    let pulled = state.hub_inbox().wait_peer_inbox("codebuddy_cn", 2).await;
+    assert!(!pulled.timed_out);
+    assert_eq!(pulled.messages.len(), 1);
+    assert_eq!(pulled.messages[0].id, send_res.message_id);
+    let claimed = state.store.get_delivery(&pending.id).unwrap().unwrap();
+    assert_eq!(claimed.status, DeliveryStatus::Dispatched);
+    assert_eq!(claimed.wait_reason.as_deref(), Some(flock_store::LOCAL_PULL_TAKEN));
 
     // Reply using alias "buddy" as from_peer canonicalizes from_peer -> "codebuddy_cn"
     let reply_res: SendMessageResponse = client
@@ -6760,6 +6972,10 @@ async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() 
         .store
         .ensure_room(Some(room_id), Some("Dedupe Room"))
         .unwrap();
+    state
+        .store
+        .set_room_members(room_id, &["antigravity".into(), "dsh".into()])
+        .unwrap();
     let initial_q = flock_core::ChatMessage {
         id: "msg-dedupe-anchor-0".to_string(),
         room_id: room_id.to_string(),
@@ -6775,8 +6991,10 @@ async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() 
     state.store.insert_message(&initial_q).unwrap();
 
     // Send a message from DSH to this Antigravity session while Busy
+    register_test_session(&state, "dsh", "dsh-1");
     let sent: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".to_string()),
             from_session: Some("dsh-1".to_string()),
@@ -6797,6 +7015,8 @@ async fn test_mcp_wait_inbox_room_acks_delivery_and_prevents_stop_hook_replay() 
         })
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap()
         .json()
         .await
@@ -6926,8 +7146,10 @@ async fn test_mcp_wait_inbox_timeout_includes_status_snapshot() {
     };
     state.store.upsert_session(&dsh_sess).unwrap();
     let room_id = "room-snap-1";
+    register_test_session(&state, "antigravity", "conv-snap-1");
     let sent: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".to_string()),
             from_session: Some("conv-snap-1".to_string()),
@@ -7677,8 +7899,10 @@ async fn test_antigravity_existing_idle_app_only_session_woken_by_real_sidecar_e
     let http = reqwest::Client::new();
 
     // Step A: Enqueue Existing { fallback_to_new: false } BEFORE sidecar connects -> parks WaitingIdle
+    register_test_session(&state, "dsh", "dsh-e2e");
     let send1: SendMessageResponse = http
         .post(format!("{base}/api/v1/messages"))
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".to_string()),
             from_session: Some("dsh-e2e".to_string()),
@@ -7834,6 +8058,7 @@ await fetch(base + '/api/v1/adapters/antigravity/hook', {{
     // Step C: Dispatch a SECOND Existing { fallback_to_new: false } while sidecar is already live.
     let send2: SendMessageResponse = http
         .post(format!("{base}/api/v1/messages"))
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".to_string()),
             from_session: Some("dsh-e2e".to_string()),
@@ -7911,8 +8136,10 @@ async fn test_antigravity_pre_invocation_hook_bridge_delivers_waiting_idle_witho
     state.store.upsert_peer(&agy).unwrap();
 
     let http = reqwest::Client::new();
+    register_test_session(&state, "dsh", "dsh-pre");
     let send_resp: SendMessageResponse = http
         .post(format!("http://{addr}/api/v1/messages"))
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".to_string()),
             from_session: Some("dsh-pre".to_string()),
@@ -7932,6 +8159,8 @@ async fn test_antigravity_pre_invocation_hook_bridge_delivers_waiting_idle_witho
         })
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap()
         .json()
         .await

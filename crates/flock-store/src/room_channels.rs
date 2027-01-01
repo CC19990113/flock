@@ -289,6 +289,27 @@ impl FlockStore {
         op: Option<(&str, &str, &str)>,
         provenance: &super::room_requests::RequestOrigin<'_>,
     ) -> Result<(bool, ChatMessage, Vec<DeliveryRecord>, String)> {
+        self.publish_room_request_with_updates(
+            msg, channel_id, key, display_label, local_node, deliveries, op, provenance,
+            &mut Vec::new(),
+        )
+    }
+
+    /// Use refreshed IDs only after a successful commit. They describe
+    /// existing messages whose purpose, attachments or usage changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_room_request_with_updates(
+        &self,
+        msg: &ChatMessage,
+        channel_id: Option<&str>,
+        key: Option<&RoomChannelKey>,
+        display_label: &str,
+        local_node: &str,
+        deliveries: &[DeliveryRecord],
+        op: Option<(&str, &str, &str)>,
+        provenance: &super::room_requests::RequestOrigin<'_>,
+        refreshed: &mut Vec<String>,
+    ) -> Result<(bool, ChatMessage, Vec<DeliveryRecord>, String)> {
         if msg.room_id.trim().is_empty()
             || (channel_id.is_none()
                 && (display_label.trim().is_empty() || msg.from_peer.trim().is_empty()))
@@ -358,6 +379,7 @@ impl FlockStore {
                 None,
                 Some(back),
                 provenance.purpose,
+                refreshed,
             )?
         {
             let rows = Self::deliveries_for_message_on(&tx, &saved.id)?;
@@ -387,7 +409,10 @@ impl FlockStore {
             ..*provenance
         };
         super::room_requests::record_request_on(&tx, msg, &resolved_channel_id, &rows, &provenance)?;
-        Self::record_return_on(&tx, msg, &rows)?;
+        Self::record_return_on(&tx, msg, &rows, false)?;
+        if provenance.purpose == Some("final") {
+            Self::supersede_transcripts_on(&tx, msg, refreshed)?;
+        }
         tx.commit().map_err(storage)?;
         Ok((true, msg.clone(), rows, resolved_channel_id))
     }

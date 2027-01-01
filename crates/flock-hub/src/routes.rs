@@ -1283,12 +1283,16 @@ pub async fn resume_room(
     if state.store.get_room(&id)?.is_none() {
         return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
     }
-    let _guard = state.lock_delivery_updates();
-    let deliveries = state.store.set_room_paused(&id, false)?;
-    for delivery in &deliveries {
-        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
-        crate::queue::notify_origin_delivery_status(&state, delivery);
-    }
+    let deliveries = {
+        let _guard = state.lock_delivery_updates();
+        let deliveries = state.store.set_room_paused(&id, false)?;
+        for delivery in &deliveries {
+            state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+            crate::queue::notify_origin_delivery_status(&state, delivery);
+        }
+        deliveries
+    };
+    state.hub_inbox.notify_resumed(&state, &deliveries).await;
     state.queue_notify.notify_one();
     Ok(Json(json!({ "room_id": id, "paused": false })))
 }
@@ -2082,13 +2086,18 @@ pub async fn control_pause(State(state): State<Arc<HubState>>) -> ApiResult<Valu
 }
 
 pub async fn control_resume(State(state): State<Arc<HubState>>) -> ApiResult<Value> {
-    let _guard = state.lock_delivery_updates();
-    for delivery in state.store.set_global_paused(false)? {
-        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery));
-    }
-    state.broadcast_ui(WsUiEvent::PauseChanged(flock_core::PauseChangedPayload {
-        paused: false,
-    }));
+    let deliveries = {
+        let _guard = state.lock_delivery_updates();
+        let deliveries = state.store.set_global_paused(false)?;
+        for delivery in &deliveries {
+            state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        }
+        state.broadcast_ui(WsUiEvent::PauseChanged(flock_core::PauseChangedPayload {
+            paused: false,
+        }));
+        deliveries
+    };
+    state.hub_inbox.notify_resumed(&state, &deliveries).await;
     state.queue_notify.notify_one();
     Ok(Json(json!({ "paused": false })))
 }

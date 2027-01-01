@@ -595,6 +595,32 @@ async fn t03_anonymous_room_and_pull_observers_cannot_suppress_bound_worker() {
 }
 
 #[tokio::test]
+async fn t03_unacknowledged_observation_does_not_reserve_a_new_attempt() {
+    let h = Hub::new();
+    let inbox = h.state.hub_inbox();
+    let mut room =
+        Box::pin(inbox.wait_room_messages(&h.state.store, ROOM, Some(PEER), Some("S2"), None, 30));
+    assert!(poll!(&mut room).is_pending());
+    let d = h.work("ack lost before pause and resume").await;
+    let mut page = room.await.unwrap();
+    assert_eq!(page.messages[0].id, d.message_id);
+    h.tick().await;
+    assert_eq!(h.row(&d), d);
+    h.pause(true).await;
+    h.pause(false).await;
+    let resumed = h.row(&d);
+    assert!(resumed.updated_at > d.updated_at);
+    assert_eq!(resumed.status, DeliveryStatus::Queued);
+    page.acknowledge(&h.state, "main", Some("S2")).await;
+    assert_eq!(h.row(&d), resumed);
+    assert_eq!(page.formatted(&h.state.store)[0]["action_required"], false);
+    h.tick().await;
+    h.drain_tasks().await;
+    assert_eq!(h.row(&d).status, DeliveryStatus::Delivered);
+    assert_eq!(h.starts(&d), 1);
+}
+
+#[tokio::test]
 async fn rc03_self_echo_has_no_message_or_delivery() {
     let h = Hub::new();
     let server = FlockMcpServer::new(h.state.clone());

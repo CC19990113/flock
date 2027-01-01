@@ -6977,7 +6977,7 @@ async fn handle_inbound_dispatch(
             let mut can_dispatch_now =
                 crate::queue::is_target_idle(state, &target_peer, &sk).await.unwrap_or(false);
             if !can_dispatch_now
-                && !sk.starts_with("__new__:")
+                && !flock_core::is_new_session_key(&sk)
                 && target_peer.permissions.allow_new_session
                 && matches!(
                     first.session_strategy,
@@ -7107,7 +7107,7 @@ fn inbound_goal_attempt(id: &str) -> u64 {
 }
 
 fn concrete_goal_session(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+    value.map(str::trim).filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s))
 }
 
 fn check_inbound_goal_target(
@@ -7964,8 +7964,8 @@ pub async fn forward_inbound_goal_report(
         return Ok(());
     }
     if let (Some(bound), Some(incoming)) = (
-        inbound.worker_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("__new__:")),
-        req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("__new__:")),
+        inbound.worker_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s)),
+        req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s)),
     ) && bound != incoming {
         return Err(FlockError::PermissionDenied("report session does not own this remote Goal task".into()));
     }
@@ -7981,14 +7981,14 @@ pub async fn forward_inbound_goal_report(
         .session_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+        .filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s))
         .map(str::to_string)
         .or_else(|| {
             inbound
                 .worker_session_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+                .filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s))
                 .map(str::to_string)
         });
     if let Some(ref sid) = effective_sid {

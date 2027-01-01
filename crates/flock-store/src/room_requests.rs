@@ -128,7 +128,7 @@ impl FlockStore {
         actor: &str,
         session: Option<&str>,
     ) -> Result<Option<String>> {
-        let Some(session) = session.filter(|s| !s.trim().is_empty() && !s.starts_with("__new__")) else {
+        let Some(session) = session.filter(|s| !s.trim().is_empty() && !flock_core::is_new_session_key(s)) else {
             return Ok(None);
         };
         let conn = self.lock_conn()?;
@@ -246,8 +246,10 @@ pub(crate) fn record_request_on(
     {
         return Err(FlockError::InvalidRequest("unknown or reserved message purpose".into()));
     }
-    if is_final && (human || (explicit.is_none() && msg.reply_to.is_none())) {
-        return Err(FlockError::InvalidRequest("final requires a source turn".into()));
+    // A final is a direct reply. The publication transaction validates that
+    // reply_to belongs to this channel before recording any return evidence.
+    if is_final && (human || msg.reply_to.is_none()) {
+        return Err(FlockError::InvalidRequest("final requires a same-channel reply_to".into()));
     }
     if explicit.is_some()
         && (human

@@ -1867,6 +1867,20 @@ impl FlockStore {
         return_delivery: Option<&DeliveryRecord>,
         decide: impl FnOnce(&HandoffSnapshot) -> (Vec<DeliveryRecord>, Option<ChatMessage>),
     ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
+        self.publish_handoff_reply_with_updates(
+            reply, started_at, local_node_id, return_delivery, &mut Vec::new(), decide,
+        )
+    }
+
+    pub fn publish_handoff_reply_with_updates(
+        &self,
+        reply: &ChatMessage,
+        started_at: i64,
+        local_node_id: &str,
+        return_delivery: Option<&DeliveryRecord>,
+        refreshed: &mut Vec<String>,
+        decide: impl FnOnce(&HandoffSnapshot) -> (Vec<DeliveryRecord>, Option<ChatMessage>),
+    ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1919,7 +1933,7 @@ impl FlockStore {
             deliveries.clear();
         }
         let same_result = Self::matching_return_on(
-            &tx, reply, &channel_id, Some(started_at), return_delivery, None,
+            &tx, reply, &channel_id, Some(started_at), return_delivery, None, refreshed,
         )?;
         if let Some(back) = return_delivery
             && same_result.is_none()
@@ -1946,7 +1960,7 @@ impl FlockStore {
                     ..Default::default()
                 },
             )?;
-            Self::record_return_on(&tx, reply, &deliveries)?;
+            Self::record_return_on(&tx, reply, &deliveries, true)?;
         }
         if let Some(msg) = &notice {
             Self::insert_checked_channel_message_on(&tx, msg, &channel_id)?;
@@ -3598,7 +3612,7 @@ impl FlockStore {
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             if let Some(Some(sid)) = parent_sid {
                 let trimmed = sid.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with("__new__:") {
+                if !trimmed.is_empty() && !flock_core::is_new_session_key(trimmed) {
                     return Ok(Some(trimmed.to_string()));
                 }
             }
@@ -3617,7 +3631,7 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         if let Some(sid) = msg_sid {
             let trimmed = sid.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("__new__:") {
+            if !trimmed.is_empty() && !flock_core::is_new_session_key(trimmed) {
                 return Ok(Some(trimmed.to_string()));
             }
         }
@@ -3639,7 +3653,7 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(del_sid
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.starts_with("__new__:")))
+            .filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s)))
     }
 
     /// Reverse-looks up the unique non-human, non-system peer associated with `session_id`.
@@ -3657,7 +3671,7 @@ impl FlockStore {
         room_id: Option<&str>,
     ) -> Result<Option<String>> {
         let sid = session_id.trim();
-        if sid.is_empty() || sid.starts_with("__new__:") {
+        if sid.is_empty() || flock_core::is_new_session_key(sid) {
             return Ok(None);
         }
 
@@ -4030,7 +4044,7 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
             continue;
         };
         let session_id = session_id.trim();
-        if peer_id == "human" || session_id.is_empty() || session_id.starts_with("__new__:") {
+        if peer_id == "human" || session_id.is_empty() || flock_core::is_new_session_key(session_id) {
             continue;
         }
         peer_sessions
