@@ -1194,8 +1194,12 @@ pub async fn stop_request(
             .store
             .stop_room_request_with_changes(&request_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown request '{request_id}'")))?;
-        for delivery in &changed {
+        // A stop is visible even when every target is already running or
+        // remote and no delivery can be marked as cancelled yet.
+        for delivery in &deliveries {
             state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        }
+        for delivery in &changed {
             crate::queue::notify_origin_delivery_status(&state, delivery);
         }
         deliveries
@@ -1488,10 +1492,17 @@ pub(crate) fn channel_send_payload(
 ) -> flock_core::Result<Value> {
     let mut payload = json!(sent);
     let response = &sent.response;
-    if let Some(request) = state.store.room_request(&response.room_id, &response.message_id)?
-        && let Value::Object(meta) = json!(request)
+    if let Some(Value::Object(meta)) = crate::inbox::room_request_views(
+        &state.store,
+        &response.room_id,
+        std::slice::from_ref(&response.message_id),
+    )?
+    .remove(&response.message_id)
     {
-        payload.as_object_mut().expect("send response is an object").extend(meta);
+        payload
+            .as_object_mut()
+            .expect("send response is an object")
+            .extend(meta);
     }
     Ok(payload)
 }
@@ -1669,10 +1680,11 @@ pub async fn retry_delivery(
     State(state): State<Arc<HubState>>,
 ) -> ApiResult<DeliveryRecord> {
     let _guard = state.lock_delivery_updates();
-    let updated = state
-        .store
-        .retry_delivery(&id)?
-        .ok_or_else(|| FlockError::NotFound(format!("unknown delivery '{id}'")))?;
+    let (delivery, retired) = state.store.retry_delivery_with_changes(&id)?;
+    let updated = delivery.ok_or_else(|| FlockError::NotFound(format!("unknown delivery '{id}'")))?;
+    for row in retired {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(row));
+    }
     state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
     state.queue_notify.notify_one();
     Ok(Json(updated))

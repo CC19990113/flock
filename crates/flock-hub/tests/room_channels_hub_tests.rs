@@ -1201,7 +1201,16 @@ async fn room_readers_see_all_channels_and_filters_precede_limit_over_mcp_and_ht
     .await;
     assert_eq!(http["messages"], after["messages"]);
     let mut stable = latest.clone();
-    for key in ["deliveries", "pending_for", "requires_action_for"] {
+    // Claiming advances the shared evidence revision. It cannot deliver
+    // the answer. All other fields still have to agree byte-for-byte.
+    assert_eq!(current["request_status"], "pending_answer");
+    assert_eq!(current["root_request_status_rev"], current["request_status_rev"]);
+    assert_eq!(latest["root_request_status_rev"], latest["request_status_rev"]);
+    assert!(current["request_status_rev"].as_u64().unwrap() > latest["request_status_rev"].as_u64().unwrap());
+    for key in [
+        "deliveries", "pending_for", "requires_action_for", "request_status_rev",
+        "root_request_status_rev",
+    ] {
         stable[key] = current[key].clone();
     }
     assert_eq!(current, &stable);

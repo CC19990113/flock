@@ -334,6 +334,147 @@ async fn t02_confirm_scoped_targets_revalidate_members_and_replay_once() {
 }
 
 #[tokio::test]
+async fn t06_request_outcomes_follow_delivery_events_history_and_reconnect() {
+    let h = Hub::new().await;
+    let url = format!("{}/ws/ui?token={ADMIN}", h.base.replace("http://", "ws://"));
+    let (mut socket, _) = connect_async(&url).await.unwrap();
+    timeout(LIMIT, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let sent = ok(h.post(
+        SEND,
+        &json!({
+            "op_id":"request-outcomes", "content":"independent reviews",
+            "reply_strategy":"all", "targets":["claude","codex"]
+        }),
+    ))
+    .await;
+    let id = sent["request_id"].as_str().unwrap();
+    let mut rows = h.state.store.list_deliveries_for_message(id).unwrap();
+    assert_eq!(rows.len(), 2);
+    let path = format!("{R}/messages?message_id={id}");
+    let initial = ok(h.get(&path)).await;
+    let question = &initial["messages"][0];
+    assert!(question["turn_id"].is_null());
+    assert_eq!(question["request_status"], "pending_answer");
+    assert_eq!(sent["request_status"], question["request_status"]);
+    assert_eq!(sent["request_status_rev"], question["request_status_rev"]);
+    let mut rev = question["request_status_rev"].as_u64().unwrap();
+    for (index, status, reason, expected) in [
+        (0, DeliveryStatus::Failed, None, "pending_answer"),
+        (
+            1,
+            DeliveryStatus::Dispatched,
+            Some(flock_store::DISPATCH_RESULT_UNKNOWN),
+            "unconfirmed",
+        ),
+        (1, DeliveryStatus::Failed, None, "failed"),
+        (1, DeliveryStatus::Queued, None, "pending_answer"),
+    ] {
+        let old = &rows[index];
+        let updated = if status == DeliveryStatus::Queued {
+            h.state.store.retry_delivery(&old.id).unwrap().unwrap()
+        } else {
+            let next = DeliveryRecord {
+                status,
+                attempts: 1,
+                wait_reason: reason.map(str::to_owned),
+                ..old.clone()
+            };
+            h.state
+                .store
+                .update_delivery_if_current(old, &next, false)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(updated.status, status);
+        rows[index] = updated.clone();
+        h.state
+            .broadcast_ui(flock_core::WsUiEvent::DeliveryUpdated(updated.clone()));
+        let live = timeout(LIMIT, async {
+            while let Some(Ok(frame)) = socket.next().await {
+                if !frame.is_text() {
+                    continue;
+                }
+                let e: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if e["type"] == "delivery_updated"
+                    && e["payload"]["id"] == updated.id
+                    && e["payload"]["updated_at"] == updated.updated_at
+                {
+                    return e["payload"].clone();
+                }
+            }
+            panic!("socket closed before delivery_updated");
+        })
+        .await
+        .unwrap();
+        let history = ok(h.get(&path)).await;
+        for row in [&live, &history["messages"][0]] {
+            assert_eq!(row["request_id"], id);
+            assert_eq!(row["request_status"], expected, "{row}");
+            assert_eq!(row["root_request_status"], expected);
+            assert_eq!(row["request_status_rev"], live["request_status_rev"]);
+            assert_eq!(row["request_status_rev"], row["root_request_status_rev"]);
+        }
+        let next_rev = live["request_status_rev"].as_u64().unwrap();
+        assert!(next_rev > rev);
+        rev = next_rev;
+    }
+    let (mut reconnect, _) = connect_async(&url).await.unwrap();
+    let frame = timeout(LIMIT, reconnect.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let snapshot: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    let targets: Vec<_> = snapshot["payload"]["deliveries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["message_id"] == id)
+        .collect();
+    assert_eq!(targets.len(), 2);
+    for target in targets {
+        assert_eq!(target["request_status"], "pending_answer");
+        assert_eq!(target["request_status_rev"], rev);
+    }
+    let running = DeliveryRecord {
+        status: DeliveryStatus::Dispatched,
+        attempts: 2,
+        ..rows[1].clone()
+    };
+    let running = h
+        .state
+        .store
+        .update_delivery_if_current(&rows[1], &running, true)
+        .unwrap()
+        .unwrap();
+    // Neither a running target nor a failed target can be cancelled. A
+    // second window must still receive the decision to stop the request.
+    let stop = ok(h.post(&format!("requests/{id}/stop"), &json!({}))).await;
+    assert_eq!(stop["stopped"], true);
+    let event = timeout(LIMIT, async {
+        while let Some(Ok(frame)) = reconnect.next().await {
+            if !frame.is_text() {
+                continue;
+            }
+            let e: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if e["type"] == "delivery_updated" && e["payload"]["id"] == running.id {
+                return e["payload"].clone();
+            }
+        }
+        panic!("socket closed before stop");
+    })
+    .await
+    .unwrap();
+    assert_eq!(event["status"], "dispatched");
+    assert_eq!(event["request_status"], "stopped");
+    assert!(event["request_status_rev"].as_u64().unwrap() > rev);
+}
+
+#[tokio::test]
 async fn t13_realtime_history_supplement_stop_and_independent_quote() {
     let h = Hub::new().await;
     let (mut socket, _) = connect_async(format!(
@@ -370,6 +511,7 @@ async fn t13_realtime_history_supplement_stop_and_independent_quote() {
     let history = ok(h.get("rooms/R/messages")).await;
     for message in [&live, &history["messages"][0]] {
         assert_eq!(message["request_id"], request, "{message}");
+        assert_eq!(message["request_status"], "pending_answer");
         assert_eq!(message["root_request_id"], request);
         assert_eq!(message["channel_id"], "main");
         assert_eq!(message["targets"], json!(["claude"]));
@@ -398,6 +540,9 @@ async fn t13_realtime_history_supplement_stop_and_independent_quote() {
     assert_eq!(history["messages"][0]["request_stopped"], true);
     assert_eq!(history["messages"][1]["request_stopped"], true);
     assert_eq!(history["messages"][2]["request_stopped"], false);
+    assert_eq!(history["messages"][0]["request_status"], "stopped");
+    assert_eq!(history["messages"][1]["request_status"], "stopped");
+    assert_eq!(history["messages"][2]["request_status"], "pending_answer");
 }
 
 #[tokio::test]

@@ -106,6 +106,7 @@ impl HandoffSource {
                  WHERE a.room_id=?1 AND q.return_message_id=?2 AND q.parent_turn_id=?3
                     AND a.purpose IN ('answer','final','handoff') AND d.target_peer=?4 AND d.target_session=?5
                     AND d.attempts>0 AND d.status IN (?6,?7) AND d.created_at<=?8
+                    AND NOT EXISTS (SELECT 1 FROM meta WHERE key='stop_request:' || q.message_id)
                  ORDER BY d.updated_at DESC, d.rowid DESC LIMIT 1",
                 params![
                     msg.room_id,

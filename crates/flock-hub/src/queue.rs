@@ -4377,10 +4377,10 @@ async fn handle_batch_failure(
         };
         let updated = state
             .store
-            .update_delivery_if_current(&current, &next, false);
+            .update_delivery_with_changes(&current, &next, false);
         // Stop may have won at the SQLite writer after the first read. Report
         // an actual runtime failure but never schedule the stopped retry.
-        let updated = if matches!(updated, Ok(None))
+        let updated = if matches!(updated, Ok((None, _)))
             && backoff.is_some()
             && state
                 .store
@@ -4391,11 +4391,14 @@ async fn handle_batch_failure(
             next.next_retry_at = None;
             state
                 .store
-                .update_delivery_if_current(&current, &next, false)
+                .update_delivery_with_changes(&current, &next, false)
         } else {
             updated
         };
-        if let Ok(Some(updated)) = updated {
+        if let Ok((Some(updated), retired)) = updated {
+            for row in retired {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(row));
+            }
             state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
             if updated.next_retry_at.is_some() {
                 scheduled_retry = true;

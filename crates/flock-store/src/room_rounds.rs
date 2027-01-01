@@ -262,7 +262,9 @@ pub(super) fn publication_round_on(
              FROM room_message_requests q JOIN room_rounds r ON r.round_id=q.round_id
              WHERE q.room_id=?1 AND q.root_request_id=?2 AND q.parent_turn_id=?3
                AND q.return_peer=?4 AND q.return_session IS ?5 AND r.coordinator_peer=?4
-               AND q.message_id=q.request_id LIMIT 2",
+               AND q.message_id=q.request_id
+               AND NOT EXISTS (SELECT 1 FROM meta WHERE key='stop_request:' || q.message_id)
+             LIMIT 2",
             )
             .map_err(storage)?;
         let rows = stmt

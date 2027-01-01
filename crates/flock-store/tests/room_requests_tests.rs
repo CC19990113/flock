@@ -617,3 +617,585 @@ fn t20_federated_additional_target_preserves_one_request_and_never_reopens_it() 
     );
     assert!(store.get_delivery("question-pi").unwrap().is_none());
 }
+
+fn outcome_revision(store: &FlockStore, id: &str, expected: &str) -> u64 {
+    let outcomes = store.room_request_outcomes("r", &[id]).unwrap();
+    assert_eq!(outcomes[id].status, expected, "request {id}");
+    outcomes[id].revision
+}
+
+fn receipt(msg: &ChatMessage, target: &str) -> DeliveryRecord {
+    let mut row = task(msg, target);
+    row.status = DeliveryStatus::Delivered;
+    row.attempts = 1;
+    row.delivered_at = Some(msg.created_at);
+    if target == "human" {
+        row.target_session = None;
+    }
+    row
+}
+
+fn set_attempt(store: &FlockStore, id: &str, status: DeliveryStatus, attempt: u32) {
+    let at = (status == DeliveryStatus::Delivered).then_some(43);
+    store
+        .update_delivery(id, status, None, Some(attempt), None, None, Some(at))
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn t10_outcome_needs_a_delivered_return_even_after_acceptance_and_progress() {
+    let store = FlockStore::open_in_memory().unwrap();
+    setup(&store);
+    set_attempt(&store, "root-claude", DeliveryStatus::Delivered, 1);
+    outcome_revision(&store, "root", "pending_answer");
+
+    let progress = message("progress", "claude", Some("root"));
+    publish(
+        &store,
+        &progress,
+        "main",
+        &[receipt(&progress, "human")],
+        RequestOrigin {
+            purpose: Some("progress"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    outcome_revision(&store, "root", "pending_answer");
+    let result = message("result", "claude", Some("root"));
+    let mut back = task(&result, "human");
+    back.target_session = None;
+    publish(
+        &store,
+        &result,
+        "main",
+        &[back],
+        RequestOrigin {
+            purpose: Some("final"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pending = outcome_revision(&store, "root", "pending_answer");
+    let queued = store.get_delivery("result-human").unwrap().unwrap();
+    let unknown = DeliveryRecord {
+        status: DeliveryStatus::Dispatched,
+        attempts: 1,
+        wait_reason: Some(flock_store::DISPATCH_RESULT_UNKNOWN.into()),
+        ..queued.clone()
+    };
+    store
+        .update_delivery_if_current(&queued, &unknown, true)
+        .unwrap()
+        .unwrap();
+    let unconfirmed = outcome_revision(&store, "root", "unconfirmed");
+    assert!(unconfirmed > pending);
+    set_attempt(&store, "result-human", DeliveryStatus::Failed, 1);
+    let failed = outcome_revision(&store, "root", "failed");
+    assert!(failed > unconfirmed);
+    store.retry_delivery("result-human").unwrap().unwrap();
+    let retry = outcome_revision(&store, "root", "pending_answer");
+    assert!(retry > failed);
+    set_attempt(&store, "result-human", DeliveryStatus::Delivered, 2);
+    assert!(outcome_revision(&store, "root", "delivered") > retry);
+
+    // Local Pull has no second ACK. An exact explicit return is still
+    // evidence when the source remains Dispatched/local_pull_taken.
+    let pull = message("pull", "human", None);
+    let mut pending = task(&pull, "codex");
+    pending.wait_reason = Some(flock_store::LOCAL_PULL_PENDING.into());
+    publish(&store, &pull, "main", &[pending], Default::default()).unwrap();
+    let row = store.pending_local_pull("codex").unwrap().pop().unwrap();
+    let taken = DeliveryRecord {
+        status: DeliveryStatus::Dispatched,
+        attempts: 1,
+        wait_reason: Some(flock_store::LOCAL_PULL_TAKEN.into()),
+        ..row.clone()
+    };
+    store
+        .update_delivery_if_current(&row, &taken, true)
+        .unwrap()
+        .unwrap();
+    outcome_revision(&store, "pull", "unconfirmed");
+    let result = message("pull-answer", "codex", Some("pull"));
+    publish(
+        &store,
+        &result,
+        "main",
+        &[receipt(&result, "human")],
+        Default::default(),
+    )
+    .unwrap();
+    outcome_revision(&store, "pull", "delivered");
+}
+
+#[test]
+fn t06_outcomes_count_each_target_once_and_include_authenticated_remote_returns() {
+    let store = FlockStore::open_in_memory().unwrap();
+    store.ensure_room(Some("r"), None).unwrap();
+    for id in ["partial", "failed"] {
+        let q = message(id, "human", None);
+        let mut first = task(&q, "west:pi");
+        first.attempts = 1;
+        first.status = if id == "partial" {
+            DeliveryStatus::RemoteWaiting
+        } else {
+            DeliveryStatus::Failed
+        };
+        let mut second = task(&q, "claude");
+        second.attempts = 1;
+        second.status = DeliveryStatus::Failed;
+        publish(&store, &q, "main", &[first, second], Default::default()).unwrap();
+        assert!(
+            store
+                .room_request("r", id)
+                .unwrap()
+                .unwrap()
+                .turn_id
+                .is_none()
+        );
+    }
+    // A v1 reply can arrive before the RPC provides a remote_delivery_id.
+    // Even two different posts by the same sender satisfy only one target.
+    for id in ["remote-answer", "remote-followup"] {
+        let answer = message(id, "west:pi", Some("partial"));
+        store
+            .publish_federated_reply(
+                &answer,
+                Some(("west", id)),
+                true,
+                false,
+                Some(receipt(&answer, "human")),
+            )
+            .unwrap();
+    }
+    let batch = store
+        .room_request_outcomes("r", &["partial", "failed"])
+        .unwrap();
+    assert_eq!(batch["partial"].status, "partial_success");
+    assert_eq!(batch["failed"].status, "failed");
+    // Even a valid federation link and a transport ACK cannot establish an
+    // authenticated return. A generic publication has no source attempt.
+    let unproven = message("unproven", "human", None);
+    let mut target = receipt(&unproven, "west:pi");
+    target.remote_status = Some(DeliveryStatus::Delivered);
+    publish(&store, &unproven, "main", &[target], Default::default()).unwrap();
+    let linked = message("linked", "west:pi", Some("unproven"));
+    store
+        .publish_federated_message(
+            Some(&linked),
+            Some(("west", "linked")),
+            &[receipt(&linked, "human")],
+            None,
+        )
+        .unwrap();
+    outcome_revision(&store, "unproven", "pending_answer");
+}
+
+#[test]
+fn t20_a_legacy_ack_without_session_needs_an_authenticated_return_receipt() {
+    let store = FlockStore::open_in_memory().unwrap();
+    store.ensure_room(Some("r"), None).unwrap();
+    for id in ["bare-ack", "ack-with-remote-id"] {
+        let q = message(id, "human", None);
+        let mut route = receipt(&q, "west:pi");
+        route.target_session = None;
+        if id == "ack-with-remote-id" {
+            route.remote_delivery_id = Some("remote-id".into());
+            route.remote_status = Some(DeliveryStatus::Delivered);
+        }
+        publish(&store, &q, "main", &[route.clone()], Default::default()).unwrap();
+        let before = outcome_revision(&store, id, "pending_answer");
+        let no_receipt = message(&format!("{id}-text"), "west:pi", Some(id));
+        let changed = store
+            .publish_federated_reply(&no_receipt, None, true, false, None)
+            .unwrap();
+        assert!(changed.is_empty());
+        assert_eq!(store.get_delivery(&route.id).unwrap(), Some(route.clone()));
+        outcome_revision(&store, id, "pending_answer");
+        let answer = message(&format!("{id}-answer"), "west:pi", Some(id));
+        let changed = store
+            .publish_federated_reply(
+                &answer,
+                Some(("west", &answer.id)),
+                true,
+                false,
+                Some(receipt(&answer, "human")),
+            )
+            .unwrap();
+        assert!(outcome_revision(&store, id, "delivered") > before);
+        assert_eq!(changed.len(), 2);
+        let updated = store.get_delivery(&route.id).unwrap().unwrap();
+        assert_eq!(updated, changed[1]);
+        assert_eq!(updated.target_session, answer.from_session);
+        assert!(updated.updated_at > route.updated_at);
+        route.target_session = answer.from_session;
+        route.updated_at = updated.updated_at;
+        assert_eq!(updated, route);
+    }
+}
+
+#[test]
+fn t20_a_late_v1_reply_cannot_satisfy_a_retried_turn_even_after_ack() {
+    let store = FlockStore::open_in_memory().unwrap();
+    store.ensure_room(Some("r"), None).unwrap();
+    let q = message("retry", "human", None);
+    let mut route = receipt(&q, "west:pi");
+    route.attempts = 2;
+    route.remote_delivery_id = Some("new-attempt".into());
+    route.remote_status = Some(DeliveryStatus::Delivered);
+    publish(&store, &q, "main", &[route.clone()], Default::default()).unwrap();
+    let before = outcome_revision(&store, "retry", "pending_answer");
+    let answer = message("late", "west:pi", Some("retry"));
+    let changed = store
+        .publish_federated_reply(
+            &answer,
+            Some(("west", "old-attempt-reply")),
+            true,
+            false,
+            Some(receipt(&answer, "human")),
+        )
+        .unwrap();
+    assert!(outcome_revision(&store, "retry", "unconfirmed") > before);
+    assert!(changed.is_empty());
+    assert_eq!(store.get_message("late").unwrap(), Some(answer));
+    let request = store.room_request("r", "late").unwrap().unwrap();
+    assert_eq!(request.purpose.as_deref(), Some("message"));
+    assert!(
+        store
+            .list_deliveries_for_message("late")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .reconcile_federated_reply("r", "late", "west:pi")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.get_delivery(&route.id).unwrap(), Some(route));
+    outcome_revision(&store, "retry", "unconfirmed");
+}
+
+#[test]
+fn t17_outcome_keeps_a_child_review_separate_from_the_coordinators_final() {
+    let store = FlockStore::open_in_memory().unwrap();
+    setup(&store);
+    channel(&store);
+    set_attempt(&store, "root-claude", DeliveryStatus::Delivered, 1);
+    ask(&store).unwrap();
+    set_attempt(&store, "ask-codex", DeliveryStatus::Delivered, 1);
+    let review = message("reviewed", "codex", Some("ask"));
+    let back = receipt(&review, "claude");
+    let (published, _, _) = store
+        .publish_handoff_reply_with_return(&review, 42, "local", Some(&back), |_| (vec![], None))
+        .unwrap();
+    assert!(published);
+    let before = store.room_request_outcomes("r", &["root", "ask"]).unwrap();
+    assert_eq!(before["ask"].status, "delivered");
+    assert_eq!(before["root"].status, "pending_summary");
+    let result = message("result", "claude", Some("root"));
+    publish(
+        &store,
+        &result,
+        "main",
+        &[receipt(&result, "human")],
+        RequestOrigin {
+            purpose: Some("final"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(outcome_revision(&store, "root", "delivered") > before["root"].revision);
+    outcome_revision(&store, "ask", "delivered");
+}
+
+#[test]
+fn t06_a_ready_review_does_not_stand_in_for_a_second_independent_target() {
+    let store = FlockStore::open_in_memory().unwrap();
+    store.ensure_room(Some("r"), None).unwrap();
+    channel(&store);
+    let root = message("root", "human", None);
+    publish(
+        &store,
+        &root,
+        "main",
+        &[receipt(&root, "claude"), receipt(&root, "pi")],
+        Default::default(),
+    )
+    .unwrap();
+    ask(&store).unwrap();
+    set_attempt(&store, "ask-codex", DeliveryStatus::Delivered, 1);
+    let review = message("review", "codex", Some("ask"));
+    let back = receipt(&review, "claude");
+    store
+        .publish_handoff_reply_with_return(&review, 42, "local", Some(&back), |_| (vec![], None))
+        .unwrap();
+    outcome_revision(&store, "root", "pending_answer");
+    for (peer, expected) in [("pi", "pending_summary"), ("claude", "delivered")] {
+        let answer = message(&format!("{peer}-answer"), peer, Some("root"));
+        publish(
+            &store,
+            &answer,
+            "main",
+            &[receipt(&answer, "human")],
+            RequestOrigin {
+                purpose: Some("final"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        outcome_revision(&store, "root", expected);
+    }
+}
+
+#[test]
+fn t17_an_earlier_review_cannot_advance_the_retried_request() {
+    let store = FlockStore::open_in_memory().unwrap();
+    setup(&store);
+    channel(&store);
+    set_attempt(&store, "root-claude", DeliveryStatus::Dispatched, 1);
+    ask(&store).unwrap();
+    set_attempt(&store, "ask-codex", DeliveryStatus::Delivered, 1);
+    set_attempt(&store, "root-claude", DeliveryStatus::Failed, 1);
+    store.retry_delivery("root-claude").unwrap().unwrap();
+    set_attempt(&store, "root-claude", DeliveryStatus::Dispatched, 2);
+    let review = message("late-review", "codex", Some("ask"));
+    let back = receipt(&review, "claude");
+    store
+        .publish_handoff_reply_with_return(&review, 42, "local", Some(&back), |_| (vec![], None))
+        .unwrap();
+    assert!(store.get_message("late-review").unwrap().is_some());
+    assert!(
+        store
+            .list_deliveries_for_message("late-review")
+            .unwrap()
+            .is_empty()
+    );
+    outcome_revision(&store, "ask", "stopped");
+    outcome_revision(&store, "root", "pending_answer");
+    assert_eq!(
+        store
+            .continuation_parent("r", "late-review", "claude", Some("claude-2"))
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn t09_retry_retires_only_its_previous_reviews_and_unstarted_returns() {
+    for manual in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlockStore::open(dir.path()).unwrap();
+        store.ensure_room(Some("r"), None).unwrap();
+        channel(&store);
+        let root = message("root", "human", None);
+        publish(
+            &store,
+            &root,
+            "main",
+            &[task(&root, "claude"), task(&root, "pi")],
+            Default::default(),
+        )
+        .unwrap();
+        set_attempt(&store, "root-claude", DeliveryStatus::Dispatched, 1);
+        set_attempt(&store, "root-pi", DeliveryStatus::Dispatched, 1);
+        ask(&store).unwrap();
+        let other = message("other", "pi", Some("root"));
+        publish(
+            &store,
+            &other,
+            "main",
+            &[task(&other, "codex")],
+            Default::default(),
+        )
+        .unwrap();
+        let quote = message("quote", "human", Some("root"));
+        publish(
+            &store,
+            &quote,
+            "main",
+            &[task(&quote, "claude")],
+            Default::default(),
+        )
+        .unwrap();
+        set_attempt(&store, "ask-codex", DeliveryStatus::Delivered, 1);
+        let result = message("review", "codex", Some("ask"));
+        let back = task(&result, "claude");
+        store
+            .publish_handoff_reply_with_return(&result, 42, "local", Some(&back), |_| {
+                (vec![], None)
+            })
+            .unwrap();
+        let reserved = DeliveryRecord {
+            status: DeliveryStatus::Dispatched,
+            wait_reason: Some(AWAITING_DISPATCH_START.into()),
+            ..back.clone()
+        };
+        let reserved = store
+            .update_delivery_if_current(&back, &reserved, true)
+            .unwrap()
+            .unwrap();
+        let previous = store.get_delivery("root-claude").unwrap().unwrap();
+        let next = DeliveryRecord {
+            status: DeliveryStatus::Queued,
+            ..previous.clone()
+        };
+        let (retry, retired) = if manual {
+            set_attempt(&store, "root-claude", DeliveryStatus::Failed, 1);
+            store.retry_delivery_with_changes("root-claude").unwrap()
+        } else {
+            store
+                .update_delivery_with_changes(&previous, &next, false)
+                .unwrap()
+        };
+        assert_eq!(retry.unwrap().status, DeliveryStatus::Queued);
+        assert!(
+            retired
+                .iter()
+                .any(|d| d.id == back.id && d.status == DeliveryStatus::Cancelled)
+        );
+        assert!(
+            store
+                .start_reserved_deliveries(&[reserved])
+                .unwrap()
+                .is_none()
+        );
+        drop(store);
+        let store = FlockStore::open(dir.path()).unwrap();
+        assert!(store.request_is_stopped("ask").unwrap());
+        assert!(!store.request_is_stopped("root").unwrap());
+        assert_eq!(
+            store.get_delivery(&back.id).unwrap().unwrap().status,
+            DeliveryStatus::Cancelled
+        );
+        for id in ["other-codex", "quote-claude"] {
+            assert_eq!(
+                store.get_delivery(id).unwrap().unwrap().status,
+                DeliveryStatus::Queued
+            );
+        }
+        assert_eq!(
+            store
+                .continuation_parent("r", "review", "claude", Some("claude-2"))
+                .unwrap(),
+            None
+        );
+        set_attempt(&store, "root-claude", DeliveryStatus::Dispatched, 2);
+        let new = message("new", "claude", Some("root"));
+        publish(
+            &store,
+            &new,
+            "main",
+            &[task(&new, "codex")],
+            Default::default(),
+        )
+        .unwrap();
+        assert!(
+            store
+                .update_delivery_with_changes(&previous, &next, false)
+                .unwrap()
+                .0
+                .is_none()
+        );
+        assert!(!store.request_is_stopped("new").unwrap());
+        outcome_revision(&store, "root", "pending_answer");
+    }
+}
+
+#[test]
+fn t05_outcome_rejects_an_old_attempt_and_a_provisional_session_mismatch() {
+    let store = FlockStore::open_in_memory().unwrap();
+    setup(&store);
+    set_attempt(&store, "root-claude", DeliveryStatus::Dispatched, 1);
+    let old = message("old", "claude", Some("root"));
+    publish(
+        &store,
+        &old,
+        "main",
+        &[receipt(&old, "human")],
+        Default::default(),
+    )
+    .unwrap();
+
+    // Attempt 1 has the right session. Attempt 2's tool speaks before
+    // discovery and reports a different session than the adapter binds.
+    let prior = store.get_delivery("root-claude").unwrap().unwrap();
+    let next = DeliveryRecord {
+        target_session: None,
+        attempts: 2,
+        ..prior.clone()
+    };
+    store
+        .update_delivery_if_current(&prior, &next, true)
+        .unwrap()
+        .unwrap();
+    let provisional = ChatMessage {
+        from_session: Some("wrong-session".into()),
+        ..message("provisional", "claude", Some("root"))
+    };
+    publish(
+        &store,
+        &provisional,
+        "main",
+        &[receipt(&provisional, "human")],
+        Default::default(),
+    )
+    .unwrap();
+    store
+        .update_delivery(
+            "root-claude",
+            DeliveryStatus::Delivered,
+            Some("claude-2"),
+            Some(2),
+            None,
+            None,
+            Some(Some(43)),
+        )
+        .unwrap()
+        .unwrap();
+    outcome_revision(&store, "root", "pending_answer");
+    let current = message("current", "claude", Some("root"));
+    publish(
+        &store,
+        &current,
+        "main",
+        &[receipt(&current, "human")],
+        Default::default(),
+    )
+    .unwrap();
+    outcome_revision(&store, "root", "delivered");
+}
+
+#[test]
+fn t09_outcome_revision_survives_retry_restart_stop_and_late_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    setup(&store);
+    set_attempt(&store, "root-claude", DeliveryStatus::Failed, 1);
+    let failed = outcome_revision(&store, "root", "failed");
+    store.retry_delivery("root-claude").unwrap().unwrap();
+    let retry = outcome_revision(&store, "root", "pending_answer");
+    assert!(retry > failed);
+    set_attempt(&store, "root-claude", DeliveryStatus::Dispatched, 2);
+    store.stop_room_request("root").unwrap().unwrap();
+    let stopped = outcome_revision(&store, "root", "stopped");
+    assert!(stopped > retry);
+    drop(store);
+
+    let store = FlockStore::open(dir.path()).unwrap();
+    assert_eq!(outcome_revision(&store, "root", "stopped"), stopped);
+    set_attempt(&store, "root-claude", DeliveryStatus::Delivered, 2);
+    let late = message("late", "claude", Some("root"));
+    publish(
+        &store,
+        &late,
+        "main",
+        &[receipt(&late, "human")],
+        Default::default(),
+    )
+    .unwrap();
+    assert!(store.get_message("late").unwrap().is_some());
+    assert!(outcome_revision(&store, "root", "stopped") >= stopped);
+}

@@ -253,15 +253,24 @@ async fn early_and_replayed_replies_only_confirm_the_persisted_source_turn() {
         ("prior", 1),
         ("unrelated", 1),
         ("retried", 2),
+        ("retried-ack", 2),
+        ("legacy-ack", 1),
         ("reserved", 0),
     ] {
-        let route: DeliveryRecord = serde_json::from_value(json!({
+        let mut route: DeliveryRecord = serde_json::from_value(json!({
             "id":id, "message_id":id, "room_id":"r", "from_peer":"human",
             "target_peer":"a:chatgpt","target_session":"C2","attempts":attempts,
             "session_strategy":{"kind":"existing","session_id":"C2"},
             "status":"dispatched","created_at":1,"updated_at":1
         }))
         .unwrap();
+        if id.ends_with("-ack") {
+            route.status = DeliveryStatus::Delivered;
+            route.delivered_at = Some(1);
+            if id == "legacy-ack" {
+                route.target_session = None;
+            }
+        }
         store
             .publish_federated_message(Some(&message("r", id, id)), None, &[route], None)
             .unwrap();
@@ -297,6 +306,37 @@ async fn early_and_replayed_replies_only_confirm_the_persisted_source_turn() {
     assert_eq!(route("first").status, DeliveryStatus::Delivered);
     assert!(store.find_room_links_by_local("r").unwrap().is_empty());
     link(&state, "r", &a);
+    for _ in 0..2 {
+        push(reply("ambiguous-ack", "retried-ack", Some("C2")))
+            .await
+            .unwrap();
+        push(reply("legacy-wrong", "legacy-ack", Some("C1")))
+            .await
+            .unwrap();
+    }
+    let outcomes = || {
+        store
+            .room_request_outcomes("r", &["retried-ack", "legacy-ack"])
+            .unwrap()
+    };
+    assert_eq!(outcomes()["retried-ack"].status, "unconfirmed");
+    assert_eq!(outcomes()["legacy-ack"].status, "pending_answer");
+    assert_eq!(route("legacy-ack").target_session, None);
+    for _ in 0..2 {
+        push(reply("legacy-right", "legacy-ack", Some("C2")))
+            .await
+            .unwrap();
+    }
+    assert_eq!(route("legacy-ack").target_session.as_deref(), Some("C2"));
+    assert_eq!(route("legacy-ack").remote_delivery_id, None);
+    assert_eq!(outcomes()["legacy-ack"].status, "delivered");
+    for (remote, count) in [("ambiguous-ack", 0), ("legacy-wrong", 0), ("legacy-right", 1)] {
+        let local = store
+            .federation_local_message_id("a", remote, "r")
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.list_deliveries_for_message(&local).unwrap().len(), count);
+    }
     for (id, parent, session) in [
         ("none", "early", None),
         ("wrong", "early", Some("C1")),
@@ -352,14 +392,14 @@ async fn early_and_replayed_replies_only_confirm_the_persisted_source_turn() {
         .publish_federated_message(Some(&persisted), Some(("a", "old")), &[], None)
         .unwrap();
     assert_eq!(route("prior").status, DeliveryStatus::Dispatched);
-    let count = store.list_room_messages("r", 20).unwrap().len();
+    let count = store.list_room_messages("r", 40).unwrap().len();
     push(reply("old", "unrelated", Some("C1"))).await.unwrap();
     let prior = route("prior");
     assert_eq!(prior.status, DeliveryStatus::Delivered);
     push(reply("old", "unrelated", Some("C2"))).await.unwrap();
     assert_eq!(route("prior"), prior);
     assert_eq!(route("unrelated").status, DeliveryStatus::Dispatched);
-    assert_eq!(store.list_room_messages("r", 20).unwrap().len(), count);
+    assert_eq!(store.list_room_messages("r", 40).unwrap().len(), count);
 }
 
 #[tokio::test]

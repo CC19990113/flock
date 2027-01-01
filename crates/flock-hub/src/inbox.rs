@@ -107,6 +107,47 @@ pub fn format_native_messages(
     })
 }
 
+/// Use the same persisted evidence for history, live messages, delivery
+/// updates and reconnect snapshots. Legacy rows have no inferred request.
+pub(crate) fn room_request_views(
+    store: &FlockStore,
+    room: &str,
+    ids: &[String],
+) -> Result<HashMap<String, Value>> {
+    let requests = store.room_requests_for_messages(room, ids)?;
+    if requests.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let owners: Vec<_> = requests
+        .values()
+        .flat_map(|r| [r.request_id.as_str(), r.root_request_id.as_str()])
+        .collect();
+    let outcomes = store
+        .room_request_outcomes(room, &owners)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not project request outcomes");
+            HashMap::new()
+        });
+    requests
+        .into_iter()
+        .map(|(id, request)| {
+            let mut view = serde_json::to_value(&request)?;
+            if let Some(current) = outcomes.get(&request.request_id) {
+                view["request_status"] = current.status.into();
+                view["request_status_rev"] = current.revision.into();
+                if current.status == "stopped" {
+                    view["request_stopped"] = true.into();
+                }
+            }
+            if let Some(root) = outcomes.get(&request.root_request_id) {
+                view["root_request_status"] = root.status.into();
+                view["root_request_status_rev"] = root.revision.into();
+            }
+            Ok((id, view))
+        })
+        .collect()
+}
+
 fn project_messages(
     store: &FlockStore,
     messages: &[ChatMessage],
@@ -125,8 +166,8 @@ fn project_messages(
     let mut by_message: HashMap<(String, String), Vec<DeliveryRecord>> = HashMap::new();
     let mut requests = HashMap::new();
     for (room, ids) in pages {
-        if let Ok(map) = store.room_requests_for_messages(room, &ids) {
-            requests.extend(map);
+        if let Ok(views) = room_request_views(store, room, &ids) {
+            requests.extend(views);
         }
         let keys: Vec<_> = ids.iter().map(String::as_str).collect();
         if let Ok(rows) = store.list_deliveries_for_messages(room, &keys) {
@@ -153,7 +194,7 @@ fn project_message(
     store: &FlockStore,
     message: &ChatMessage,
     rows: &[DeliveryRecord],
-    request: Option<&flock_store::room_requests::RoomRequest>,
+    request: Option<&Value>,
     action: bool,
 ) -> Value {
     let mut targets = Vec::new();
@@ -195,10 +236,8 @@ fn project_message(
         "claimed_now": action,
         "deliveries": rows,
     });
-    if let Some(request) = request
-        && let Ok(Value::Object(fields)) = serde_json::to_value(request)
-    {
-        view.as_object_mut().expect("message object").extend(fields);
+    if let Some(Value::Object(fields)) = request {
+        view.as_object_mut().expect("message object").extend(fields.clone());
     }
     view
 }

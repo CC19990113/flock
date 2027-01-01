@@ -976,6 +976,42 @@ impl SessionGraphCursor {
 
 type UiSink = futures_util::stream::SplitSink<WebSocket, Message>;
 
+/// A receipt can change its parent's outcome without a new chat message.
+/// Batch snapshot lookups per room and keep the DeliveryRecord wire shape.
+fn attach_request_outcomes(state: &HubState, rows: &mut [Value]) {
+    let mut rooms: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows.iter() {
+        if let (Some(room), Some(id)) = (row["room_id"].as_str(), row["message_id"].as_str()) {
+            rooms
+                .entry(room.to_owned())
+                .or_default()
+                .push(id.to_owned());
+        }
+    }
+    for (room, ids) in rooms {
+        let Ok(views) = crate::inbox::room_request_views(&state.store, &room, &ids) else {
+            continue;
+        };
+        for row in rows.iter_mut().filter(|r| r["room_id"] == room) {
+            let Some(view) = row["message_id"].as_str().and_then(|id| views.get(id)) else {
+                continue;
+            };
+            for key in [
+                "request_id",
+                "request_status",
+                "request_status_rev",
+                "root_request_id",
+                "root_request_status",
+                "root_request_status_rev",
+            ] {
+                if let Some(value) = view.get(key) {
+                    row[key] = value.clone();
+                }
+            }
+        }
+    }
+}
+
 async fn send_ui_snapshot(
     state: &Arc<HubState>,
     cursor: &mut SessionGraphCursor,
@@ -986,6 +1022,9 @@ async fn send_ui_snapshot(
     let ui = build_ui_snapshot(state).await?;
     let sync = state.sessiongraph_snapshot();
     let mut frame = serde_json::to_value(WsUiEvent::Snapshot(ui))?;
+    if let Some(rows) = frame["payload"]["deliveries"].as_array_mut() {
+        attach_request_outcomes(state, rows);
+    }
     frame["payload"]["syncing"] = Value::Bool(sync.syncing);
     frame["payload"]["progress"] = serde_json::to_value(&sync.progress)?;
     frame["payload"]["run_seq"] = sync.run_seq.into();
@@ -1006,6 +1045,11 @@ async fn send_ui_text(socket: &mut UiSink, text: String) -> Result<()> {
 
 fn serialize_ui_event(state: &HubState, event: &WsUiEvent) -> Result<String> {
     match event {
+        WsUiEvent::DeliveryUpdated(_) => {
+            let mut frame = serde_json::to_value(event)?;
+            attach_request_outcomes(state, std::slice::from_mut(&mut frame["payload"]));
+            return Ok(serde_json::to_string(&frame)?);
+        }
         WsUiEvent::MessageCreated(row) | WsUiEvent::MessageUpdated(row) => {
             let mut messages = crate::inbox::format_room_messages(
                 &state.store,

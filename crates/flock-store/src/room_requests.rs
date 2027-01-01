@@ -235,7 +235,8 @@ impl FlockStore {
              JOIN deliveries child ON child.id=r.turn_id AND child.room_id=r.room_id
                  AND child.message_id=r.source_message_id AND child.target_peer=m.from_peer
                  AND child.target_session=m.from_session
-             WHERE r.return_peer=?3 AND r.return_session=?4",
+             WHERE r.return_peer=?3 AND r.return_session=?4
+               AND NOT EXISTS (SELECT 1 FROM meta WHERE key='stop_request:' || r.source_message_id)",
             params![room_id, message_id, actor, session],
             |row| row.get(0),
         ).optional().map_err(storage)
@@ -510,6 +511,43 @@ impl FlockStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
+        let result = Self::stop_lineage_on(&tx, id, legacy)?;
+        tx.commit().map_err(storage)?;
+        Ok(result)
+    }
+
+    /// A retry reuses the delivery ID. Retire only the review subtrees
+    /// emitted by the old attempt, before any listener can claim their
+    /// pending returns for the new one. Other targets and quotes stay live.
+    pub(super) fn retire_handoffs_on(
+        tx: &Connection,
+        prior: &DeliveryRecord,
+    ) -> Result<Vec<DeliveryRecord>> {
+        let children = tx
+            .prepare(
+                "SELECT h.message_id FROM room_handoff_sources h
+                 JOIN room_message_requests q ON q.message_id=h.message_id AND q.room_id=?3
+                 WHERE h.execution_id=?1 AND h.attempt=?2 AND q.request_id=q.message_id
+                   AND q.source_message_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM meta WHERE key='stop_request:' || h.message_id)",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![prior.id, prior.attempts, prior.room_id], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(storage)?;
+        let mut retired = Vec::new();
+        for id in children {
+            if let Some((rows, _)) = Self::stop_lineage_on(tx, &id, false)? {
+                retired.extend(rows);
+            }
+        }
+        Ok(retired)
+    }
+
+    fn stop_lineage_on(tx: &Connection, id: &str, legacy: bool) -> Result<Option<StopRows>> {
         // Materialize only trusted edges. A new Human quote and an imported
         // row have no source edge, regardless of what reply_to points at.
         let ids = tx
@@ -548,7 +586,7 @@ impl FlockStore {
         let mut all = Vec::new();
         let mut changed = Vec::new();
         for msg in ids {
-            mark_stopped(&tx, &msg, now)?;
+            mark_stopped(tx, &msg, now)?;
             let rows = stmt
                 .query_map(
                     params![
@@ -567,11 +605,10 @@ impl FlockStore {
             for row in rows {
                 changed.push(row.map_err(storage)?);
             }
-            all.extend(Self::deliveries_for_message_on(&tx, &msg)?);
+            all.extend(Self::deliveries_for_message_on(tx, &msg)?);
         }
         drop(stmt);
-        crate::goals::cancel_request_goals_on(&tx, id, now)?;
-        tx.commit().map_err(storage)?;
+        crate::goals::cancel_request_goals_on(tx, id, now)?;
         Ok(Some((all, changed)))
     }
 }

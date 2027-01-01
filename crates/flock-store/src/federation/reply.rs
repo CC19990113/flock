@@ -14,7 +14,7 @@ fn storage(error: rusqlite::Error) -> FlockError {
 
 /// A reply is evidence for the direct parent only. The v1 wire format
 /// cannot distinguish retries of a turn or an unstarted reservation.
-fn reply_origin_on(conn: &Connection, msg: &ChatMessage) -> Result<Option<DeliveryRecord>> {
+fn reply_route_on(conn: &Connection, msg: &ChatMessage) -> Result<Option<DeliveryRecord>> {
     let Some(parent) = msg.reply_to.as_deref() else {
         return Ok(None);
     };
@@ -37,7 +37,6 @@ fn reply_origin_on(conn: &Connection, msg: &ChatMessage) -> Result<Option<Delive
         )
         || matches!(&route.session_strategy,
             SessionStrategy::Existing { session_id, fallback_to_new: false } if session_id != session)
-        || (route.status != DeliveryStatus::Delivered && route.attempts != 1)
     {
         return Ok(None);
     }
@@ -48,9 +47,39 @@ fn acknowledge_on(
     conn: &Connection,
     route: &DeliveryRecord,
     msg: &ChatMessage,
+    human_receipt: bool,
 ) -> Result<Option<DeliveryRecord>> {
-    if route.status.is_terminal() {
+    if route.attempts != 1 {
         return Ok(None);
+    }
+    if route.status.is_terminal() {
+        if !human_receipt
+            || route.status != DeliveryStatus::Delivered
+            || route.target_session.is_some()
+        {
+            return Ok(None);
+        }
+        // A legacy dispatch ACK may omit both the delivery id and the native
+        // session. Only a confirmed return can fill in that missing session.
+        let sql = format!(
+            "UPDATE deliveries SET target_session=?2, updated_at=MAX(updated_at+1, ?3)
+             WHERE id=?1 AND status=?4 AND attempts=1 AND updated_at=?5 AND target_session IS NULL
+             RETURNING {DELIVERY_COLUMNS}"
+        );
+        return conn
+            .query_row(
+                &sql,
+                params![
+                    route.id,
+                    msg.from_session,
+                    now_unix_ms(),
+                    serde_json::to_string(&DeliveryStatus::Delivered)?,
+                    route.updated_at
+                ],
+                row_to_delivery,
+            )
+            .map(Some)
+            .map_err(storage);
     }
     // A reply may beat the dispatch RPC. Do not invent a remote delivery id.
     // The RPC's later compare-and-set must observe this terminal state.
@@ -93,11 +122,12 @@ impl FlockStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let origin = if authenticated_return && !progress {
-            reply_origin_on(&tx, msg)?
+        let route = if authenticated_return && !progress {
+            reply_route_on(&tx, msg)?
         } else {
             None
         };
+        let origin = route.as_ref().filter(|d| d.attempts == 1);
         let mut changed = Vec::new();
         if origin.is_some()
             && let Some(receipt) = human_receipt
@@ -123,10 +153,32 @@ impl FlockStore {
             None
         };
         Self::publish_federated_rows_on(&tx, Some(msg), link, &changed, None, purpose)?;
-        if let Some(route) = origin
-            && let Some(updated) = acknowledge_on(&tx, &route, msg)?
-        {
-            changed.push(updated);
+        if let Some(route) = origin {
+            // A v1 receipt can arrive before its dispatch RPC, or after an
+            // ACK which omitted the native session. Record the authenticated
+            // attempt here. A link or a transport ACK alone proves no return.
+            if !changed.is_empty() {
+                tx.execute(
+                    "INSERT INTO room_returns(message_id,source_delivery_id,source_attempt,return_peer,return_session)
+                     SELECT message_id,turn_id,?3,return_peer,return_session
+                       FROM room_message_requests WHERE message_id=?1 AND room_id=?2
+                        AND turn_id=?4 AND return_peer='human' AND purpose='answer'",
+                    params![msg.id, msg.room_id, route.attempts, route.id],
+                )
+                .map_err(storage)?;
+            }
+            if let Some(updated) = acknowledge_on(&tx, route, msg, !changed.is_empty())? {
+                changed.push(updated);
+            }
+        } else if let Some(route) = route {
+            // The sender and parent match, but v1 supplies no attempt ID.
+            // Remember when this text arrived, never credit it to that attempt.
+            tx.execute(
+                "UPDATE room_message_requests SET ambiguous_reply_at_attempt=?1
+                 WHERE message_id=?2 AND room_id=?3 AND turn_id=?4 AND purpose='message'",
+                params![route.attempts, msg.id, msg.room_id, route.id],
+            )
+            .map_err(storage)?;
         }
         tx.commit().map_err(storage)?;
         Ok(changed)
@@ -162,10 +214,10 @@ impl FlockStore {
         else {
             return Ok(None);
         };
-        let Some(route) = reply_origin_on(&tx, &msg)? else {
+        let Some(route) = reply_route_on(&tx, &msg)? else {
             return Ok(None);
         };
-        let updated = acknowledge_on(&tx, &route, &msg)?;
+        let updated = acknowledge_on(&tx, &route, &msg, false)?;
         tx.commit().map_err(storage)?;
         Ok(updated)
     }

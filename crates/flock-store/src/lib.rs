@@ -11,6 +11,7 @@ mod room_channels;
 mod room_handoffs;
 pub mod room_context;
 pub mod room_requests;
+pub mod room_outcomes;
 mod room_delivery;
 mod room_returns;
 mod room_outbox;
@@ -627,6 +628,7 @@ impl FlockStore {
         room_requests::init_room_requests_schema(&conn)?;
         room_handoffs::init_schema(&conn)?;
         room_delivery::init_room_delivery_schema(&conn)?;
+        room_outcomes::init_schema(&conn)?;
         room_outbox::init_schema(&conn)?;
         room_rounds::init_room_rounds_schema(&conn)?;
         conn.execute_batch(
@@ -3012,8 +3014,34 @@ impl FlockStore {
         next: &DeliveryRecord,
         require_unpaused: bool,
     ) -> Result<Option<DeliveryRecord>> {
-        let conn = self.lock_conn()?;
-        Self::update_current_on(&conn, expected, next, require_unpaused)
+        Ok(self.update_delivery_with_changes(expected, next, require_unpaused)?.0)
+    }
+
+    /// Also return the attempts made obsolete by an automatic retry. The
+    /// caller publishes those UI changes only after this transaction commits.
+    pub fn update_delivery_with_changes(
+        &self,
+        expected: &DeliveryRecord,
+        next: &DeliveryRecord,
+        require_unpaused: bool,
+    ) -> Result<(Option<DeliveryRecord>, Vec<DeliveryRecord>)> {
+        let mut conn = self.lock_conn()?;
+        let requeued = next.status.is_pending()
+            && !expected.status.is_pending()
+            && expected.wait_reason.as_deref() != Some(AWAITING_DISPATCH_START);
+        if expected.attempts == 0 || (!requeued && next.attempts == expected.attempts) {
+            return Ok((Self::update_current_on(&conn, expected, next, require_unpaused)?, Vec::new()));
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let updated = Self::update_current_on(&tx, expected, next, require_unpaused)?;
+        let retired = if updated.is_some() {
+            Self::retire_handoffs_on(&tx, expected)?
+        } else {
+            Vec::new()
+        };
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok((updated, retired))
     }
 
     /// Either the prepared prompt still describes every reserved item, or
@@ -3213,17 +3241,22 @@ impl FlockStore {
     }
 
     pub fn retry_delivery(&self, id: &str) -> Result<Option<DeliveryRecord>> {
-        self.transition_delivery(id, DeliveryStatus::Queued, |s| {
-            matches!(s, DeliveryStatus::Failed)
-        })
+        Ok(self.retry_delivery_with_changes(id)?.0)
+    }
+
+    pub fn retry_delivery_with_changes(
+        &self,
+        id: &str,
+    ) -> Result<(Option<DeliveryRecord>, Vec<DeliveryRecord>)> {
+        self.transition_delivery(id, DeliveryStatus::Queued, |s| s == DeliveryStatus::Failed)
     }
 
     pub fn cancel_delivery(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>> {
-        self.transition_delivery(
+        Ok(self.transition_delivery(
             delivery_id,
             DeliveryStatus::Cancelled,
             DeliveryStatus::is_pending,
-        )
+        )?.0)
     }
 
     fn transition_delivery(
@@ -3231,7 +3264,7 @@ impl FlockStore {
         id: &str,
         next: DeliveryStatus,
         eligible: impl FnOnce(DeliveryStatus) -> bool,
-    ) -> Result<Option<DeliveryRecord>> {
+    ) -> Result<(Option<DeliveryRecord>, Vec<DeliveryRecord>)> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3244,21 +3277,21 @@ impl FlockStore {
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?
         else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
         let reserved = current.status == DeliveryStatus::Dispatched
             && current.wait_reason.as_deref() == Some(AWAITING_DISPATCH_START);
         if !eligible(serde_json::from_str(&prior)?)
             && !(next == DeliveryStatus::Cancelled && reserved)
         {
-            return Ok(Some(current));
+            return Ok((Some(current), Vec::new()));
         }
         if next == DeliveryStatus::Queued && tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM meta WHERE key='stop_request:' || ?1)",
             [&current.message_id],
             |row| row.get::<_, bool>(0),
         ).map_err(|e| FlockError::Storage(e.to_string()))? {
-            return Ok(Some(current));
+            return Ok((Some(current), Vec::new()));
         }
         let sql = format!(
             "UPDATE deliveries
@@ -3283,9 +3316,14 @@ impl FlockStore {
                 row_to_delivery,
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let retired = if next == DeliveryStatus::Queued && current.attempts > 0 {
+            Self::retire_handoffs_on(&tx, &current)?
+        } else {
+            Vec::new()
+        };
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(Some(updated))
+        Ok((Some(updated), retired))
     }
 
     /// A taken local pull may already have executed. It has no replay lease.
