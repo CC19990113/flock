@@ -252,6 +252,8 @@
   },
   "T19": {
     "default": [
+      "tests/workspace_sync_tests.rs::needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff",
+      "tests/workspace_sync_tests.rs::workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on_new_code",
       "tests/room_joint_goal.rs::t19_request_goal_replay_partial_retry_review_and_result_survive_reopen",
       "tests/room_joint_goal.rs::t19_request_stop_interrupts_only_its_unlocked_review_verifier",
       "tests/room_coord_goal_s10_tests.rs::t19_remote_request_checks_callback_route_and_keeps_unconfirmed_exit_visible",
@@ -276,6 +278,7 @@
       "tests/room_requests_tests.rs::t20_federated_additional_target_preserves_one_request_and_never_reopens_it"
     ],
     "default": [
+      "tests/workspace_sync_tests.rs::workspace_projection_two_hub_e2e_apply_conflict_and_gc",
       "tests/federation_room_sync_tests.rs::early_and_replayed_replies_only_confirm_the_persisted_source_turn",
       "tests/room_joint_federation.rs::t20_t21_paired_hubs_reconnect_and_replay_once"
     ]
