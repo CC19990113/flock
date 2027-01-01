@@ -1309,7 +1309,7 @@ impl FlockStore {
              WHERE id = ?1 AND (?6 IS NULL OR attempt = ?6)
                AND (?6 IS NULL OR ?3 IS NOT NULL OR ?4 IS NOT NULL
                     OR NULLIF(TRIM(?2), '') IS NULL OR NULLIF(TRIM(worker_session_id), '') IS NULL
-                    OR TRIM(worker_session_id) GLOB '__new__:*'
+                    OR TRIM(worker_session_id) = '__new__' OR TRIM(worker_session_id) GLOB '__new__:*'
                     OR TRIM(worker_session_id) = TRIM(?2))
                AND (status IN ('running', 'needs_input') OR
                     (status = 'needs_review' AND
@@ -1558,12 +1558,16 @@ impl FlockStore {
         }
 
         let lock_key = effective_lock_key(&goal, &task);
+        // The immediate answer path claims the same workspace as the normal
+        // scheduler. A pause queues the answer for the original worker.
         let can_claim_now = goal.status != GoalStatus::Paused
             && tx
                 .execute(
                     "INSERT OR IGNORE INTO goal_locks (lock_key, goal_id, task_id, acquired_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![lock_key, goal.id, task.id, now_ms],
+                     SELECT ?1, ?2, ?3, ?4
+                     WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='global_paused' AND value IN ('1','true'))
+                       AND NOT EXISTS (SELECT 1 FROM meta WHERE key='room_pause:' || ?5)",
+                    params![lock_key, goal.id, task.id, now_ms, goal.room_id],
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?
                 > 0;

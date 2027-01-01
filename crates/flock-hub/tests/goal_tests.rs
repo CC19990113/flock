@@ -2623,7 +2623,9 @@ async fn retry_validates_before_aborting_live_dispatch_and_cross_goal_task() {
                 aborted: Arc::clone(&self.aborted),
                 finished: false,
             };
-            self.started.notify_waiters();
+            // The test may still be creating the second goal. Retain a
+            // permit until its single observer is ready.
+            self.started.notify_one();
             self.release.notified().await;
             watch.finished = true;
             let st_opt = self.state_slot.lock().unwrap().clone();
@@ -2782,7 +2784,7 @@ async fn retry_validates_before_aborting_live_dispatch_and_cross_goal_task() {
     );
 
     // Release live dispatch and verify it completes normally without being aborted
-    release.notify_waiters();
+    release.notify_one();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Some(d) = state.store.get_goal_detail(&g1.goal.id).unwrap()

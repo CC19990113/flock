@@ -152,8 +152,8 @@ impl FlockStore {
             .execute(
                 "UPDATE federation_inbound_tasks SET worker_session_id = ?4
              WHERE task_id = ?1 AND local_room_id = ?2 AND remote_peer_id = ?3
-               AND (worker_session_id IS NULL OR worker_session_id = ''
-                    OR substr(worker_session_id,1,8) = '__new__:')",
+               AND (worker_session_id IS NULL OR TRIM(worker_session_id) IN ('', '__new__')
+                    OR TRIM(worker_session_id) GLOB '__new__:*')",
                 params![task_id, room_id, peer_id, session_id],
             )
             .map_err(storage)?;

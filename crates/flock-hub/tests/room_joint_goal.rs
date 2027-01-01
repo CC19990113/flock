@@ -341,3 +341,258 @@ async fn t19_stop_prevents_claim_and_late_report_but_not_independent_requests() 
         .await;
     assert_ne!(h.claim().goal_id, task.goal_id);
 }
+
+#[tokio::test]
+async fn t19_request_stop_interrupts_only_its_unlocked_review_verifier() {
+    let h = Hub::new(FlockStore::open_in_memory().unwrap()).await;
+    // Both independent tasks share an assignee and an attempt number. A review
+    // verification has no running lease, and must be stopped by its task ID.
+    let mut runs = Vec::new();
+    for room in ["R", "S"] {
+        let dir = tempfile::tempdir().unwrap();
+        let req = h.request(room, room).await;
+        #[cfg(windows)]
+        let cmd = concat!(
+            r#"powershell.exe -NoProfile -NonInteractive -Command ""#,
+            "$file = [IO.File]::Open('held', 'Create', 'Write', 'None'); ",
+            "Set-Content started yes; $deadline = (Get-Date).AddSeconds(12); ",
+            "while (!(Test-Path release) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }; ",
+            r#"Set-Content finished yes; $file.Dispose()""#,
+        );
+        #[cfg(not(windows))]
+        let cmd = "touch started; i=0; while [ ! -e release ] && [ $i -lt 240 ]; do sleep 0.05; i=$((i+1)); done; touch finished";
+        let mut body = plan(&dir, &req);
+        body["tasks"].as_array_mut().unwrap().truncate(1);
+        body["tasks"][0]["projection"] = json!({"projection_id":room,"base_revision":"fixture"});
+        body["tasks"][0]["verify_cmd"] = json!(cmd);
+        h.post(&format!("rooms/{room}/goals"), &body, None, StatusCode::OK)
+            .await;
+        let task = h.claim();
+        h.state
+            .store
+            .transition_attempt_and_release_lock(
+                &task.id,
+                Some(task.attempt),
+                &[GoalTaskStatus::Running],
+                GoalTaskStatus::NeedsReview,
+                Some("candidate".into()),
+                None,
+                None,
+                true,
+                "needs_review",
+                "manual review",
+                now_unix_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            h.state
+                .store
+                .find_held_lock_by_task(&task.id)
+                .unwrap()
+                .is_none()
+        );
+        let approve = h
+            .client
+            .post(format!("{}/goals/{}/control", h.url, task.goal_id))
+            .bearer_auth("test-admin")
+            .json(&json!({"action":"approve","task_id":task.id}));
+        let response = tokio::spawn(async move { approve.send().await.unwrap() });
+        runs.push((dir, req, task, response));
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !runs
+            .iter()
+            .all(|(dir, _, _, _)| dir.path().join("started").exists())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let receipt = h
+        .post(
+            &format!(
+                "requests/{}/stop",
+                runs[0].1["request_id"].as_str().unwrap()
+            ),
+            &json!({}),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    // Reading the marker before allowing either script to exit tests the
+    // child process itself, even if its parent shell has already exited.
+    #[cfg(windows)]
+    {
+        assert!(std::fs::File::open(runs[0].0.path().join("held")).is_ok());
+        assert_eq!(
+            std::fs::File::open(runs[1].0.path().join("held"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+    }
+    for (dir, _, _, _) in &runs {
+        std::fs::write(dir.path().join("release"), []).unwrap();
+    }
+    assert_eq!(receipt["goal"]["stop_status"], "stopped");
+    for (index, (dir, _, task, response)) in runs.into_iter().enumerate() {
+        let response = response.await.unwrap();
+        let status = h
+            .state
+            .store
+            .get_goal_task(&task.id)
+            .unwrap()
+            .unwrap()
+            .status;
+        if index == 0 {
+            assert_eq!(status, GoalTaskStatus::Cancelled);
+            assert!(
+                !dir.path().join("finished").exists(),
+                "stopped review verifier ran to completion"
+            );
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("approval interrupted")
+            );
+        } else {
+            assert_eq!(status, GoalTaskStatus::Done);
+            assert!(dir.path().join("finished").exists());
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+}
+
+#[tokio::test]
+async fn t19_answer_waits_for_both_room_and_global_resume() {
+    for (room_paused, global_paused, room_first) in [
+        (true, false, false),
+        (false, true, true),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Hub::new(FlockStore::open_in_memory().unwrap()).await;
+        let req = h.request("R", "need-input").await;
+        let mut body = plan(&dir, &req);
+        body["tasks"].as_array_mut().unwrap().truncate(1);
+        h.post("rooms/R/goals", &body, None, StatusCode::OK).await;
+        let task = h.claim();
+        h.post(
+            &format!("goals/tasks/{}/report", task.id),
+            &json!({"status":"needs_input", "question":"Which version?", "session_id":"C2"}),
+            Some(&task.assignee_peer),
+            StatusCode::OK,
+        )
+        .await;
+        let store = &h.state.store;
+        store.set_room_paused("R", room_paused).unwrap();
+        store.set_global_paused(global_paused).unwrap();
+        // Exercise the claim transaction without starting a native client even
+        // if a regression allows the answer through.
+        let (_, pending, claimed) = store
+            .answer_needs_input_task(&task.goal_id, &task.id, "version 2", now_unix_ms())
+            .unwrap();
+        assert!(!claimed, "paused answer must not dispatch");
+        assert_eq!(pending.status, GoalTaskStatus::Pending);
+        assert_eq!(pending.attempt, task.attempt);
+        assert!(store.find_held_lock_by_task(&task.id).unwrap().is_none());
+        if room_first {
+            store.set_room_paused("R", false).unwrap();
+        } else {
+            store.set_global_paused(false).unwrap();
+        }
+        assert!(
+            store
+                .claim_next_ready_tasks(now_unix_ms(), 4)
+                .unwrap()
+                .is_empty()
+        );
+        store.set_global_paused(false).unwrap();
+        store.set_room_paused("R", false).unwrap();
+        let resumed = h.claim();
+        assert_eq!(resumed.id, task.id);
+        assert_eq!(resumed.attempt, task.attempt + 1);
+        assert_eq!(resumed.pending_answer.as_deref(), Some("version 2"));
+        assert_eq!(resumed.worker_session_id.as_deref(), Some("C2"));
+        assert!(
+            store
+                .claim_next_ready_tasks(now_unix_ms(), 4)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn t19_bare_and_scoped_placeholders_bind_once_on_origin_and_worker() {
+    for placeholder in ["__new__", "__new__:temporary"] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Hub::new(FlockStore::open_in_memory().unwrap()).await;
+        let req = h.request("R", "new-session").await;
+        h.post("rooms/R/goals", &plan(&dir, &req), None, StatusCode::OK)
+            .await;
+        let task = h.claim();
+        let store = &h.state.store;
+        store
+            .record_attempt_binding(
+                &task.id,
+                Some(task.attempt),
+                Some(placeholder),
+                Some("dispatch"),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let saved = store
+            .record_attempt_binding(&task.id, Some(task.attempt), Some("C2"), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.worker_session_id.as_deref(), Some("C2"));
+        assert!(
+            store
+                .record_attempt_binding(&task.id, Some(task.attempt), Some("C1"), None, None)
+                .unwrap()
+                .is_none()
+        );
+        let inbound = flock_core::FederationInboundTask {
+            task_id: "inbound".into(),
+            origin_node_id: "origin".into(),
+            origin_goal_id: task.goal_id,
+            origin_room_id: "R".into(),
+            origin_callback_url: None,
+            origin_callback_token: None,
+            remote_peer_id: task.assignee_peer,
+            local_room_id: "S".into(),
+            worker_session_id: Some(placeholder.into()),
+            workspace_path: None,
+            verify_cmd: None,
+            awaiting_input: false,
+            created_at: now_unix_ms(),
+        };
+        store.upsert_federation_inbound_task(&inbound).unwrap();
+        for (room, peer, sid) in [
+            ("R", &inbound.remote_peer_id, "C1"),
+            ("S", &inbound.remote_peer_id, "C2"),
+            ("S", &inbound.remote_peer_id, "C1"),
+        ] {
+            store
+                .bind_inbound_goal_session("inbound", room, peer, sid)
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .get_federation_inbound_task("inbound")
+                .unwrap()
+                .unwrap()
+                .worker_session_id
+                .as_deref(),
+            Some("C2")
+        );
+    }
+}

@@ -226,6 +226,10 @@ pub(crate) async fn finish_request_stop(
                 if task.status != GoalTaskStatus::Cancelled {
                     continue;
                 }
+                // Manual approval can run a verifier after NeedsReview released
+                // the worker lock. Wait for this task and attempt's verifier
+                // even when there is no worker session left to cancel.
+                state.hub_inbox.goal_operations.stop(task).await;
                 if state.store.cancelled_worker_unconfirmed(&task.id)?
                     || (state.store.find_held_lock_by_task(&task.id)?.is_some()
                         && !stop_and_release_task(state, task, None).await?) {
@@ -1610,7 +1614,7 @@ async fn fail_dispatched_task_locked(state: &Arc<HubState>, task: &GoalTask, err
 // earlier attempt must not overwrite an already bound replacement.
 fn concrete(id: Option<&str>) -> Option<&str> {
     id.map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+        .filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s))
 }
 
 fn conflicting_worker_session(task: &GoalTask, incoming: Option<&str>) -> bool {
@@ -3203,7 +3207,7 @@ async fn stop_dispatch(state: &Arc<HubState>, task: &GoalTask, retry: bool) -> b
                 state,
                 &peer,
                 remote_task_id(task),
-                task.worker_session_id.as_deref(),
+                concrete(task.worker_session_id.as_deref()),
                 Some("cancelled"),
             ),
         )
@@ -3215,12 +3219,7 @@ async fn stop_dispatch(state: &Arc<HubState>, task: &GoalTask, retry: bool) -> b
         }
         return false;
     }
-    let Some(sid) = task
-        .worker_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
-    else {
+    let Some(sid) = concrete(task.worker_session_id.as_deref()) else {
         // Dropping the local future cannot confirm that a submitted
         // adapter or WebSocket turn stopped on the peer.
         return false;
@@ -3558,9 +3557,14 @@ pub async fn run_verify_cmd(
             };
         }
     };
-    let mut tree_guard = ProcessTreeKillGuard::new(child.id());
+    // Drop the tree guard before the waiter that owns the kill-on-drop
+    // child. Otherwise Windows may terminate cmd.exe first, leaving its
+    // verifier children running without a live parent for taskkill /T.
+    let pid = child.id();
+    let mut output = std::pin::pin!(child.wait_with_output());
+    let mut tree_guard = ProcessTreeKillGuard::new(pid);
 
-    match tokio::time::timeout(Duration::from_secs(clamped_secs), child.wait_with_output()).await {
+    match tokio::time::timeout(Duration::from_secs(clamped_secs), &mut output).await {
         Ok(Ok(out)) => {
             tree_guard.disarm();
             let mut combined = String::new();
