@@ -1020,10 +1020,40 @@ fn resolve_dispatch_cwd(req: &AdapterDispatchRequest) -> Option<String> {
         .map(str::to_string)
 }
 
+fn prompt_field(value: &str) -> String {
+    value.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn append_prompt_message(lines: &mut Vec<String>, msg: &ChatMessage) {
+    lines.push(format!("From {}: {}", prompt_field(&msg.from_peer), msg.content));
+    let mut source = format!("[Flock source msg_id={}", prompt_field(&msg.id));
+    if let Some(sid) = msg.from_session.as_deref().filter(|s| !s.trim().is_empty()) {
+        source.push_str(&format!(" from_session={}", prompt_field(sid)));
+    }
+    if let Some(parent) = msg.reply_to.as_deref().filter(|s| !s.trim().is_empty()) {
+        source.push_str(&format!(" reply_to={}", prompt_field(parent)));
+    }
+    source.push(']');
+    lines.push(source);
+    if !msg.attachments.is_empty() {
+        lines.push("Attachments:".into());
+        for att in &msg.attachments {
+            let status = if att.uri.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                "URI supplied"
+            } else if att.text.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                "text supplied"
+            } else {
+                "unavailable"
+            };
+            lines.push(format!("- {} ({status})", prompt_field(&att.name)));
+        }
+    }
+}
+
 fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
-    let mut lines = vec![format!("[Flock room {}]", req.room_id)];
+    let mut lines = vec![format!("[Flock room {}]", prompt_field(&req.room_id))];
     for msg in &req.messages {
-        lines.push(format!("From {}: {}", msg.from_peer, msg.content));
+        append_prompt_message(&mut lines, msg);
     }
     lines.join("\n")
 }
@@ -1031,6 +1061,44 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_prompt_keeps_attachment_contents_and_paths_private() {
+        let message = ChatMessage {
+            id: "current".into(),
+            room_id: "room".into(),
+            from_peer: "author".into(),
+            from_session: Some("origin".into()),
+            content: "Review this".into(),
+            reply_to: Some("parent".into()),
+            hop_count: 1,
+            attachments: vec![
+                flock_core::Attachment {
+                    name: "notes.txt".into(),
+                    mime_type: None,
+                    uri: Some("file:///local/notes.txt".into()),
+                    text: Some("private contents".into()),
+                },
+                flock_core::Attachment {
+                    name: "missing\r\nfile".into(),
+                    mime_type: None,
+                    uri: Some(" ".into()),
+                    text: None,
+                },
+            ],
+            created_at: 1,
+            token_usage: None,
+        };
+        let mut lines = Vec::new();
+        append_prompt_message(&mut lines, &message);
+        let prompt = lines.join("\n");
+        assert!(prompt.contains("From author: Review this"));
+        assert!(prompt.contains("msg_id=current from_session=origin reply_to=parent"));
+        assert!(prompt.contains("notes.txt"));
+        assert!(prompt.contains(r"missing\r\nfile (unavailable)"));
+        assert!(!prompt.contains("/local/"));
+        assert!(!prompt.contains("private contents"));
+    }
 
     struct MockWs;
     #[async_trait]

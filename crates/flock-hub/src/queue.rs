@@ -2348,15 +2348,17 @@ async fn dispatch_batch(
     let result: Result<Option<String>> = {
         let prompt_text = format_batched_prompt(&messages);
         if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
-            dispatch_runtime_adapter(
+            let dispatch = dispatch_runtime_adapter(
                 &state,
                 &adapter,
                 &peer,
                 &session_key,
                 first_delivery,
                 &messages,
-            )
-            .await
+            );
+            #[cfg(feature = "bundled-adapters")]
+            let dispatch = state.with_cli_session_discovery(&peer, &session_key, batch, dispatch);
+            dispatch.await
         } else if state.ws_bus.is_connected(&peer.id).await {
             dispatch_ws_adapter(
                 &state,

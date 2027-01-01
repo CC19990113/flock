@@ -49,6 +49,11 @@ pub struct BusySessionGuard {
     is_new_placeholder: bool,
 }
 
+tokio::task_local! {
+    /// The Hub scopes this callback to one dispatch attempt, independent of UI listeners.
+    pub static SESSION_DISCOVERED: Arc<dyn Fn(&str) + Send + Sync>;
+}
+
 impl BusySessionGuard {
     fn claim_session(&self, sid: &str) -> bool {
         let key = (self.peer_id.clone(), sid.to_owned());
@@ -71,6 +76,7 @@ impl BusySessionGuard {
     fn on_session_discovered(&self, sid: &str) {
         let sid = sid.trim();
         if self.claim_session(sid) {
+            let _ = SESSION_DISCOVERED.try_with(|report| report(sid));
             emit_session_state_with(
                 self.store.as_ref(),
                 self.ui_tx.as_ref(),
@@ -796,38 +802,54 @@ fn normalize_epoch_secs(ts: i64) -> i64 {
     }
 }
 
+fn prompt_field(value: &str) -> String {
+    value.replace('\r', "\\r").replace('\n', "\\n")
+}
+
 fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
-    let mut out = format!("[Flock room={}]", req.room_id);
+    let room_id = prompt_field(&req.room_id);
+    let mut out = format!("[Flock room={room_id}]");
     if let Some(ref ws) = req.caller_workspace {
-        out.push_str(&format!(" [caller_workspace={ws}]"));
+        out.push_str(&format!(" [caller_workspace={}]", prompt_field(ws)));
     }
     for (index, m) in req.messages.iter().enumerate() {
+        let sender = prompt_field(&m.from_peer);
+        let msg_id = prompt_field(&m.id);
         let from_session = m
             .from_session
             .as_deref()
-            .filter(|sid| !sid.trim().is_empty());
-        if let Some(sid) = from_session {
+            .filter(|sid| !sid.trim().is_empty())
+            .map(prompt_field);
+        if let Some(ref sid) = from_session {
             out.push_str(&format!(
-                "\n\nFrom {} (session={}, msg_id={}):\n{}",
-                m.from_peer, sid, m.id, m.content
+                "\n\nFrom {sender} (session={sid}, msg_id={msg_id}):\n{}",
+                m.content
             ));
         } else {
-            out.push_str(&format!(
-                "\n\nFrom {} (msg_id={}):\n{}",
-                m.from_peer, m.id, m.content
-            ));
+            out.push_str(&format!("\n\nFrom {sender} (msg_id={msg_id}):\n{}", m.content));
+        }
+        if let Some(parent) = m.reply_to.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push_str(&format!("\n[Flock source reply_to={}]", prompt_field(parent)));
         }
         if !m.attachments.is_empty() {
             out.push_str("\nAttachments:");
             for att in &m.attachments {
-                out.push_str(&format!("\n- {}", att.name));
-                if let Some(ref uri) = att.uri {
-                    out.push_str(&format!(" ({uri})"));
+                out.push_str(&format!("\n- {}", prompt_field(&att.name)));
+                if let Some(uri) = att.uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if uri.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+                        out.push_str(" (inline data supplied)");
+                    } else {
+                        out.push_str(&format!(" ({})", prompt_field(uri)));
+                    }
+                } else if att.text.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    out.push_str(" (text supplied)");
+                } else {
+                    out.push_str(" (unavailable)");
                 }
             }
         }
         if index + 1 == req.messages.len() {
-            let reply_peer = flock_core::room_reply_target(&m.from_peer);
+            let reply_peer = flock_core::room_reply_target(&sender);
             let session_hint = from_session
                 .map(|sid| {
                     format!(
@@ -838,7 +860,7 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
                 .unwrap_or_else(|| "omit session_strategy to use automatic reply affinity".to_string());
             out.push_str(&format!(
                 "\n[Flock reply instructions: call flock_send with room_id=\"{}\", reply_to=\"{}\", targets=[{{\"peer_id\": \"{}\"}}]. {}. Never pass {{\"kind\":\"new\"}} for a reply.]",
-                req.room_id, m.id, reply_peer, session_hint
+                room_id, msg_id, reply_peer, session_hint
             ));
         }
     }
