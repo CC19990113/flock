@@ -49,27 +49,56 @@ LIB_FILTERS = ["queue::", "room", "inbox::", "handoff::", "goal", "state::", "ws
                "plugins::process::", "webhook"]
 UI_FILES = ["api.humanCoordination.test.ts", "HumanComposer.test.tsx",
             "RoomControlDialog.test.tsx", "roomChannels.test.tsx",
-            "roomCoordData.test.ts", "roomCoordRepro.test.tsx"]
+            "roomCoordData.test.ts", "roomCoordRepro.test.tsx",
+            "roomSummary.test.tsx", "roomChannelsSummaryIntegration.test.tsx"]
+UI_CASES = [
+    "T14 preserves per-channel reply, session, model, attachment and newer input through a late ACK",
+    "T15 locates an old source by ID beyond 501 unrelated main messages and scopes the search to its channel",
+    "T13 distinguishes an attributed supplement from a new quote and reports each stop result",
+    "T19 includes the chosen originating request only on the room Goal submission",
+    "only invokes the bound native session after an explicit message action",
+    "shows a conflict toast on save (409) and preserves the draft",
+]
 RESULT = re.compile(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 REQUIRED = {
     "core": ["room_context::tests::only_the_resolved_recipient_loads_context"],
     "store": ["independent_sqlite_connections_converge_under_concurrent_ab_ba_creation",
+              "t01_unknown_history_never_gains_ownership_or_runs_an_automatic_handoff",
+              "t10_concurrent_explicit_and_native_replies_have_one_result_and_one_receipt",
+              "t17_opposite_live_transfers_share_one_round_but_not_another_topic_or_request",
+              "t18_concurrent_retry_and_proposal_check_source_and_persist_clear_authority",
               "legacy_rooms_migrate_idempotently_and_keep_the_revision_after_reopening",
               "inferred_checkout_cannot_replace_a_concurrent_user_or_worktree_binding"],
     "runtime": ["runtime_create_session_inject_prompt_and_echo_safe_turn_completed"],
     "worker": ["test_dsh_plugin_create_session_rejects_streaming_session_in_another_room"],
     "default-lib": ["t02_confirmed_route_changed_while_waiting_to_publish_is_rejected",
+                    "auto_reserves_sessions_for_active_rooms_and_existing_warns",
                     "t11_room_usage_and_purpose_changes_do_not_repeat_the_creation_webhook",
                     "dispatch_maps_foreign_workspace_by_git_remote"],
-    "default": ["t07_201_unread_in_order_across_restarts_without_replaying_taken_items",
+    "default": ["t02_confirm_scoped_targets_revalidate_members_and_replay_once",
+                "rc03_only_s2_claims_in_either_listener_order",
+                "t03_ack_requires_the_readers_store_session_channel_and_attempt",
+                "t04_same_millisecond_requests_keep_deadlines_models_workspaces_and_parents",
+                "member_removed_before_final_gate_check_leaves_no_channel_message_or_delivery",
+                "concurrent_first_sends_use_publication_order_for_channel_cursor_and_hops",
                 "t05_no_new_permission_does_not_authorize_an_unrelated_adapter_fallback",
                 "t05_unresolved_auto_pull_and_room_ack_require_the_intended_project",
                 "t05_wrong_peer_reader_neither_blocks_resolution_nor_steals_a_live_offer",
-                "t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usage_once",
                 "t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance",
+                "t06_second_insert_rolls_back_everything_and_same_confirmed_operation_can_retry",
+                "t07_201_unread_in_order_across_restarts_without_replaying_taken_items",
+                "t08_pull_keeps_bound_session_across_both_pause_orders_and_reboot",
+                "t09_pause_cancel_and_stop_between_reservation_and_runtime_receipt",
+                "t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usage_once",
+                "t12_rest_and_mcp_distinguish_receipts_from_history_beyond_1000_deliveries",
                 "t13_realtime_history_supplement_stop_and_independent_quote",
+                "t15_channel_search_source_jump_and_tied_history_pages_after_main_flood",
+                "t16_body_then_late_tool_same_turn_starts_beta_once",
+                "t17_two_http_senders_converge_on_one_channel_round_and_verified_summary_source",
+                "t18_http_mcp_omitted_round_fields_cannot_bypass_the_coordinator_or_revive_a_clear",
                 "t19_request_goal_replay_partial_retry_review_and_result_survive_reopen",
-                "t20_t21_paired_hubs_reconnect_and_replay_once"],
+                "t20_t21_paired_hubs_reconnect_and_replay_once",
+                "t21_human_preview_and_send_refuse_unsupported_subchannel_transport"],
     "demo": ["t22_desktop_to_hub_review_restart_and_remote_delivery"],
 }
 REQUIRED["bundled-lib"] = REQUIRED["default-lib"]
@@ -158,13 +187,19 @@ def check_results(name, command, text, folder):
         counts = dict(zip(("passed", "failed", "ignored"), map(sum, zip(*totals))))
         return {**counts, "targets": len(totals)}
     if name == "vitest":
+        report = json.loads((folder / "vitest.json").read_text(encoding="utf-8"))
+        suites = {Path(s["name"]).name: s["assertionResults"] for s in report["testResults"]}
+        passed = set()
         for file in UI_FILES:
-            if not re.search(re.escape(file) + r" \([1-9]\d* tests?", text):
-                raise ValueError(f"missing desktop tests for {file}")
-        counts = re.search(r"Tests\s+(\d+) passed(?: \| (\d+) skipped)?", text)
-        if not counts or not int(counts[1]):
-            raise ValueError("missing desktop results")
-        return {"passed": int(counts[1]), "skipped": int(counts[2] or 0)}
+            cases = suites.get(file)
+            if not cases or any(case["status"] != "passed" for case in cases):
+                raise ValueError(f"missing, skipped or failing desktop tests in {file}")
+            passed.update(case["title"] for case in cases)
+        missing = set(UI_CASES) - passed
+        if missing:
+            raise ValueError(f"missing desktop cases: {sorted(missing)}")
+        return {"passed": report["numPassedTests"], "skipped": report["numPendingTests"],
+                "failed": report["numFailedTests"], "files": len(report["testResults"])}
     if name == "dsh-test":
         passed = re.search(r"\bpass\s+(\d+)", text)
         if not passed or not int(passed[1]):
@@ -243,6 +278,8 @@ def main():
             print(f"Running {name}", flush=True)
             log = folder / f"{name}.log"
             local = env.copy()
+            if name == "vitest":
+                cmd.extend(["--reporter=default", "--reporter=json", f"--outputFile.json={folder / 'vitest.json'}"])
             if name == "demo":
                 local.update(FLOCK_TEST_DESKTOP="1", FLOCK_JOINT_DEMO_TRACE=str(folder / "trace.json"))
             step = {"name": name, "cwd": cwd.relative_to(ROOT).as_posix(), "command": cmd}

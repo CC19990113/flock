@@ -589,7 +589,11 @@ it("only invokes the bound native session after an explicit message action", asy
   invoke.mockClear();
   const click = Object.assign(new Event("click", { bubbles: true, cancelable: true }), { detail: 0, button: 0 });
   Object.defineProperty(click, "target", { value: buttons[0] });
-  await act(async () => { app.ui.container.dispatchEvent(click); });
+  await act(async () => {
+    app.ui.container.dispatchEvent(click);
+    // openSession loads the Tauri bridge lazily on the first click.
+    await vi.dynamicImportSettled();
+  });
   expect(invoke.mock.calls).toEqual([["open_in_harness", {
     harnessKind: peer.harness_kind, sessionId: session.session_id, workspacePath: null, dispatchPreference: null,
   }]]);

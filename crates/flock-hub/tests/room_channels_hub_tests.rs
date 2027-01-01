@@ -364,6 +364,16 @@ impl Hub {
         }
     }
 
+    fn block_project_resolution(&self) {
+        // Only a known checkout is eligible for adapter Auto resolution.
+        self.state
+            .store
+            .set_room_workspace(ROOM, self._home.path().to_str(), None)
+            .unwrap()
+            .unwrap();
+        self.recorder.block_resolution.store(true, Ordering::SeqCst);
+    }
+
     async fn send(&self, content: &str, fields: Value) -> Result<ChannelSendResponse> {
         let mut body = request(content);
         body.as_object_mut()
@@ -637,7 +647,7 @@ async fn t02_unnamed_observer_and_sender_must_also_belong_to_the_channel_and_roo
 #[tokio::test]
 async fn member_removed_before_final_gate_check_leaves_no_channel_message_or_delivery() {
     let h = Hub::new();
-    h.recorder.block_resolution.store(true, Ordering::SeqCst);
+    h.block_project_resolution();
     let mut body = request("must be rejected");
     body.as_object_mut().unwrap().extend(
         json!({
@@ -651,14 +661,21 @@ async fn member_removed_before_final_gate_check_leaves_no_channel_message_or_del
     );
     let req: ChannelSendRequest = serde_json::from_value(body).unwrap();
     let state = Arc::clone(&h.state);
-    let send = tokio::spawn(async move { validate_and_enqueue_channel(&state, req).await });
-    h.recorder.entered.notified().await;
+    let send = validate_and_enqueue_channel(&state, req);
+    tokio::pin!(send);
+    tokio::select! {
+        entered = timeout(LIMIT, h.recorder.entered.notified()) => entered.unwrap(),
+        result = &mut send => panic!("route did not wait: {result:?}"),
+    }
     h.state
         .store
         .set_room_members(ROOM, &["alpha".to_owned()])
         .unwrap();
     h.recorder.release.notify_one();
-    assert!(matches!(send.await.unwrap(), Err(FlockError::PermissionDenied(_))));
+    assert!(matches!(
+        timeout(LIMIT, send).await.unwrap(),
+        Err(FlockError::PermissionDenied(_))
+    ));
     assert_eq!(h.state.store.list_room_channels(ROOM).unwrap().len(), 1);
     assert!(h.state.store.list_room_messages(ROOM, 20).unwrap().is_empty());
     assert!(h.state.store.list_deliveries(None, 20).unwrap().is_empty());
@@ -740,7 +757,7 @@ async fn hop_and_echo_guards_use_channel_history_before_limit() {
 #[tokio::test]
 async fn concurrent_first_sends_use_publication_order_for_channel_cursor_and_hops() {
     let h = Hub::new();
-    h.recorder.block_resolution.store(true, Ordering::SeqCst);
+    h.block_project_resolution();
     let delayed = h.send(
         "slow route",
         json!({
@@ -754,7 +771,6 @@ async fn concurrent_first_sends_use_publication_order_for_channel_cursor_and_hop
         result = &mut delayed => panic!("route did not wait: {result:?}"),
     }
     // Let a different sender win the first allocation while this route awaits its adapter.
-    sleep(Duration::from_millis(5)).await;
     let first = h
         .send(
             "first published",
@@ -766,7 +782,7 @@ async fn concurrent_first_sends_use_publication_order_for_channel_cursor_and_hop
         .unwrap();
     h.send("unrelated", json!({})).await.unwrap();
     h.recorder.release.notify_one();
-    let second = delayed.await.unwrap();
+    let second = timeout(LIMIT, delayed).await.unwrap().unwrap();
     assert_eq!(first.channel_id, second.channel_id);
     assert_eq!(h.message(&second).hop_count, 2);
     let read = h

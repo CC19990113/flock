@@ -4864,10 +4864,37 @@ mod tests {
                 && h.contains("old-room")
                 && h.contains("shared"))
         );
+        let project = tempfile::tempdir().unwrap();
+        let mut shared = state
+            .store
+            .get_session(&peer.id, "shared")
+            .unwrap()
+            .unwrap();
+        shared.workspace_path = Some(project.path().to_string_lossy().into_owned());
+        state.store.upsert_session(&shared).unwrap();
+        state.store.ensure_room(Some("same-project"), None).unwrap();
+        state
+            .store
+            .set_room_members("same-project", std::slice::from_ref(&peer.id))
+            .unwrap();
+        state
+            .store
+            .set_room_workspace("same-project", project.path().to_str(), None)
+            .unwrap();
+        let active = validate_and_enqueue(&state, req("same-project", SessionStrategy::Auto))
+            .await
+            .unwrap();
+        assert_eq!(active.deliveries[0].target_session, None);
         for id in ["old-room", "explicit-room"] {
             state.store.update_room(id, None, Some(true)).unwrap();
         }
-        let archived = validate_and_enqueue(&state, req("another-room", SessionStrategy::Auto))
+        // Archiving releases exclusivity. It does not, on its own, make
+        // this idle session a candidate for an unrelated project.
+        let unrelated = validate_and_enqueue(&state, req("another-room", SessionStrategy::Auto))
+            .await
+            .unwrap();
+        assert_eq!(unrelated.deliveries[0].target_session, None);
+        let archived = validate_and_enqueue(&state, req("same-project", SessionStrategy::Auto))
             .await
             .unwrap();
         assert_eq!(
