@@ -1263,8 +1263,12 @@ async fn resolve_initial_session(
 ) -> Result<Option<String>> {
     match strategy {
         SessionStrategy::Existing { session_id, .. } => Ok(Some(session_id.clone())),
-        SessionStrategy::New { .. } => {
-            resolve_reply_affinity_session(state, peer, room_id, reply_to).await
+        SessionStrategy::New { cwd, .. } => {
+            if cwd.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                Ok(None)
+            } else {
+                resolve_reply_affinity_session(state, peer, room_id, reply_to).await
+            }
         }
         SessionStrategy::Auto => {
             if !peer.permissions.allow_reuse_session {
@@ -3606,7 +3610,7 @@ mod tests {
                     peer_id: "peer-a".to_string(),
                     session_strategy: SessionStrategy::New {
                         title: Some("Reply".to_string()),
-                        cwd: Some("/tmp/reply".to_string()),
+                        cwd: None,
                     },
                     model: None,
                 }],
@@ -3634,6 +3638,53 @@ mod tests {
                 .hints
                 .iter()
                 .any(|hint| hint.contains("automatically routed") && hint.contains("sender-sid"))
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_to_new_route_with_explicit_cwd_keeps_new_session() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let target = test_peer("peer-a", flock_core::HarnessKind::Remote);
+        store.upsert_peer(&target).unwrap();
+        insert_reply_parent(&store, "room-reply", "peer-a", "sender-sid");
+        let state = Arc::new(HubState::new(store));
+
+        let response = validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".to_string()),
+                from_session: None,
+                room_id: Some("room-reply".to_string()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "peer-a".to_string(),
+                    session_strategy: SessionStrategy::New {
+                        title: Some("Reply".to_string()),
+                        cwd: Some("/tmp/reply".to_string()),
+                    },
+                    model: None,
+                }],
+                content: "answer".to_string(),
+                reply_to: Some("msg-parent".to_string()),
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.deliveries[0].target_session, None);
+        assert!(matches!(
+            response.deliveries[0].session_strategy,
+            SessionStrategy::New {
+                cwd: Some(ref c),
+                ..
+            } if c == "/tmp/reply"
+        ));
+        assert!(
+            !response
+                .hints
+                .iter()
+                .any(|hint| hint.contains("automatically routed"))
         );
     }
 
