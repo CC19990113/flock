@@ -404,12 +404,31 @@ async fn cross_room_reply_dispatches_to_the_sender_without_a_new_session() {
     run_queue_tick(&h.state).await.unwrap();
     // This current-thread test has not yielded to the spawned dispatch yet. Once
     // the worker claims a reply, a new room reader must not also take it.
-    assert_eq!(h.row(&d).status, DeliveryStatus::Dispatched);
+    let reserved = h.row(&d);
+    assert_eq!(reserved.status, DeliveryStatus::Dispatched);
+    assert_eq!(
+        reserved.wait_reason.as_deref(),
+        Some(flock_store::AWAITING_DISPATCH_START)
+    );
+    assert_eq!(reserved.attempts, 0);
     let inbox = h.state.hub_inbox();
     let late =
         || inbox.wait_room_messages(&h.state.store, ROOM, Some(AG), Some(SID), Some(&parent), 5);
     assert!(futures_util::poll!(Box::pin(late())).is_pending());
+    assert_eq!(h.row(&d), reserved);
+    // Neither a late subscription nor a duplicate room receipt transfers
+    // the already reserved reply away from the original push.
+    ack_consumed_room_deliveries(
+        &h.state,
+        AG,
+        Some(SID),
+        ROOM,
+        std::slice::from_ref(&d.message_id),
+    )
+    .await;
+    assert_eq!(h.row(&d), reserved);
     h.wait_delivered(&d).await;
+    assert_eq!(h.row(&d).attempts, 1);
     // A completed push must not be replayed by polling from the old cursor.
     assert!(futures_util::poll!(Box::pin(late())).is_pending());
     let unrelated = h.send(None, "new top-level task").await;

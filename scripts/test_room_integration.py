@@ -80,6 +80,8 @@ REQUIRED = {
                 "rc03_only_s2_claims_in_either_listener_order",
                 "t03_ack_requires_the_readers_store_session_channel_and_attempt",
                 "t03_tail_or_foreign_waiter_does_not_block_older_push",
+                "cross_room_reply_dispatches_to_the_sender_without_a_new_session",
+                "only_one_room_reader_can_absorb_the_reply_and_push_cannot_replay_it",
                 "t04_same_millisecond_requests_keep_deadlines_models_workspaces_and_parents",
                 "member_removed_before_final_gate_check_leaves_no_channel_message_or_delivery",
                 "concurrent_first_sends_use_publication_order_for_channel_cursor_and_hops",

@@ -1083,7 +1083,7 @@ fn claim_room_reply(
         return false;
     };
     current == *expected
-        && available_to_room_reader(&current)
+        && available_to_room_reader(&current, message)
         && can_claim(state, channel, &current, session, message)
         && ack_delivery(state, &current, session, now_unix_ms()).is_some()
 }
@@ -1268,7 +1268,7 @@ fn collect_room_messages_after(
                     // observer or paused stream cannot steal it from a live waiter.
                     if claimable
                         && let Some(state) = &owner
-                        && available_to_room_reader(&d)
+                        && available_to_room_reader(&d, &message)
                         && !inbox.awaiting_room_ack(state, &d.id)
                         && claim_room_reply(state, channel_id, &d, session, &message)
                     {
@@ -1276,7 +1276,7 @@ fn collect_room_messages_after(
                         visible = true;
                     }
                 } else {
-                    if claimable && available_to_room_reader(&d) {
+                    if claimable && available_to_room_reader(&d, &message) {
                         receipts.offered.push(d);
                     }
                     visible = true;
@@ -1439,18 +1439,20 @@ fn ack_delivery(
     Some(())
 }
 
-// Only an unstarted reservation can still yield its work to a room reader.
-// Re-reading an active push or an uncertain result cannot start it again.
-fn available_to_room_reader(d: &DeliveryRecord) -> bool {
+// Targeted replies are consumed by one reader or by the reserved push.
+// Ordinary room posts stay visible and can yield an unstarted reservation
+// to an exact-version ACK. Never re-offer running or uncertain work.
+fn available_to_room_reader(d: &DeliveryRecord, message: &ChatMessage) -> bool {
     d.status.is_pending()
-        || (d.status == DeliveryStatus::Dispatched
+        || (message.reply_to.is_none()
+            && d.status == DeliveryStatus::Dispatched
             && d.wait_reason.as_deref() == Some(AWAITING_DISPATCH_START))
 }
 
 // An explicit consumption receipt may arrive while a running adapter is
 // reporting its outcome. Neither an uncertain result nor a taken Pull qualifies.
-fn is_ack_candidate(d: &DeliveryRecord) -> bool {
-    available_to_room_reader(d)
+fn is_ack_candidate(d: &DeliveryRecord, message: &ChatMessage) -> bool {
+    available_to_room_reader(d, message)
         || (d.status == DeliveryStatus::Dispatched && d.wait_reason.is_none())
 }
 
@@ -1473,7 +1475,6 @@ fn acknowledge_offers(
     for d in offers {
         if d.room_id == room
             && d.target_peer == peer
-            && is_ack_candidate(&d)
             && state
                 .store
                 .message_channel_id(room, &d.message_id)
@@ -1482,6 +1483,7 @@ fn acknowledge_offers(
                 .as_deref()
                 == Some(channel)
             && let Ok(Some(message)) = state.store.get_message(&d.message_id)
+            && is_ack_candidate(&d, &message)
             && can_claim(state, channel, &d, session, &message)
             && ack_delivery(state, &d, session, now).is_some()
         {
