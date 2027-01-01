@@ -103,19 +103,92 @@ where
     cond().await
 }
 
+#[derive(Clone)]
+struct MockAdapterSender(mpsc::Sender<Value>);
+
+impl MockAdapterSender {
+    async fn send(&self, msg: WsAdapterMessage) -> Result<(), mpsc::error::SendError<Value>> {
+        self.0.send(json!(msg)).await
+    }
+
+    async fn finish_dsh_turn(&self, prompt: &Value) {
+        // Idle can precede the terminal frame. The bundled adapter keeps the
+        // dispatch reserved until the matching TurnCompleted arrives.
+        let session_id = prompt["session_id"].as_str().unwrap().to_owned();
+        self.send(WsAdapterMessage::SessionStateChanged {
+            peer_id: "dsh".into(),
+            session_id: session_id.clone(),
+            run_state: RunState::Idle,
+            title: None,
+            workspace_path: None,
+            summary: None,
+        })
+        .await
+        .unwrap();
+        let mut frame = json!(WsAdapterMessage::TurnCompleted {
+            peer_id: "dsh".into(),
+            session_id,
+            room_id: Some(prompt["room_id"].as_str().unwrap().to_owned()),
+            content: String::new(),
+        });
+        for field in ["request_id", "message_id"] {
+            frame[field] = json!(prompt[field].as_str().unwrap());
+        }
+        self.0.send(frame).await.unwrap();
+    }
+}
+
+async fn wait_for_goal_prompt(
+    worker: &TestNode,
+    task_id: &str,
+    injected: &StdMutex<Vec<(String, Value)>>,
+    index: usize,
+    timeout: Duration,
+) -> Value {
+    // Seeing an RPC on the socket can precede its ACK and the worker binding.
+    assert!(
+        wait_until(timeout, || async {
+            if worker.state.federation.active_inbound_task_count(task_id) != 0 {
+                return false;
+            }
+            let Some(task) = worker
+                .state
+                .store
+                .get_federation_inbound_task(task_id)
+                .unwrap()
+            else {
+                return false;
+            };
+            injected.lock().unwrap().get(index).is_some_and(|(_, prompt)| {
+                !task.awaiting_input
+                    && prompt["room_id"] == task.local_room_id
+                    && task.worker_session_id.as_deref().is_some_and(|sid| {
+                        !sid.is_empty()
+                            && !flock_core::is_new_session_key(sid)
+                            && prompt["session_id"] == sid
+                    })
+            })
+        })
+        .await,
+        "worker did not bind injection {index} to Goal task {task_id}"
+    );
+    injected.lock().unwrap()[index].1.clone()
+}
+
 async fn connect_mock_adapter_with_sessions(
     base_ws: &str,
     peer_token: &str,
     peer_id: &str,
     sessions: Vec<SessionRef>,
 ) -> (
-    mpsc::Sender<WsAdapterMessage>,
+    MockAdapterSender,
     Arc<StdMutex<Vec<(String, Value)>>>,
 ) {
     let url = format!("{base_ws}/ws/adapter/{peer_id}?token={peer_token}");
     let (ws_stream, _) = connect_async(&url).await.unwrap();
     let (mut write, mut read) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<WsAdapterMessage>(64);
+    let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
+    let out_tx = MockAdapterSender(out_tx);
     let injected = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
     let injected_clone = Arc::clone(&injected);
     let out_tx_clone = out_tx.clone();
@@ -133,6 +206,7 @@ async fn connect_mock_adapter_with_sessions(
     let peer_owned = peer_id.to_string();
     let sessions_for_loop = Arc::clone(&sessions_arc);
     tokio::spawn(async move {
+        let mut next_session = 0;
         while let Some(Ok(WsMsg::Text(txt))) = read.next().await {
             if let Ok(msg) = serde_json::from_str::<WsAdapterMessage>(&txt)
                 && let WsAdapterMessage::RpcRequest { id, method, params } = msg
@@ -157,11 +231,12 @@ async fn connect_mock_adapter_with_sessions(
                         })
                         .await;
                 } else if method == "create_session" {
+                    next_session += 1;
                     let _ = out_tx_clone
                         .send(WsAdapterMessage::RpcResponse {
                             id,
                             ok: true,
-                            result: Some(json!({ "session_id": "win-goal-sess-1" })),
+                            result: Some(json!({ "session_id": format!("win-goal-sess-{next_session}") })),
                             error: None,
                         })
                         .await;
@@ -1055,16 +1130,9 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
     assert_eq!(goal_res["tasks"][0]["workspace_path"], win_ws);
 
     // Wait for Win mock adapter to receive Goal task prompt
-    let got_task = wait_until(Duration::from_secs(6), || async {
-        !win_injected.lock().unwrap().is_empty()
-    })
-    .await;
-    assert!(got_task, "Win adapter should receive dispatched Goal task");
-    let first_prompt = win_injected.lock().unwrap()[0].1["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(first_prompt.contains(&task_id));
+    let first_prompt =
+        wait_for_goal_prompt(&node_win, &task_id, &win_injected, 0, Duration::from_secs(6)).await;
+    assert!(first_prompt["text"].as_str().unwrap().contains(&task_id));
 
     // Win worker reports needs_input
     let rep1 = http
@@ -1085,18 +1153,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .await
         .unwrap();
     assert_eq!(rep1.status().as_u16(), 200);
-    // Real DSH Desktop transitions the session back to Idle when its turn finishes after needs_input.
-    win_ws_tx
-        .send(WsAdapterMessage::SessionStateChanged {
-            peer_id: "dsh".into(),
-            session_id: "win-goal-sess-1".into(),
-            run_state: RunState::Idle,
-            title: None,
-            workspace_path: None,
-            summary: None,
-        })
-        .await
-        .unwrap();
+    win_ws_tx.finish_dsh_turn(&first_prompt).await;
 
     // Wait for Mac origin to transition task to needs_input
     let mac_sees_needs_input = wait_until(Duration::from_secs(5), || async {
@@ -1132,16 +1189,11 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .unwrap();
     assert_eq!(ans_resp.status().as_u16(), 200);
 
-    let got_answer_prompt = wait_until(Duration::from_secs(6), || async {
-        win_injected.lock().unwrap().len() >= 2
-    })
-    .await;
-    assert!(got_answer_prompt, "Win adapter should receive answer follow-up prompt");
-    let ans_text = win_injected.lock().unwrap()[1].1["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(ans_text.contains("x86_64-pc-windows-msvc"));
+    let answer =
+        wait_for_goal_prompt(&node_win, &task_id, &win_injected, 1, Duration::from_secs(6)).await;
+    assert_eq!(answer["session_id"], first_prompt["session_id"]);
+    assert_ne!(answer["request_id"], first_prompt["request_id"]);
+    assert!(answer["text"].as_str().unwrap().contains("x86_64-pc-windows-msvc"));
 
     // Win worker reports done -> Mac goal completes
     let rep2 = http
@@ -1162,6 +1214,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .await
         .unwrap();
     assert_eq!(rep2.status().as_u16(), 200);
+    win_ws_tx.finish_dsh_turn(&answer).await;
 
     let completed = wait_until(Duration::from_secs(5), || async {
         let g: Value = http
@@ -1694,22 +1747,11 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     )
     .await;
 
-    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+    let (win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
         &format!("ws://127.0.0.1:{}", node_win.addr.port()),
         &node_win.peer_token,
         "dsh",
-        vec![SessionRef {
-            peer_id: "dsh".into(),
-            session_id: "win-goal-sess-1".into(),
-            title: Some("Win CLI".into()),
-            workspace_path: None,
-            run_state: RunState::Idle,
-            summary: None,
-            updated_at: now_unix_secs(),
-        
-            stalled: false,
-            busy_since: None,
-        }],
+        vec![],
     )
     .await;
 
@@ -1820,22 +1862,8 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     let goal_id = goal_resp["goal"]["id"].as_str().unwrap().to_string();
     let task_id = goal_resp["tasks"][0]["id"].as_str().unwrap().to_string();
 
-    let got_t1 = wait_until(Duration::from_secs(5), || async {
-        !win_injected.lock().unwrap().is_empty()
-    })
-    .await;
-    assert!(got_t1, "Win worker should receive dispatched task");
-
-    let inbound = wait_until(Duration::from_secs(5), || async {
-        node_win
-            .state
-            .store
-            .get_federation_inbound_task(&task_id)
-            .unwrap()
-            .is_some()
-    })
-    .await;
-    assert!(inbound);
+    let first_prompt =
+        wait_for_goal_prompt(&node_win, &task_id, &win_injected, 0, Duration::from_secs(5)).await;
     let inbound_task = node_win
         .state
         .store
@@ -1847,7 +1875,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     flock_hub::federation::forward_inbound_goal_turn_finished(
         &node_win.state,
         &inbound_task,
-        Some("win-goal-sess-1"),
+        first_prompt["session_id"].as_str(),
         "Finished work",
     )
     .await;
@@ -1869,6 +1897,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
         done_on_mac,
         "verify_cmd should execute on Win worker and transition task on Mac to done"
     );
+    win_ws_tx.finish_dsh_turn(&first_prompt).await;
 
     // Also confirm Mac origin never locally executes verify_cmd for a remote task even if forwarded TurnFinished arrives directly
     let goal2: Value = http
@@ -1907,16 +1936,15 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
         .unwrap();
     let g2_id = goal2["goal"]["id"].as_str().unwrap().to_string();
     let t2_id = goal2["tasks"][0]["id"].as_str().unwrap().to_string();
-    let got_t2 = wait_until(Duration::from_secs(5), || async {
-        win_injected.lock().unwrap().len() >= 2
-    })
-    .await;
-    assert!(got_t2);
+    let second_prompt =
+        wait_for_goal_prompt(&node_win, &t2_id, &win_injected, 1, Duration::from_secs(5)).await;
+    assert_ne!(second_prompt["session_id"], first_prompt["session_id"]);
+    assert_ne!(second_prompt["room_id"], first_prompt["room_id"]);
 
     flock_hub::goal::handle_remote_task_turn_finished(
         &node_mac.state,
         &t2_id,
-        Some("win-goal-sess-1"),
+        second_prompt["session_id"].as_str(),
         Some("Unverified turn finish"),
         None,
     )
@@ -5586,6 +5614,16 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
         })
         .await;
         assert!(done, "Subcase {idx} should complete cleanly");
+        // The origin observes Done before the worker's HTTP response and
+        // dispatch cleanup finish. Drain that turn before dropping its server.
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                win_state.federation.active_inbound_task_count(&task_id) == 0
+                    && win_state.store.get_federation_inbound_task(&task_id).unwrap().is_none()
+            })
+            .await,
+            "Subcase {idx} did not drain its worker turn"
+        );
         assert_eq!(busy.busy_defer_count(), 0);
         assert_eq!(dispatches.lock().unwrap().len(), 2);
         if is_hang {
@@ -5609,7 +5647,10 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 }
             );
         }
+        // Break the Hub -> adapter -> Hub test fixture cycle.
+        win_state_slot.lock().unwrap().take();
         win_srv.abort();
+        let _ = win_srv.await;
     }
 }
 
@@ -8269,13 +8310,12 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         "dsh",
         vec![SessionRef {
             peer_id: "dsh".into(),
-            session_id: "win-goal-sess-1".into(),
+            session_id: "win-preexisting".into(),
             title: Some("Win Goal Session".into()),
             workspace_path: Some(win_ws.clone()),
             run_state: RunState::Idle,
             summary: None,
             updated_at: now_unix_secs(),
-        
             stalled: false,
             busy_since: None,
         }],
@@ -8354,12 +8394,9 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
     let task_id = created_goal["tasks"][0]["id"].as_str().unwrap().to_string();
 
     // Wait for initial goal dispatch to arrive on Windows adapter.
-    assert!(
-        wait_until(Duration::from_secs(8), || async {
-            !win_inj.lock().unwrap().is_empty()
-        })
-        .await
-    );
+    let first_prompt =
+        wait_for_goal_prompt(&node_win, &task_id, &win_inj, 0, Duration::from_secs(8)).await;
+    assert!(first_prompt["text"].as_str().unwrap().contains(&task_id));
 
     // Windows worker reports needs_input.
     let rep1 = http
@@ -8373,24 +8410,14 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
             status: GoalTaskStatus::NeedsInput,
             summary: None,
             question: Some("What is the iroh code?".into()),
-            session_id: Some("win-goal-sess-1".into()),
+            session_id: Some(first_prompt["session_id"].as_str().unwrap().into()),
             from_peer: Some("dsh".into()),
         })
         .send()
         .await
         .unwrap();
     assert_eq!(rep1.status().as_u16(), 200);
-    win_ws_tx
-        .send(WsAdapterMessage::SessionStateChanged {
-            peer_id: "dsh".into(),
-            session_id: "win-goal-sess-1".into(),
-            run_state: RunState::Idle,
-            title: None,
-            workspace_path: None,
-            summary: None,
-        })
-        .await
-        .unwrap();
+    win_ws_tx.finish_dsh_turn(&first_prompt).await;
 
     // Mac sees NeedsInput on the Goal task.
     assert!(
@@ -8416,15 +8443,15 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         })
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap();
 
-    assert!(
-        wait_until(Duration::from_secs(8), || async {
-            win_inj.lock().unwrap().len() >= 2
-        })
-        .await,
-        "Windows worker did not receive goal_answer over iroh"
-    );
+    let answer =
+        wait_for_goal_prompt(&node_win, &task_id, &win_inj, 1, Duration::from_secs(8)).await;
+    assert_eq!(answer["session_id"], first_prompt["session_id"]);
+    assert_ne!(answer["request_id"], first_prompt["request_id"]);
+    assert!(answer["text"].as_str().unwrap().contains("IROH-PASS-42"));
 
     // Windows worker finishes and reports done.
     http.post(format!(
@@ -8437,12 +8464,15 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         status: GoalTaskStatus::Done,
         summary: Some("DONE_WITH_IROH-PASS-42".into()),
         question: None,
-        session_id: Some("win-goal-sess-1".into()),
+        session_id: Some(answer["session_id"].as_str().unwrap().into()),
         from_peer: Some("dsh".into()),
     })
     .send()
     .await
+    .unwrap()
+    .error_for_status()
     .unwrap();
+    win_ws_tx.finish_dsh_turn(&answer).await;
 
     assert!(
         wait_until(Duration::from_secs(6), || async {
