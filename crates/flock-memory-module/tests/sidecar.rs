@@ -247,6 +247,51 @@ fn sidecar_rejects_empty_token() {
 }
 
 #[test]
+fn sidecar_captures_a_draft_without_a_preview_request() {
+    use flock_memory_module::vault::VaultStore;
+    use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+
+    let dir = tempdir().unwrap();
+    let index = dir.path().join("sessiongraph.db");
+    SessionGraphEngine::new(SessionGraphConfig::isolated(&index))
+        .index(Default::default())
+        .unwrap();
+    rusqlite::Connection::open(index).unwrap().execute_batch(
+        "INSERT INTO session(id, source, workspace, created_at, last_at, source_path, source_mtime, source_size)
+         VALUES ('codex-1', 'chatgpt', '/dev/repo', 1, 2, 'log', 2, 10);
+         INSERT INTO entry(session_id, seq, time, kind, text)
+         VALUES ('codex-1', 1, 2, 'user', 'Remember that tests run offline')",
+    ).unwrap();
+    let mut child = Command::new(bin())
+        .env("FLOCK_MODULE_TOKEN", "test-auto-capture")
+        .args(["serve", "--port", "0", "--flock-home"])
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(read_ready_line(&mut child)["type"], "ready");
+    let store = VaultStore::from_home(dir.path());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(snapshot) = store.snapshot(&Default::default())
+            && let [note] = snapshot.notes.as_slice()
+        {
+            assert!(note.draft);
+            assert_eq!(note.content, "Remember that tests run offline");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no automatic draft after startup"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn sidecar_ready_auth_etag_roundtrip_and_stdin_eof_shutdown() {
     let dir = tempdir().unwrap();
     let token = "test-loopback-bearer";

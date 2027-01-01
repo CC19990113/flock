@@ -60,6 +60,7 @@ pub struct ModuleManager {
     config: RwLock<ModulesConfig>,
     worktree_sidecar: RwLock<Option<SidecarProcess>>,
     worktree_started: watch::Sender<()>,
+    tool_list_changed: watch::Sender<()>,
     memory_sidecar: RwLock<Option<SidecarProcess>>,
     operations: HashMap<ModuleId, TokioMutex<Operation>>,
     shutting_down: AtomicBool,
@@ -90,6 +91,7 @@ impl ModuleManager {
             config: RwLock::new(initial_cfg),
             worktree_sidecar: RwLock::new(None),
             worktree_started: watch::channel(()).0,
+            tool_list_changed: watch::channel(()).0,
             memory_sidecar: RwLock::new(None),
             operations: ModuleId::ALL
                 .into_iter()
@@ -137,7 +139,21 @@ impl ModuleManager {
                 }
             }
         }
+        self.notify_tool_config_change(&previous, &loaded);
         Ok(loaded)
+    }
+
+    pub(crate) fn tool_list_changes(&self) -> watch::Receiver<()> {
+        self.tool_list_changed.subscribe()
+    }
+
+    fn notify_tool_config_change(&self, old: &ModulesConfig, new: &ModulesConfig) {
+        if [ModuleId::Memory, ModuleId::Worktree]
+            .into_iter()
+            .any(|id| old.entry(id).enabled != new.entry(id).enabled)
+        {
+            self.tool_list_changed.send_replace(());
+        }
     }
 
     fn require_active(&self) -> Result<()> {
@@ -175,10 +191,22 @@ impl ModuleManager {
     /// Clients can cache the tool list across sidecar startup and restarts.
     /// Check installation without probing or changing a running process.
     pub(crate) async fn is_module_discoverable(&self, id: ModuleId) -> bool {
+        self.is_module_discoverable_with(id, discover_binary).await
+    }
+
+    async fn is_module_discoverable_with(
+        &self,
+        id: ModuleId,
+        discover: impl FnOnce(
+            ModuleId,
+            &Path,
+            &flock_core::ModuleEntryConfig,
+        ) -> Option<super::installer::DiscoveredBinary>,
+    ) -> bool {
         let entry = self.config.read().await.entry(id).clone();
         entry.enabled
             && !self.shutting_down.load(Ordering::Acquire)
-            && discover_binary(id, &self.flock_home, &entry).is_some()
+            && discover(id, &self.flock_home, &entry).is_some()
     }
 
     pub async fn is_module_ready(&self, id: ModuleId) -> bool {
@@ -224,6 +252,7 @@ impl ModuleManager {
         }
         let failed = guard.take();
         drop(guard);
+        self.tool_list_changed.send_replace(());
         let error = health
             .err()
             .map(|err| err.to_string())
@@ -274,6 +303,7 @@ impl ModuleManager {
         let mut next = self.validated_config(&cfg)?;
         f(next.entry_mut(id));
         save_modules_config(&self.config_path, &next)?;
+        self.notify_tool_config_change(&cfg, &next);
         *cfg = next.clone();
         Ok(next)
     }
@@ -432,6 +462,7 @@ impl ModuleManager {
                     return Ok(());
                 }
                 if let Some(old) = guard.take() {
+                    self.tool_list_changed.send_replace(());
                     old.stop().await;
                 }
             }
@@ -449,6 +480,9 @@ impl ModuleManager {
                     )));
                 }
                 *slot.write().await = Some(proc);
+                // list_tools also gates on readiness. A client may already have
+                // refreshed while a newly enabled sidecar was still starting.
+                self.tool_list_changed.send_replace(());
                 if id == ModuleId::Worktree {
                     self.worktree_started.send_replace(());
                 }
@@ -478,6 +512,9 @@ impl ModuleManager {
         };
         let proc = slot.write().await.take();
         if let Some(proc) = proc {
+            if self.is_module_enabled(id).await {
+                self.tool_list_changed.send_replace(());
+            }
             proc.stop().await;
         }
     }
@@ -500,11 +537,24 @@ impl ModuleManager {
         state: &Arc<HubState>,
         id: ModuleId,
     ) -> Result<ModuleStatusSnapshot> {
+        self.enable_with_discovery(state, id, discover_binary).await
+    }
+
+    async fn enable_with_discovery(
+        &self,
+        state: &Arc<HubState>,
+        id: ModuleId,
+        discover: impl FnOnce(
+            ModuleId,
+            &Path,
+            &flock_core::ModuleEntryConfig,
+        ) -> Option<super::installer::DiscoveredBinary>,
+    ) -> Result<ModuleStatusSnapshot> {
         let op = self.operations[&id].lock().await;
         self.require_active()?;
         op.require_idle(id)?;
         let cfg = self.config_snapshot().await;
-        let discovered = discover_binary(id, &self.flock_home, cfg.entry(id)).ok_or_else(|| {
+        let discovered = discover(id, &self.flock_home, cfg.entry(id)).ok_or_else(|| {
             ModuleRequiredPayload::new(
                 id,
                 format!("cannot enable module '{id}': binary is not installed"),
@@ -1205,8 +1255,11 @@ cp ../../candidate node_modules/@flock-hub/worktree/vendor/flock-worktree
             matches!(err, FlockError::ModuleRequired { ref module, .. } if module == "worktree")
         );
 
+        // Cargo adds target/debug to PATH, which may contain a real sidecar.
         let enable_err = mgr
-            .enable_module(&state, ModuleId::Memory)
+            .enable_with_discovery(&state, ModuleId::Memory, |id, home, cfg| {
+                crate::modules::installer::discover_binary_with_env(id, home, cfg, None, None, &[])
+            })
             .await
             .unwrap_err();
         assert!(
@@ -1224,7 +1277,12 @@ cp ../../candidate node_modules/@flock-hub/worktree/vendor/flock-worktree
         cfg.modules.memory.enabled = true;
         save_modules_config(mgr.config_path(), &cfg).unwrap();
         mgr.reload_config().await.unwrap();
-        assert!(!mgr.is_module_discoverable(ModuleId::Memory).await);
+        assert!(
+            !mgr.is_module_discoverable_with(ModuleId::Memory, |id, home, cfg| {
+                crate::modules::installer::discover_binary_with_env(id, home, cfg, None, None, &[])
+            })
+            .await
+        );
     }
 
     #[cfg(unix)]

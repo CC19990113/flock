@@ -36,9 +36,9 @@ Flock's Antigravity plugin ships native lifecycle hooks (`hooks.json`) that auto
 
 ## Local memory with `flock_memory`
 
-- When available, start each session with `flock_memory(action="context", workspace="<absolute path or Vault partition>", max_tokens=500)`. Search published notes with `action="index", mode="vault", query="…"`. Use `mode="combined"` with the exact absolute workspace path to see local history separately.
-- When the user states a durable preference (`type="user"`), corrects recurring behavior (`feedback`), or confirms a project decision (`project`), proactively call `vault_save` with a short, actionable `content`. Use `scope="workspace"` and `workspace` for project rules. Reserve `global` for cross-project preferences. Skip secrets, guesses and one-off task details.
-- Check `vault_list` for duplicates before writing. Reuse the note's `id` and `if_match` ETag for updates. Use `vault_delete` only for a confirmed target in its original scope. Preview `vault_consolidate` with `dry_run=true` before applying changes. All mutations and consolidation previews require admin access.
+- When available, start each session with `flock_memory(action="context", workspace="<absolute path or Vault partition>", max_tokens=500)`. Only published notes appear in startup context. Search published notes with `action="index", mode="vault", query="…"`. Use `mode="combined"` with the exact absolute workspace path to see local history separately.
+- When the user states a durable preference (`type="user"`), corrects recurring behavior (`feedback`), or confirms a project decision (`project`), proactively call `vault_save` with a short, actionable `content`. Use `scope="workspace"` and `workspace` for project rules. Reserve `global` for cross-project preferences. Leave automatic drafts for review. Skip secrets, guesses, unconfirmed suggestions, and one-off task details.
+- Check `vault_list` for duplicates before writing. Reuse the note's `id` and `if_match` ETag for updates. Use `vault_delete` only for a confirmed target in its original scope. Preview `vault_consolidate` with `dry_run=true` before applying changes. All mutations and consolidation previews require admin access; if the module reports `module_not_ready`, retry after startup.
 
 ## Autonomous Discovery & Session Strategy
 

@@ -994,8 +994,21 @@ impl HubState {
         };
         let mut cfg = serde_json::from_str::<SessionGraphUserConfig>(&raw).unwrap_or_default();
         let registered = self.registered_sessiongraph_sources();
-        cfg.enabled_sources
-            .retain(|s| registered.contains(s.as_str()));
+        // Older setups may use an adapter slug (notably codex) instead of its
+        // scanner ID. Preserve the saved selection and ignore absent plugins.
+        let mut seen = HashSet::new();
+        cfg.enabled_sources.retain_mut(|source| {
+            if !registered.contains(source.as_str()) {
+                let Some(id) =
+                    flock_sessiongraph::path_identity::canonical_sessiongraph_source(source)
+                        .filter(|id| registered.contains(id))
+                else {
+                    return false;
+                };
+                *source = id.to_owned();
+            }
+            seen.insert(source.clone())
+        });
         cfg
     }
 
@@ -2285,7 +2298,10 @@ pub(crate) mod sessiongraph_tests {
                 cfg: &SessionGraphConfig,
                 previous: Option<&ExistingIndex>,
             ) -> ScanOutcome<DiscoveredSession> {
+                // A fresh index gets Some(empty) so incremental scanners can
+                // distinguish a cold start from an unreadable prior snapshot.
                 let issues = previous
+                    .filter(|_| cfg.index_path.is_file())
                     .map(|_| ScanIssue {
                         path: self.0.join("locked"),
                         health: ScanHealth::SharingViolation,
@@ -2323,16 +2339,19 @@ pub(crate) mod sessiongraph_tests {
         assert_eq!(scan.health, ScanHealth::PermissionDenied);
         assert_eq!(scan.root.as_ref(), Some(&root));
         assert_eq!(scan.issues[0].path, root.join("private"));
+        // Only the second real run has a prior snapshot.
+        assert!(
+            engine
+                .index(IndexRequest::default())
+                .unwrap()
+                .failed
+                .is_empty()
+        );
         let indexed = scanner.scan_for_index(cfg, Some(&ExistingIndex::new()));
         assert_eq!(indexed.health, ScanHealth::SharingViolation);
         assert_eq!(indexed.root.as_ref(), Some(&root));
         assert_eq!(indexed.issues[0].path, root.join("locked"));
 
-        // A fresh index supplies an empty snapshot. The probe reports every
-        // supplied snapshot, including that first one, as a sharing violation.
-        let first = engine.index(IndexRequest::default()).unwrap();
-        assert_eq!(first.failed.len(), 1);
-        assert!(first.failed[0].reason.contains("previous snapshot present"));
         let progress = Mutex::new(Vec::new());
         engine
             .index_with_progress(IndexRequest::default(), |p| {
@@ -2351,10 +2370,17 @@ pub(crate) mod sessiongraph_tests {
     pub(crate) fn fixture(
         on_scan: impl Fn() + Send + Sync + 'static,
     ) -> (tempfile::TempDir, Arc<HubState>) {
-        struct Scanner<F>(F);
+        fixture_with_scanner("test", on_scan)
+    }
+
+    fn fixture_with_scanner(
+        source: &'static str,
+        on_scan: impl Fn() + Send + Sync + 'static,
+    ) -> (tempfile::TempDir, Arc<HubState>) {
+        struct Scanner<F>(F, &'static str);
         impl<F: Fn() + Send + Sync> SessionSourceScanner for Scanner<F> {
             fn source_id(&self) -> &'static str {
-                "test"
+                self.1
             }
 
             fn scan(&self, _: &SessionGraphConfig) -> Vec<DiscoveredSession> {
@@ -2375,7 +2401,7 @@ pub(crate) mod sessiongraph_tests {
         let mut engine = SessionGraphEngine::new(SessionGraphConfig::isolated(
             dir.path().join("sessiongraph.db"),
         ));
-        engine.replace_scanner(Box::new(Scanner(on_scan)));
+        engine.replace_scanner(Box::new(Scanner(on_scan, source)));
         let state = HubState::with_options(
             FlockStore::open(dir.path()).unwrap(),
             None,
@@ -2384,6 +2410,39 @@ pub(crate) mod sessiongraph_tests {
             Arc::new(LiveHarnessManager),
         );
         (dir, state)
+    }
+
+    #[tokio::test]
+    async fn default_index_scans_registered_codex_and_respects_saved_sources() {
+        let scanned = Arc::new(AtomicBool::new(false));
+        let flag = scanned.clone();
+        let source = sessiongraph_source_for_harness(HarnessKind::ChatGpt).unwrap();
+        assert_eq!(source, "chatgpt");
+        let (_dir, state) =
+            fixture_with_scanner(source, move || flag.store(true, Ordering::Relaxed));
+        let mut rx = state.ui_tx.subscribe();
+        let run = state.request_query_index(IndexRequest::default()).unwrap();
+        run.task.unwrap().await.unwrap().unwrap();
+        let progress = terminal(&mut rx).await;
+        for id in ["chatgpt", "dsh", "antigravity", "flock_rooms"] {
+            assert!(progress.per_source.iter().any(|s| s.source == id), "{id}");
+        }
+        assert!(scanned.swap(false, Ordering::Relaxed));
+        let mut cfg = SessionGraphUserConfig {
+            initialized: true,
+            enabled_sources: vec!["codex".into(), "chatgpt".into(), "absent".into()],
+            updated_at: 1,
+        };
+        state.save_sessiongraph_user_config(&cfg).unwrap();
+        assert_eq!(
+            state.load_sessiongraph_user_config().enabled_sources,
+            ["chatgpt"]
+        );
+        cfg.enabled_sources = vec!["flock_rooms".into()];
+        state.save_sessiongraph_user_config(&cfg).unwrap();
+        let run = state.request_query_index(IndexRequest::default()).unwrap();
+        run.task.unwrap().await.unwrap().unwrap();
+        assert!(!scanned.load(Ordering::Relaxed));
     }
 
     pub(crate) async fn serve(router: axum::Router) -> SocketAddr {

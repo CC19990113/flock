@@ -91,14 +91,44 @@ const MEMORY_SCOPES: [&str; 4] = ["global", "workspace", "agent", "shared"];
 const MEMORY_TYPES: [&str; 4] = ["user", "feedback", "project", "reference"];
 const MEMORY_CONTEXT_MAX_TOKENS: usize = memory_v2::CONTEXT_TOKEN_LIMIT;
 
+struct ToolSubscription(tokio::task::JoinHandle<()>);
+
+impl Drop for ToolSubscription {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct FlockMcpServer {
     state: Arc<HubState>,
+    // One handler per HTTP session. Clones and repeated initialized messages
+    // share a subscription, dropped with the last handler for this session.
+    subscription: Arc<std::sync::OnceLock<ToolSubscription>>,
 }
 
 impl FlockMcpServer {
     pub fn new(state: Arc<HubState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            subscription: Default::default(),
+        }
+    }
+
+    fn subscribe_tools(&self, peer: rmcp::service::Peer<RoleServer>) {
+        self.subscription.get_or_init(|| {
+            let mut changes = self.state.modules.tool_list_changes();
+            ToolSubscription(tokio::spawn(async move {
+                while changes.changed().await.is_ok() {
+                    if peer.is_transport_closed() {
+                        break;
+                    }
+                    if let Err(error) = peer.notify_tool_list_changed().await {
+                        tracing::debug!(%error, "MCP tool list notification failed");
+                    }
+                }
+            }))
+        });
     }
 }
 
@@ -3423,11 +3453,26 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
     })
 }
 
-#[tool_handler(
-    name = "flock",
-    instructions = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context', workspace='<full path or configured Vault partition>'). Search published local rules with flock_memory(action='index', mode='vault', query='...', workspace='<path or partition>'). Use mode='combined' with an exact absolute workspace for separate history evidence. Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools."
-)]
+const MCP_INSTRUCTIONS: &str = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context', workspace='<full path or configured Vault partition>'). Search published local rules with flock_memory(action='index', mode='vault', query='...', workspace='<path or partition>'). Use mode='combined' with an exact absolute workspace for separate history evidence. Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools.";
+
+#[tool_handler]
 impl rmcp::ServerHandler for FlockMcpServer {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+        .with_server_info(Implementation::new("flock", env!("CARGO_PKG_VERSION")))
+        .with_instructions(MCP_INSTRUCTIONS)
+    }
+
+    async fn on_initialized(&self, context: rmcp::service::NotificationContext<RoleServer>) {
+        self.subscribe_tools(context.peer);
+    }
+
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
@@ -3815,6 +3860,13 @@ mod tests {
         let state = HubState::new(store);
         let server = FlockMcpServer::new(state);
         let info = server.get_info();
+        assert_eq!(
+            info.capabilities
+                .tools
+                .as_ref()
+                .and_then(|t| t.list_changed),
+            Some(true)
+        );
         let instructions = info.instructions.as_deref().unwrap_or("");
         for needle in [
             "flock_memory",
@@ -5177,6 +5229,53 @@ srv.shutdown()
             assert_eq!(data["module"], id);
             assert_eq!(data["retryable"], true);
         }
+    }
+
+    #[tokio::test]
+    async fn connected_peers_receive_module_tool_list_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = vault_test_state(dir.path(), &dir.path().join("sg.db"));
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let server = FlockMcpServer::new(state.clone());
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let sink = futures_util::sink::unfold(
+                tx,
+                |tx, msg: rmcp::service::TxJsonRpcMessage<RoleServer>| async move {
+                    tx.send(serde_json::to_value(msg).unwrap()).unwrap();
+                    Ok::<_, std::io::Error>(tx)
+                },
+            );
+            let service = rmcp::service::serve_directly(
+                server.clone(),
+                (Box::pin(sink), futures_util::stream::pending()),
+                None,
+            );
+            server.subscribe_tools(service.peer().clone());
+            server.subscribe_tools(service.peer().clone());
+            clients.push((service, rx));
+        }
+        let mut config = state.modules.config_snapshot().await;
+        for id in [ModuleId::Memory, ModuleId::Worktree] {
+            for enabled in [true, false] {
+                config.entry_mut(id).enabled = enabled;
+                flock_core::save_modules_config(state.modules.config_path(), &config).unwrap();
+                state.modules.reload_config().await.unwrap();
+                for (_, rx) in &mut clients {
+                    let msg = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(msg["method"], "notifications/tools/list_changed");
+                }
+            }
+        }
+        let changes = state.modules.tool_list_changes();
+        state.modules.reload_config().await.unwrap();
+        config.entry_mut(ModuleId::Iroh).enabled = true;
+        flock_core::save_modules_config(state.modules.config_path(), &config).unwrap();
+        state.modules.reload_config().await.unwrap();
+        assert!(!changes.has_changed().unwrap());
     }
 
     #[tokio::test]

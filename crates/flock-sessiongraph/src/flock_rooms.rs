@@ -135,7 +135,7 @@ fn scan_snapshot(
         let room_id: String = room.get(0)?;
         let mut digest = RoomDigest::new();
         digest.row(b'R', room)?;
-        let meta = participants.read(&room_id, Some(&mut digest))?;
+        let meta = participants.read(&room_id, Some(&mut digest), false)?;
         // Include the resolved workspace, not the physical rowids used to
         // break ties. Renumbering rows alone must not change the watermark.
         digest.update(b"W");
@@ -248,6 +248,7 @@ impl<'a> Participants<'a> {
         &mut self,
         room_id: &str,
         mut digest: Option<&mut RoomDigest>,
+        collect_links: bool,
     ) -> rusqlite::Result<RoomMeta> {
         let mut meta = RoomMeta::default();
         let mut seen = HashSet::new();
@@ -267,7 +268,7 @@ impl<'a> Participants<'a> {
                 meta.session_updated = meta.session_updated.max(row.get(4)?);
                 if let Some(hash) = digest.as_deref_mut() {
                     hash.row(kind, row)?;
-                } else {
+                } else if collect_links {
                     let peer: String = row.get(0)?;
                     let session: Option<String> = row.get(1)?;
                     let peer = peer.trim();
@@ -344,7 +345,7 @@ pub fn parse_flock_room(
     };
 
     let meta = Participants::prepare(&conn, false)
-        .and_then(|mut queries| queries.read(room_id, None))
+        .and_then(|mut queries| queries.read(room_id, None, true))
         .map_err(|e| format!("read room participants: {e}"))?;
     let last_at = updated_at.max(created_at).max(meta.last_at);
     let raw_title = redact_owned(&raw_title);
@@ -431,7 +432,50 @@ pub(crate) fn read_flock_room_raw_events(
     Ok(out)
 }
 
-fn open_flock_ro(path: &Path) -> Result<Connection, String> {
+// Room bodies stay out of the general search index. Recheck the workspace and
+// message count in one snapshot before using the index's event coordinates.
+pub(crate) fn learning_turns(
+    db: &mut Connection,
+    room_id: &str,
+    workspace: &str,
+    turns: i64,
+) -> rusqlite::Result<Vec<crate::query::LearningInput>> {
+    let tx = db.transaction()?;
+    let mut stmt = tx.prepare(
+        "SELECT CASE WHEN from_peer = 'human' THEN substr(content, 1, 321) END
+         FROM messages WHERE room_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 256",
+    )?;
+    let mut inputs = Vec::new();
+    let mut next_user_seq = None;
+    for (offset, row) in stmt
+        .query_map([room_id], |r| r.get::<_, Option<String>>(0))?
+        .enumerate()
+    {
+        let Some(text) = row? else { continue };
+        let seq = turns - offset as i64;
+        if (4..=320).contains(&text.chars().count()) && !crate::vault::scan_for_secrets(&text) {
+            inputs.push(crate::query::LearningInput {
+                source: "flock_rooms".into(),
+                session_id: room_id.into(),
+                seq,
+                next_user_seq,
+                text,
+            });
+        }
+        next_user_seq = Some(seq);
+    }
+    if !inputs.is_empty() {
+        // Avoid walking participants for agent-only rooms. No session links
+        // need to be materialized during a learning pass.
+        let meta = Participants::prepare(&tx, false)?.read(room_id, None, false)?;
+        if meta.workspace != workspace || meta.turns != turns {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(inputs)
+}
+
+pub(crate) fn open_flock_ro(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

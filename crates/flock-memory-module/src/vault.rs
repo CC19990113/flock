@@ -1161,6 +1161,7 @@ fn publish<'a>(
 pub struct VaultStore {
     root: PathBuf,
     index_path: Option<PathBuf>,
+    room_db: Option<PathBuf>,
 }
 
 impl VaultStore {
@@ -1169,12 +1170,14 @@ impl VaultStore {
         Self {
             root: root.into(),
             index_path: None,
+            room_db: None,
         }
     }
     fn with_index(home: &FsPath, index_path: &FsPath) -> Self {
         Self {
             root: home.join("memory"),
             index_path: Some(index_path.to_owned()),
+            room_db: Some(home.join("flock.db")),
         }
     }
     pub fn from_home(home: impl AsRef<FsPath>) -> Self {
@@ -1183,14 +1186,16 @@ impl VaultStore {
     pub fn with_root_and_index(root: impl Into<PathBuf>, index_path: Option<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            room_db: None,
             index_path,
         }
     }
     pub fn from_state(state: &MemoryState) -> Self {
-        Self::with_root_and_index(
-            state.memory_dir.clone(),
-            Some(state.sessiongraph_db.clone()),
-        )
+        Self {
+            root: state.memory_dir.clone(),
+            index_path: Some(state.sessiongraph_db.clone()),
+            room_db: Some(state.home.join("flock.db")),
+        }
     }
 
     // Markdown has already committed. Never report a failed save after that
@@ -2501,7 +2506,12 @@ mod tests {
             if meta.is_dir() {
                 snapshot.extend(disk(&path));
             } else {
-                let bytes = fs::read(&path).unwrap();
+                // Windows denies even a read of an exclusively locked empty .vault.lock.
+                let bytes = if meta.len() == 0 {
+                    Vec::new()
+                } else {
+                    fs::read(&path).unwrap()
+                };
                 snapshot.insert(path, (meta.modified().unwrap(), bytes));
             }
         }

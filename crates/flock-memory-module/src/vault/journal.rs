@@ -65,9 +65,12 @@ fn valid_target(relative: &FsPath) -> bool {
         [".archive", key, file] => {
             key.len() == 64
                 && key.bytes().all(|b| b.is_ascii_hexdigit())
-                && file.starts_with("sha256:")
-                && file.ends_with(".snapshot")
-                && !file.contains(['/', '\\'])
+                && file
+                    .strip_prefix(conflicts::ARCHIVE_PREFIX)
+                    .and_then(|name| name.strip_suffix(".snapshot"))
+                    .is_some_and(|hash| {
+                        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
         }
         ["global" | "shared" | "workspaces" | "agents", INDEX] => true,
         ["workspaces" | "agents", name, INDEX] => component(name, "scope").is_ok(),

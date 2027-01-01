@@ -2132,6 +2132,24 @@ mod tests {
     }
 
     #[test]
+    fn default_index_includes_registered_chatgpt_and_other_adapter_sources() {
+        let dir = TempDir::new().unwrap();
+        let index = dir.path().join("sg.db");
+        let mut engine = SessionGraphEngine::new(SessionGraphConfig::isolated(&index));
+        for source in ["chatgpt", "claude", "pi"] {
+            engine.replace_scanner(Box::new(OutcomeScanner {
+                source,
+                outcome: ScanOutcome::from_parts(vec![outcome_session(source)], vec![], None),
+            }));
+        }
+        engine.index(IndexRequest::default()).unwrap();
+        let inputs = query::recent_learning_inputs(&index, "/workspace").unwrap();
+        let mut sources: Vec<_> = inputs.iter().map(|turn| turn.source.as_str()).collect();
+        sources.sort_unstable();
+        assert_eq!(sources, ["chatgpt", "claude", "pi"]);
+    }
+
+    #[test]
     fn custom_scanner_trait_plugs_into_engine() {
         struct MockScanner;
         impl SessionSourceScanner for MockScanner {
@@ -2601,7 +2619,10 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO messages (id, room_id, from_peer, from_session, content, created_at) VALUES ('m1', 'room-ws', 'antigravity', 'sess-ag-ws', 'hi', 200)",
+                "INSERT INTO messages (id, room_id, from_peer, from_session, content, created_at) VALUES ('m1', 'room-ws', 'antigravity', 'sess-ag-ws', 'Always use yarn', 200),
+                ('h1', 'room-ws', 'human', NULL, '默认用 pnpm', 201),
+                ('a1', 'room-ws', 'chatgpt', NULL, 'Always use npm', 202),
+                ('h2', 'room-ws', 'human', NULL, 'ok', 203)",
                 [],
             )
             .unwrap();
@@ -2657,6 +2678,14 @@ mod tests {
         assert_eq!(ws_search["total"], 1);
         assert_eq!(ws_search["hits"][0]["sessionId"], "room-ws");
         assert_eq!(ws_search["hits"][0]["workspace"], "/Users/admin/www/flock");
+        let inputs =
+            query::recent_learning_inputs(&root.join("sg.db"), "/Users/admin/www/flock").unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].text, "默认用 pnpm");
+        assert_eq!(inputs[0].source, "flock_rooms");
+        assert_eq!(inputs[0].session_id, "room-ws");
+        assert_eq!(inputs[0].seq, 2);
+        assert_eq!(inputs[0].next_user_seq, Some(4));
 
         let deliv_sess = engine
             .query(SessionGraphQuery {

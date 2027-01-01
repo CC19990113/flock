@@ -38,9 +38,14 @@ fn directory(root: &FsPath, workspace: &str) -> PathBuf {
         .join(blake3::hash(workspace.as_bytes()).to_hex().as_str())
 }
 
+// A colon selects an NTFS alternate data stream. Preserve existing Unix
+// archives and the public ETag format while keeping Windows files enumerable.
+pub(super) const ARCHIVE_PREFIX: &str = if cfg!(windows) { "sha256-" } else { "sha256:" };
+
 pub(super) fn path(root: &FsPath, note: &VaultNote) -> PathBuf {
+    let digest = note.etag.trim_start_matches("sha256:");
     directory(root, note.workspace.as_deref().expect("workspace revision"))
-        .join(format!("{}.snapshot", note.etag))
+        .join(format!("{ARCHIVE_PREFIX}{digest}.snapshot"))
 }
 
 // These keys suggest comparisons and task matches. Never use them for merging, deduplication

@@ -1,7 +1,7 @@
 //! Infer reviewable workspace notes from explicit requests in the local index.
-//! Pending notes are computed on demand, outside all Markdown and FTS indexes.
+//! Automatic capture writes unpublished drafts. Manual previews remain read-only.
 use super::*;
-use flock_sessiongraph::query::{LearningInput, recent_learning_inputs};
+use flock_sessiongraph::query::{self, LearningInput};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,7 +181,7 @@ impl LearningReport {
         let default = StartupOrder::new(&selected, limit, budget, false);
         let adaptive = StartupOrder::new(&selected, limit, budget, true);
         for c in &mut self.candidates {
-            let note = c.as_note(&req.workspace, now)?;
+            let note = c.as_note(&req.workspace, now, false)?;
             c.startup = default.visibility(&note);
             c.adaptive_startup = adaptive.visibility(&note);
         }
@@ -203,13 +203,7 @@ impl LearningReport {
     }
 }
 
-fn quoted_instruction(text: &str) -> bool {
-    let Some(rest) = text
-        .strip_prefix("请记住")
-        .or_else(|| text.strip_prefix("remember to "))
-    else {
-        return false;
-    };
+fn quoted_instruction(rest: &str) -> bool {
     let rest = rest
         .trim_start()
         .trim_start_matches([':', '：'])
@@ -217,6 +211,7 @@ fn quoted_instruction(text: &str) -> bool {
     // Keep the existing guard for an opening quote, even if it never closes.
     // Embedded quotes around a term in a real conditional rule are fine.
     [
+        ('`', '`'),
         ('“', '”'),
         ('「', '」'),
         ('『', '』'),
@@ -296,7 +291,6 @@ fn extract(text: &str) -> Option<(MemoryType, String)> {
         || lower
             .split(|c: char| !c.is_ascii_alphabetic())
             .any(|word| word == "today")
-        || quoted_instruction(&lower)
     {
         return None;
     }
@@ -314,12 +308,16 @@ fn extract(text: &str) -> Option<(MemoryType, String)> {
     }) {
         return None;
     }
+    // Match the longest applicable prefix so e.g. "always use" cannot fall
+    // back to "always" and turn a quoted example into a rule.
     let starts = |prefixes: &[&str]| {
-        prefixes.iter().any(|prefix| {
-            lower
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.trim().chars().count() >= 2)
-        })
+        prefixes
+            .iter()
+            .find_map(|prefix| lower.strip_prefix(prefix))
+            .is_some_and(|rest| {
+                rest.trim_start_matches([' ', ':', '：']).chars().count() >= 2
+                    && !quoted_instruction(rest)
+            })
     };
     let conditional = lower.starts_with("if ")
         && lower.split_once(',').is_some_and(|(_, action)| {
@@ -343,21 +341,34 @@ fn extract(text: &str) -> Option<(MemoryType, String)> {
         "这个仓库决定",
         "项目决定",
         "项目约定",
+        "约定",
+        "规范是",
+        "我们决定",
         "本项目采用",
         "we decided to ",
     ]) {
         MemoryType::Project
     } else if starts(&[
+        "以后都",
         "以后",
         "今后",
         "请记住",
+        "记住",
+        "记一下",
+        "帮我记住",
+        "帮我记一下",
+        "帮我记",
+        "默认用",
+        "不要再",
         "从现在起",
         "这个项目统一",
         "这个仓库统一",
         "这个项目用",
         "这个仓库用",
+        "always use ",
         "always ",
         "never ",
+        "remember that ",
         "remember to ",
         "from now on ",
         "from now on, ",
@@ -378,7 +389,7 @@ impl Candidate {
         })
     }
 
-    fn as_note(&self, workspace: &str, now: i64) -> Result<VaultNote> {
+    fn as_note(&self, workspace: &str, now: i64, draft: bool) -> Result<VaultNote> {
         let mut note = VaultNote {
             id: self.id.clone(),
             scope: "workspace".into(),
@@ -396,7 +407,7 @@ impl Candidate {
             },
             content: self.content.clone(),
             tags: vec!["learned".into()],
-            draft: false,
+            draft,
             stale: false,
             staleness_days: DEFAULT_STALENESS_DAYS,
             created_at_ms: now.max(0) as u64,
@@ -521,20 +532,19 @@ fn exclude_archived(
 }
 
 impl VaultStore {
-    fn learning_plan(
-        &self,
-        req: &LearningRequest,
-        image: &Image,
-        ignored: &Dismissals,
-    ) -> Result<LearningReport> {
+    fn learning_inputs(&self, workspace: &str) -> Result<Vec<LearningInput>> {
         let path = self
             .index_path
             .as_ref()
             .ok_or_else(|| MemoryError::bad("session index required"))?;
-        let inputs = recent_learning_inputs(path, &req.source_workspace)
-            .map_err(|e| MemoryError::conflict(e.to_string()))?;
-        let scanned = inputs.len().min(500);
-        let truncated = inputs.len() > scanned;
+        match &self.room_db {
+            Some(db) => query::recent_learning_inputs_with_rooms(path, workspace, db),
+            None => query::recent_learning_inputs(path, workspace),
+        }
+        .map_err(|e| MemoryError::conflict(e.to_string()))
+    }
+
+    fn candidates(req: &LearningRequest, inputs: Vec<LearningInput>) -> Vec<Candidate> {
         let mut groups = BTreeMap::new();
         // Inputs arrive newest first within each session. An explicit undo
         // can remove one source of support, never a published note.
@@ -545,7 +555,7 @@ impl VaultStore {
             seq,
             next_user_seq,
             text,
-        } in inputs.into_iter().take(scanned)
+        } in inputs.into_iter().take(500)
         {
             if undo
                 .take()
@@ -597,7 +607,16 @@ impl VaultStore {
                 });
             }
         }
-        let mut candidates: Vec<_> = groups.into_values().collect();
+        groups.into_values().collect()
+    }
+
+    fn filter_candidates(
+        &self,
+        req: &LearningRequest,
+        image: &Image,
+        ignored: &Dismissals,
+        candidates: &mut Vec<Candidate>,
+    ) -> Result<()> {
         let known: BTreeSet<_> = image
             .notes
             .values()
@@ -611,13 +630,89 @@ impl VaultStore {
                     .contains_key(&note_key("workspace", Some(&req.workspace), &c.id))
                 && !known.contains(&fingerprint(&c.content))
         });
-        exclude_archived(
-            &self.root,
-            &req.workspace,
-            image.scanned_at,
-            &mut candidates,
-        )?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        exclude_archived(&self.root, &req.workspace, image.scanned_at, candidates)?;
         candidates.sort_by_key(|c| std::cmp::Reverse(c.evidence.len()));
+        Ok(())
+    }
+
+    /// Read SQLite outside the vault lock. Recheck every exclusion under the
+    /// writer lock and publish only new files through the normal undo journal.
+    pub fn run_auto_capture_once(&self) -> Result<usize> {
+        let Some(path) = self.index_path.as_ref().filter(|path| path.is_file()) else {
+            return Ok(0);
+        };
+        let workspaces = query::recent_learning_workspaces(path)
+            .map_err(|e| MemoryError::conflict(e.to_string()))?;
+        let mut batches = Vec::new();
+        for source_workspace in workspaces {
+            let Some(workspace) = vault::project_id(&source_workspace) else {
+                continue;
+            };
+            let inputs = self.learning_inputs(&source_workspace)?;
+            let req = LearningRequest {
+                source_workspace,
+                workspace,
+                action: Action::Preview,
+                id: None,
+                replace_ids: None,
+                max_tokens: None,
+            };
+            let candidates = Self::candidates(&req, inputs);
+            if !candidates.is_empty() {
+                batches.push((req, candidates));
+            }
+        }
+        if batches.is_empty() {
+            return Ok(0);
+        }
+        self.with_image(true, |image| {
+            let mut next = image.notes.clone();
+            let mut seen = BTreeSet::new();
+            for note in image.notes.values().filter(|n| n.draft) {
+                if let (Some(ws), Some(key)) = (&note.workspace, known_content(note)) {
+                    seen.insert((ws.clone(), key));
+                }
+            }
+            for (req, mut candidates) in batches {
+                let ignored = Dismissals::read(&self.root, &req)?;
+                self.filter_candidates(&req, &image, &ignored, &mut candidates)?;
+                // Cap new writes, not examined candidates. Existing drafts
+                // with custom IDs must not starve lower-ranked suggestions.
+                for candidate in candidates
+                    .into_iter()
+                    .filter(|candidate| {
+                        seen.insert((req.workspace.clone(), fingerprint(&candidate.content)))
+                    })
+                    .take(4)
+                {
+                    let note = candidate.as_note(&req.workspace, image.scanned_at, true)?;
+                    next.entry(note.key()).or_insert(note);
+                }
+            }
+            let count = next.len() - image.notes.len();
+            if count > 0 {
+                image.check_aliases(&next)?;
+                // Drafts are absent from MEMORY.md and published FTS/context.
+                self.save(&image, &next, Indexes::new(), [], &[])?;
+            }
+            Ok(count)
+        })
+    }
+
+    fn learning_plan(
+        &self,
+        req: &LearningRequest,
+        image: &Image,
+        ignored: &Dismissals,
+    ) -> Result<LearningReport> {
+        let inputs = self.learning_inputs(&req.source_workspace)?;
+        let scanned = inputs.len().min(500);
+        let truncated = inputs.len() > scanned;
+        let mut candidates = Self::candidates(req, inputs);
+        self.filter_candidates(req, image, ignored, &mut candidates)?;
         let mut report = LearningReport {
             etag: String::new(),
             candidates,
@@ -701,7 +796,7 @@ impl VaultStore {
                 report.version(&req, &image.etag(&self.root));
                 return Ok(report);
             }
-            let note = candidate.as_note(&req.workspace, image.scanned_at)?;
+            let note = candidate.as_note(&req.workspace, image.scanned_at, false)?;
             let mut next = image.notes.clone();
             let mut revisions = Vec::new();
             let related = candidate
