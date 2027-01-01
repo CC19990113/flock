@@ -397,10 +397,10 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
 
       {showModelSettings && (
         <div className="shrink-0 divide-y divide-border/70 rounded-xl bg-secondary/35 px-3.5">
-          <ModelSection title={locale === "zh" ? "向量模型与索引" : "Embeddings and indexing"}>
+          <ModelSection title={t.sessiongraph.embeddingSectionTitle}>
             <MemoryEmbeddingPanel locale={locale} />
           </ModelSection>
-          <ModelSection title={locale === "zh" ? "记忆精炼" : "Memory refiner"}>
+          <ModelSection title={t.sessiongraph.refinerSectionTitle}>
             <MemoryRefinerPanel locale={locale} />
           </ModelSection>
         </div>
