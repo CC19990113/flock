@@ -1697,10 +1697,16 @@ impl FlockStore {
     }
 
     fn insert_message_on(conn: &Connection, msg: &ChatMessage) -> Result<()> {
-        Self::insert_message_in_channel_on(conn, msg, flock_core::MAIN_CHANNEL_ID)
+        let channel_id = match msg.reply_to.as_deref() {
+            None => flock_core::MAIN_CHANNEL_ID.to_owned(),
+            Some(parent) => Self::message_channel_on(conn, &msg.room_id, parent)?.ok_or_else(|| {
+                FlockError::InvalidRequest("reply_to must identify a message in this room".into())
+            })?,
+        };
+        Self::insert_channel_message_on(conn, msg, &channel_id)
     }
 
-    fn insert_message_in_channel_on(
+    fn insert_channel_message_on(
         conn: &Connection,
         msg: &ChatMessage,
         channel_id: &str,
@@ -1727,7 +1733,7 @@ impl FlockStore {
                 attachments_json,
                 msg.created_at,
                 token_usage_json,
-                channel_id
+                channel_id,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1755,43 +1761,35 @@ impl FlockStore {
         since_ms: i64,
         usage: &TokenUsage,
     ) -> Result<bool> {
+        self.attach_channel_token_usage(
+            room_id, flock_core::MAIN_CHANNEL_ID, peer_id, session_id, since_ms, usage,
+        )
+    }
+
+    pub fn attach_channel_token_usage(
+        &self,
+        room_id: &str,
+        channel_id: &str,
+        peer_id: &str,
+        session_id: Option<&str>,
+        since_ms: i64,
+        usage: &TokenUsage,
+    ) -> Result<bool> {
         if usage.is_zero() {
             return Ok(false);
         }
-        let conn = self.lock_conn()?;
-        let target_id: Option<String> = if let Some(sid) =
-            session_id.map(str::trim).filter(|s| !s.is_empty())
-        {
-            conn.query_row(
-                "SELECT id FROM messages
-                 WHERE room_id = ?1 AND from_peer = ?2 AND from_session = ?3
-                   AND created_at >= ?4 AND token_usage_json IS NULL
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![room_id, peer_id, sid, since_ms],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))?
-        } else {
-            conn.query_row(
-                "SELECT id FROM messages
-                 WHERE room_id = ?1 AND from_peer = ?2
-                   AND created_at >= ?3 AND token_usage_json IS NULL
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![room_id, peer_id, since_ms],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))?
-        };
-        let Some(message_id) = target_id else {
-            return Ok(false);
-        };
+        let session = session_id.map(str::trim).filter(|s| !s.is_empty());
         let json = serde_json::to_string(usage)?;
-        let updated = conn
+        let updated = self.lock_conn()?
             .execute(
-                "UPDATE messages SET token_usage_json = ?2 WHERE id = ?1 AND token_usage_json IS NULL",
-                params![message_id, json],
+                "UPDATE messages SET token_usage_json = ?6 WHERE id = (
+                    SELECT id FROM messages
+                    WHERE room_id = ?1 AND channel_id = ?2 AND from_peer = ?3
+                      AND (?4 IS NULL OR from_session = ?4)
+                      AND created_at >= ?5 AND token_usage_json IS NULL
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1
+                )",
+                params![room_id, channel_id, peer_id, session, since_ms, json],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(updated > 0)
@@ -2929,6 +2927,8 @@ impl FlockStore {
             "SELECT {DELIVERY_COLUMNS}
              FROM deliveries
              WHERE target_peer = ?1 AND status = ?2
+               AND EXISTS (SELECT 1 FROM messages m WHERE m.id = deliveries.message_id
+                           AND m.room_id = deliveries.room_id AND m.channel_id = 'main')
              ORDER BY created_at ASC, rowid ASC"
         );
         let candidates = {
@@ -3027,6 +3027,15 @@ impl FlockStore {
                 return Err(FlockError::PermissionDenied(format!(
                     "delivery '{did}' does not belong to target_peer '{peer_id}'"
                 )));
+            }
+            // A peer can change endpoints after enqueue. The v1 CloudPull wire
+            // cannot represent a subset, even if a caller already knows its ID.
+            if Self::message_channel_on(&tx, &cur.room_id, &cur.message_id)?.as_deref()
+                != Some(flock_core::MAIN_CHANNEL_ID)
+            {
+                return Err(FlockError::InvalidRequest(
+                    "CloudPull cannot acknowledge a subset delivery".into(),
+                ));
             }
             if cur.status == DeliveryStatus::Delivered {
                 already_delivered_ids.push(cur.id);

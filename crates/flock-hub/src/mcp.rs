@@ -6,7 +6,7 @@ use crate::inbox::{
 use crate::memory_v2::{
     self, ConsolidateRequest, MemoryError, MemoryVaultSnapshot, VaultNote, VaultUpsertRequest,
 };
-use crate::queue::validate_and_enqueue;
+use crate::queue::{ChannelSendRequest, validate_and_enqueue_channel};
 use crate::state::HubState;
 use axum::http;
 #[cfg(test)]
@@ -1056,6 +1056,12 @@ pub struct SendParams {
     /// Optional room ID to continue an existing conversation thread.
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Existing channel in this room. Defaults to main; replies inherit their parent's channel.
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    /// Explicit participant set (peer IDs/aliases, excluding human). Selects or creates a room-readable channel; targets only control whom to wake.
+    #[serde(default)]
+    pub channel_peers: Option<Vec<String>>,
     /// Concise descriptive conversation title chosen by the AI (e.g. "Fix Flock topbar zoom"). Provide when starting a new room or naming a room with a placeholder title.
     #[serde(default)]
     pub room_title: Option<String>,
@@ -1075,6 +1081,9 @@ pub struct SendParams {
 pub struct RoomHistoryParams {
     /// Room ID to inspect.
     pub room_id: String,
+    /// Optional channel filter. Omit for all room-visible messages across channels.
+    #[serde(default)]
+    pub channel_id: Option<String>,
     /// Maximum number of recent messages to return (default 50).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -1123,6 +1132,9 @@ pub struct WaitInboxParams {
     /// Optional Flock room ID to long-poll for new replies from other peers (supported for all peers: Antigravity, DSH, Codex, Claude, Grok, CodeBuddy CN, ZCode, Qoder, Kimi Code, and Pi).
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Room channel to wait on (defaults to main). The anchor must be in this channel.
+    #[serde(default)]
+    pub channel_id: Option<String>,
     /// Optional Goal ID to long-poll for Goal progress, task completions, attention/approval requests, or terminal completion across all peers.
     #[serde(default)]
     pub goal_id: Option<String>,
@@ -2306,17 +2318,21 @@ impl FlockMcpServer {
                 .collect()
         });
 
-        let resp = validate_and_enqueue(
+        let resp = validate_and_enqueue_channel(
             &self.state,
-            SendMessageRequest {
-                from_peer: Some(from_peer),
-                from_session: params.from_session,
-                room_id: params.room_id,
-                room_title: params.room_title,
-                targets,
-                content: params.content,
-                reply_to: params.reply_to,
-                attachments,
+            ChannelSendRequest {
+                channel_id: params.channel_id,
+                channel_peers: params.channel_peers,
+                request: SendMessageRequest {
+                    from_peer: Some(from_peer),
+                    from_session: params.from_session,
+                    room_id: params.room_id,
+                    room_title: params.room_title,
+                    targets,
+                    content: params.content,
+                    reply_to: params.reply_to,
+                    attachments,
+                },
             },
         )
         .await
@@ -2345,7 +2361,7 @@ impl FlockMcpServer {
         let messages = self
             .state
             .store
-            .list_room_messages(&params.room_id, limit)
+            .list_room_channel_history(&params.room_id, params.channel_id.as_deref(), limit)
             .map_err(map_flock_err)?;
         json_result(json!({
             "room": room,
@@ -2510,6 +2526,12 @@ impl FlockMcpServer {
             .active_waiters
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _waiter_guard = ActiveWaiterGuard(Arc::clone(&self.state.active_waiters));
+        if params.channel_id.is_some()
+            && (params.room_id.as_deref().is_none_or(|r| r.trim().is_empty())
+                || params.goal_id.as_deref().is_some_and(|g| !g.trim().is_empty()))
+        {
+            return Err(ErrorData::invalid_params("channel_id requires a room wait", None));
+        }
 
         let caller_peer = params
             .peer_id
@@ -2555,14 +2577,14 @@ impl FlockMcpServer {
                 let recent = self
                     .state
                     .store
-                    .list_room_messages(&detail.goal.room_id, 5)
+                    .list_room_messages_in_channel(&detail.goal.room_id, flock_core::MAIN_CHANNEL_ID, 5)
                     .unwrap_or_default();
                 return json_result(json!({
                     "goal_id": detail.goal.id,
                     "room_id": detail.goal.room_id,
                     "peer_id": caller_peer,
                     "timed_out": false,
-                    "messages": format_wait_messages(&recent),
+                    "messages": crate::routes::format_wait_messages_json(&recent, flock_core::MAIN_CHANNEL_ID),
                     "goal": crate::inbox::compact_goal_snapshot(&detail),
                 }));
             }
@@ -2599,7 +2621,7 @@ impl FlockMcpServer {
                 .get_goal_detail(goal_id)
                 .map_err(map_flock_err)?
                 .unwrap_or(detail);
-            let messages = format_wait_messages(&res.messages);
+            let messages = crate::routes::format_wait_messages_json(&res.messages, flock_core::MAIN_CHANNEL_ID);
             let mut payload = json!({
                 "goal_id": latest_detail.goal.id,
                 "room_id": latest_detail.goal.room_id,
@@ -2637,12 +2659,14 @@ impl FlockMcpServer {
                 .timeout_secs
                 .unwrap_or(default_secs)
                 .clamp(1, MAX_WAIT_INBOX_SECS);
+            let channel_id = params.channel_id.as_deref().unwrap_or(flock_core::MAIN_CHANNEL_ID);
             let res = self
                 .state
                 .hub_inbox
-                .wait_room_messages(
+                .wait_room_messages_in_channel(
                     &self.state.store,
                     room_id,
+                    channel_id,
                     caller_peer.as_deref(),
                     params.session_id.as_deref(),
                     params.after_message_id.as_deref(),
@@ -2654,26 +2678,29 @@ impl FlockMcpServer {
                 && let Some(ref peer_id) = caller_peer
             {
                 let ids: Vec<String> = res.messages.iter().map(|m| m.id.clone()).collect();
-                crate::inbox::ack_consumed_room_deliveries(
+                crate::inbox::ack_consumed_channel_deliveries(
                     &self.state,
                     peer_id,
                     params.session_id.as_deref(),
                     room_id,
+                    channel_id,
                     &ids,
                 )
                 .await;
             }
-            let messages = format_wait_messages(&res.messages);
+            let messages = crate::routes::format_wait_messages_json(&res.messages, channel_id);
             let mut payload = json!({
                 "room_id": res.room_id,
+                "channel_id": channel_id,
                 "peer_id": res.peer_id,
                 "timed_out": res.timed_out,
                 "messages": messages,
             });
             if res.timed_out {
-                let snapshot = crate::inbox::build_room_wait_snapshot(
+                let snapshot = crate::inbox::build_channel_wait_snapshot(
                     &self.state,
                     room_id,
+                    channel_id,
                     caller_peer.as_deref(),
                 )
                 .await;
@@ -2696,7 +2723,7 @@ impl FlockMcpServer {
                 .hub_inbox
                 .wait_peer_inbox(peer, timeout_secs)
                 .await;
-            let messages = format_wait_messages(&res.messages);
+            let messages = format_wait_messages(&self.state, &res.messages);
             return json_result(json!({
                 "peer_id": res.peer_id,
                 "timed_out": res.timed_out,
@@ -2724,7 +2751,7 @@ impl FlockMcpServer {
             .wait_inbox(&session_id, timeout_secs)
             .await
             .map_err(map_flock_err)?;
-        let messages = format_wait_messages(&resp.messages);
+        let messages = format_wait_messages(&self.state, &resp.messages);
         let mut payload = json!({
             "session_id": resp.session_id,
             "timed_out": resp.timed_out,
@@ -2893,7 +2920,7 @@ impl FlockMcpServer {
                 let wait_cursor = self
                     .state
                     .store
-                    .list_room_messages(&detail.goal.room_id, 1)
+                    .list_room_messages_in_channel(&detail.goal.room_id, flock_core::MAIN_CHANNEL_ID, 1)
                     .ok()
                     .and_then(|mut v| v.pop())
                     .map(|m| m.id);
@@ -3671,12 +3698,13 @@ fn extract_mcp_tool_outcome(
     }
 }
 
-fn format_wait_messages(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
+fn format_wait_messages(state: &HubState, messages: &[flock_core::ChatMessage]) -> Vec<Value> {
     messages
         .iter()
         .map(|m| {
             json!({
                 "room_id": m.room_id,
+                "channel_id": state.store.message_channel_id(&m.room_id, &m.id).ok().flatten(),
                 "message_id": m.id,
                 "from_peer": m.from_peer,
                 "from_session": m.from_session,

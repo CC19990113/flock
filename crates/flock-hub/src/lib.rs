@@ -670,15 +670,16 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/worktrees/{id}", get(worktrees::get_worktree_route))
         .route(
             "/api/v1/rooms/{id}/messages",
-            get(routes::get_room_messages).post(routes::post_room_message),
+            get(routes::get_room_messages).post(routes::post_room_channel_message),
         )
+        .route("/api/v1/rooms/{id}/channels", get(routes::get_room_channels))
         .route("/api/v1/rooms/{id}/usage", get(routes::get_room_usage))
-        .route("/api/v1/rooms/{id}/wait", get(routes::wait_room_messages))
+        .route("/api/v1/rooms/{id}/wait", get(routes::wait_channel_messages))
         .route(
             "/api/v1/rooms/{id}/messages/{message_id}/work-record",
             get(routes::get_message_work_record),
         )
-        .route("/api/v1/messages", post(routes::post_message))
+        .route("/api/v1/messages", post(routes::post_channel_message))
         .route("/api/v1/messages/search", get(routes::search_messages))
         .route("/api/v1/approvals", get(routes::list_approvals))
         .route(

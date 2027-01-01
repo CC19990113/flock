@@ -1,7 +1,7 @@
 use crate::state::HubState;
 use flock_core::{
     ChatMessage, DeliveryRecord, DeliveryStatus, FlockError, GoalDetail, GoalTaskStatus,
-    PeerEndpoint, Result, RunState, SessionStrategy, WsUiEvent, now_unix_ms,
+    MAIN_CHANNEL_ID, PeerEndpoint, Result, RunState, SessionStrategy, WsUiEvent, now_unix_ms,
 };
 use flock_store::FlockStore;
 use serde_json::{Value, json};
@@ -49,10 +49,10 @@ impl Drop for WaiterGuard {
     }
 }
 
-type RoomPeerWaiterKey = (String, String, Option<String>);
+type RoomPeerWaiterKey = (String, String, String, Option<String>);
 
 /// Cancel-safe RAII registration of an active `flock_wait_inbox(room_id=...)` caller,
-/// keyed by `(room_id, peer_id, waiter_session_id)`.
+/// keyed by `(room_id, channel_id, peer_id, waiter_session_id)`.
 struct RoomPeerWaiterGuard {
     active: Arc<std::sync::Mutex<HashMap<RoomPeerWaiterKey, usize>>>,
     key: RoomPeerWaiterKey,
@@ -83,7 +83,7 @@ pub struct HubInbox {
     pub(crate) goal_operations: crate::goal::GoalOperations,
     pub(crate) dispatching: std::sync::Mutex<HashSet<(String, String)>>,
     publications: std::sync::Mutex<HashMap<String, std::sync::Weak<std::sync::Mutex<()>>>>,
-    room_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
+    room_notifiers: Mutex<HashMap<(String, String), Arc<Notify>>>,
     peer_queues: Mutex<HashMap<String, VecDeque<PeerMessage>>>,
     peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
     cloud_peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
@@ -111,11 +111,15 @@ impl HubInbox {
     }
 
     pub(crate) async fn room_notify(&self, room_id: &str) -> Arc<Notify> {
+        self.channel_notify(room_id, MAIN_CHANNEL_ID).await
+    }
+
+    async fn channel_notify(&self, room_id: &str, channel_id: &str) -> Arc<Notify> {
         let mut map = self.room_notifiers.lock().await;
         if map.len() >= 64 {
             map.retain(|_, notify| Arc::strong_count(notify) > 1);
         }
-        map.entry(room_id.to_string())
+        map.entry((room_id.to_owned(), channel_id.to_owned()))
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone()
     }
@@ -174,11 +178,13 @@ impl HubInbox {
     fn register_room_peer_waiter(
         &self,
         room_id: &str,
+        channel_id: &str,
         peer_id: &str,
         session_id: Option<&str>,
     ) -> RoomPeerWaiterGuard {
         let key: RoomPeerWaiterKey = (
             room_id.to_string(),
+            channel_id.to_string(),
             peer_id.to_string(),
             session_id
                 .map(str::trim)
@@ -205,14 +211,25 @@ impl HubInbox {
         peer_id: &str,
         explicit_session: Option<&str>,
     ) -> bool {
+        self.has_channel_peer_waiter(room_id, MAIN_CHANNEL_ID, peer_id, explicit_session)
+    }
+
+    pub fn has_channel_peer_waiter(
+        &self,
+        room_id: &str,
+        channel_id: &str,
+        peer_id: &str,
+        explicit_session: Option<&str>,
+    ) -> bool {
         let explicit = explicit_session.map(str::trim).filter(|s| !s.is_empty());
         self.active_room_peer_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|((r, p, wsid), count)| {
+            .any(|((r, c, p, wsid), count)| {
                 *count > 0
                     && r == room_id
+                    && c == channel_id
                     && p == peer_id
                     && (explicit.is_none() || wsid.is_none() || wsid.as_deref() == explicit)
             })
@@ -230,15 +247,17 @@ impl HubInbox {
         &self,
         delivery: &DeliveryRecord,
         message: &ChatMessage,
+        channel_id: &str,
         state: &HubState,
     ) -> bool {
         self.active_room_peer_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|((room, peer, session), count)| {
+            .any(|((room, channel, peer, session), count)| {
                 *count > 0
                     && room == &delivery.room_id
+                    && channel == channel_id
                     && peer == &delivery.target_peer
                     && visible_to_waiter(self, &state.store, delivery, session.as_deref(), message)
             })
@@ -265,10 +284,16 @@ impl HubInbox {
             > 0
     }
 
-    /// Wakes all waiters listening on `room_id`.
+    /// Legacy publishers (including goals) write to main.
     pub async fn notify_room(&self, room_id: &str) {
         let notify = self.room_notify(room_id).await;
         notify.notify_waiters();
+    }
+
+    pub async fn notify_channel(&self, room_id: &str, channel_id: &str) {
+        self.channel_notify(room_id, channel_id)
+            .await
+            .notify_waiters();
     }
 
     /// Enqueues messages into a peer's pull-inbox queue and wakes any active peer waiter.
@@ -418,31 +443,64 @@ impl HubInbox {
         after_message_id: Option<&str>,
         timeout_secs: u64,
     ) -> Result<HubWaitResult> {
+        self.wait_room_messages_in_channel(
+            store,
+            room_id,
+            MAIN_CHANNEL_ID,
+            exclude_peer,
+            waiter_session_id,
+            after_message_id,
+            timeout_secs,
+        )
+        .await
+    }
+
+    /// Unlike room history, a wait without a selector is never a wildcard.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn wait_room_messages_in_channel(
+        &self,
+        store: &FlockStore,
+        room_id: &str,
+        channel_id: &str,
+        exclude_peer: Option<&str>,
+        waiter_session_id: Option<&str>,
+        after_message_id: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<HubWaitResult> {
         if store.get_room(room_id)?.is_none() {
             return Err(FlockError::NotFound(format!("unknown room '{room_id}'")));
         }
+        if channel_id != MAIN_CHANNEL_ID && store.get_room_channel(room_id, channel_id)?.is_none() {
+            return Err(FlockError::InvalidRequest(
+                "unknown channel_id in room".into(),
+            ));
+        }
 
+        let notify = self.channel_notify(room_id, channel_id).await;
+        let waiter_session_id = waiter_session_id.map(str::trim).filter(|s| !s.is_empty());
         let publication = self.publication(room_id);
-        let anchor_id = {
+        let (anchor_id, _guard, _peer_guard) = {
             let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
-            match after_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let anchor = match after_message_id.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(id) => {
-                    if store.get_message(id)?.is_none_or(|m| m.room_id != room_id) {
+                    if store.message_channel_id(room_id, id)?.as_deref() != Some(channel_id) {
                         return Err(invalid_room_cursor());
                     }
                     Some(id.to_string())
                 }
-                None => store.list_room_messages(room_id, 1)?.pop().map(|m| m.id),
-            }
+                None => store
+                    .list_room_messages_in_channel(room_id, channel_id, 1)?
+                    .pop()
+                    .map(|m| m.id),
+            };
+            // Register before releasing the publication lock: a publisher must not
+            // miss this reader in the gap between snapshotting and subscribing.
+            let room = self.register_room_waiter(room_id);
+            let peer = exclude_peer.map(|pid| {
+                self.register_room_peer_waiter(room_id, channel_id, pid, waiter_session_id)
+            });
+            (anchor, room, peer)
         };
-        let waiter_session_id = waiter_session_id.map(str::trim).filter(|s| !s.is_empty());
-
-        let notify = self.room_notify(room_id).await;
-        let _guard = self.register_room_waiter(room_id);
-        // Held for the whole wait (dropped on return or future cancellation) so enqueue can
-        // absorb replies addressed to this peer instead of spawning a CLI turn.
-        let _peer_guard =
-            exclude_peer.map(|pid| self.register_room_peer_waiter(room_id, pid, waiter_session_id));
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(timeout_secs.clamp(1, MAX_WAIT_INBOX_SECS));
 
@@ -458,6 +516,7 @@ impl HubInbox {
                     self,
                     store,
                     room_id,
+                    channel_id,
                     anchor_id.as_deref(),
                     exclude_peer,
                     waiter_session_id,
@@ -487,7 +546,9 @@ impl HubInbox {
 }
 
 fn invalid_room_cursor() -> FlockError {
-    FlockError::InvalidRequest("after_message_id must identify a message in this room".into())
+    FlockError::InvalidRequest(
+        "after_message_id must identify a message in this room and channel".into(),
+    )
 }
 
 fn matches_waiter(
@@ -554,6 +615,7 @@ fn collect_room_messages_after(
     inbox: &HubInbox,
     store: &FlockStore,
     room_id: &str,
+    channel_id: &str,
     anchor_id: Option<&str>,
     exclude_peer: Option<&str>,
     session: Option<&str>,
@@ -562,8 +624,11 @@ fn collect_room_messages_after(
     // actual anchor, then return the oldest unread page so callers can advance safely.
     let mut limit = ROOM_WAIT_PAGE;
     let (messages, start) = loop {
-        let messages =
-            store.list_room_messages(room_id, limit + usize::from(anchor_id.is_none()))?;
+        let messages = store.list_room_messages_in_channel(
+            room_id,
+            channel_id,
+            limit + usize::from(anchor_id.is_none()),
+        )?;
         if let Some(id) = anchor_id {
             if let Some(pos) = messages.iter().position(|m| m.id == id) {
                 break (messages, pos + 1);
@@ -591,8 +656,7 @@ fn collect_room_messages_after(
     // apply the same session predicate used for ACK and pull-queue removal.
     let mut limit = ROOM_WAIT_PAGE;
     let deliveries = loop {
-        let rows =
-            store.list_deliveries_filtered(None, Some(peer), Some(room_id), false, limit + 1)?;
+        let rows = store.list_channel_deliveries(room_id, channel_id, Some(peer), limit + 1)?;
         if rows.len() <= limit || rows.iter().any(|d| d.created_at < first.created_at) {
             break rows;
         }
@@ -628,7 +692,9 @@ fn collect_room_messages_after(
             if visible_to_waiter(inbox, store, d, session, message)
                 && matches!(
                     d.status,
-                    DeliveryStatus::Queued | DeliveryStatus::Debouncing | DeliveryStatus::WaitingIdle
+                    DeliveryStatus::Queued
+                        | DeliveryStatus::Debouncing
+                        | DeliveryStatus::WaitingIdle
                 )
             {
                 deadlines
@@ -764,6 +830,25 @@ pub async fn ack_consumed_room_deliveries(
     room_id: &str,
     message_ids: &[String],
 ) {
+    ack_consumed_channel_deliveries(
+        state,
+        peer_id,
+        session_id,
+        room_id,
+        MAIN_CHANNEL_ID,
+        message_ids,
+    )
+    .await;
+}
+
+pub async fn ack_consumed_channel_deliveries(
+    state: &Arc<HubState>,
+    peer_id: &str,
+    session_id: Option<&str>,
+    room_id: &str,
+    channel_id: &str,
+    message_ids: &[String],
+) {
     let trimmed_peer = peer_id.trim();
     if trimmed_peer.is_empty() || message_ids.is_empty() {
         return;
@@ -776,6 +861,24 @@ pub async fn ack_consumed_room_deliveries(
     }
     let trimmed_peer = peer.id.as_str();
     let session_opt = session_id.map(str::trim).filter(|s| !s.is_empty());
+    // Validate even caller-supplied IDs before reserving an ACK or removing a
+    // message from an adapter inbox. A cursor from another stream is not an ACK.
+    let message_ids: Vec<_> = message_ids
+        .iter()
+        .filter(|id| {
+            state
+                .store
+                .message_channel_id(room_id, id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(channel_id)
+        })
+        .cloned()
+        .collect();
+    if message_ids.is_empty() {
+        return;
+    }
     let id_set: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
     let mut updated_any = false;
 
@@ -813,7 +916,7 @@ pub async fn ack_consumed_room_deliveries(
         state
             .antigravity_adapter()
             .inbox()
-            .remove_messages_by_id(session_opt, message_ids)
+            .remove_messages_by_id(session_opt, &message_ids)
             .await;
     }
 
@@ -867,11 +970,23 @@ pub async fn build_room_wait_snapshot(
     room_id: &str,
     caller_peer: Option<&str>,
 ) -> Value {
+    build_channel_wait_snapshot(state, room_id, MAIN_CHANNEL_ID, caller_peer).await
+}
+
+pub async fn build_channel_wait_snapshot(
+    state: &Arc<HubState>,
+    room_id: &str,
+    channel_id: &str,
+    caller_peer: Option<&str>,
+) -> Value {
     let recent_msgs = state
         .store
-        .list_room_messages(room_id, 30)
+        .list_room_messages_in_channel(room_id, channel_id, 30)
         .unwrap_or_default();
-    let recent_deliveries = state.store.list_deliveries(None, 200).unwrap_or_default();
+    let recent_deliveries = state
+        .store
+        .list_channel_deliveries(room_id, channel_id, None, 200)
+        .unwrap_or_default();
 
     let mut targets: BTreeMap<String, Option<String>> = BTreeMap::new();
     for m in recent_msgs.iter().rev() {
@@ -935,7 +1050,11 @@ pub async fn build_room_wait_snapshot(
         }));
     }
 
-    let goal_detail = state.store.get_goal_by_room(room_id).ok().flatten();
+    let goal_detail = if channel_id == MAIN_CHANNEL_ID {
+        state.store.get_goal_by_room(room_id).ok().flatten()
+    } else {
+        None
+    };
     let goal_snapshot = goal_detail.as_ref().map(compact_goal_snapshot);
 
     let hint = if let Some(ref g) = goal_detail {
@@ -976,6 +1095,7 @@ pub async fn build_room_wait_snapshot(
 
     json!({
         "room_id": room_id,
+        "channel_id": channel_id,
         "room_peers": peers_json,
         "unresolved_deliveries": unresolved_deliveries,
         "goal": goal_snapshot,

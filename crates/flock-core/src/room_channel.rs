@@ -6,6 +6,20 @@ use std::collections::BTreeSet;
 
 pub const MAIN_CHANNEL_ID: &str = "main";
 
+/// Authority-allocated IDs are opaque ASCII, including on federation links.
+pub fn valid_subset_channel_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.eq_ignore_ascii_case(MAIN_CHANNEL_ID)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn canonical_channel_key(participants: &[ChannelParticipant]) -> Result<String> {
+    Ok(RoomChannelKey::new(participants)?.0)
+}
+
 /// `(stable node ID, canonical peer ID)`. The originating hub must resolve
 /// aliases first; a display name or a routed `machine:peer` is not a peer ID.
 pub type ChannelParticipant = (String, String);
@@ -33,10 +47,11 @@ impl RoomChannelKey {
         // components before JSON escaping, never a joined or rendered label.
         let mut pairs = BTreeSet::new();
         for (node, peer) in participants {
-            if [node, peer]
-                .iter()
-                .any(|id| id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()))
-                || peer.starts_with('@')
+            if [node, peer].iter().any(|id| {
+                id.is_empty()
+                    || id.contains('\u{feff}')
+                    || id.chars().any(|c| c.is_whitespace() || c.is_control())
+            }) || peer.starts_with('@')
                 || peer.contains(':')
                 || peer.eq_ignore_ascii_case("all")
             {

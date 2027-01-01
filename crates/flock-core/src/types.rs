@@ -1247,6 +1247,19 @@ pub struct WorktreeGcResult {
     pub freed_estimated_bytes: u64,
 }
 
+/// Channel-aware history without changing the adapter and federation v1 payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelMessage {
+    #[serde(flatten)]
+    pub message: ChatMessage,
+    #[serde(default = "default_channel_id")]
+    pub channel_id: String,
+}
+
+fn default_channel_id() -> String {
+    crate::MAIN_CHANNEL_ID.to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
