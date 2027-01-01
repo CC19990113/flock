@@ -29,6 +29,8 @@
   },
   "T03": {
     "default": [
+      "tests/scheduler_stress_tests.rs::queue_inbox::room_broadcast_wakes_matching_sessions_and_cleans_cancelled_waiters",
+      "tests/scheduler_stress_tests.rs::queue_inbox::room_wait_is_not_an_ack_and_cancelled_waits_are_recoverable",
       "tests/room_coord_inbox_race_repro.rs::rc03_only_s2_claims_in_either_listener_order",
       "tests/room_joint_inbox_identity.rs::t03_bound_reply_has_exactly_one_receipt_even_with_anonymous_and_old_windows",
       "tests/room_joint_inbox_identity.rs::t03_ack_requires_the_readers_store_session_channel_and_attempt",

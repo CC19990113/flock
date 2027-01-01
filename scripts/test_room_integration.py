@@ -42,7 +42,7 @@ room_dsh_ws_dispatch_tests room_joint_api room_joint_federation room_joint_goal
 room_joint_inbox_api room_joint_inbox_identity room_joint_inbox_restart
 room_joint_return room_joint_scheduling room_messaging_hardening_tests
 room_request_lineage_http room_rounds_tests room_summary_api_tests
-schedule_tests webhook_tests
+schedule_tests scheduler_stress_tests webhook_tests
 """.split()
 LIB_FILTERS = ["queue::", "room", "inbox::", "handoff::", "goal", "state::", "ws::",
                "workspace_routing::", "dispatch_maps_foreign_workspace_by_git_remote",

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 /// Default long-poll timeout for Antigravity native background wakeup (seconds).
 pub const DEFAULT_ANTIGRAVITY_WAIT_SECS: u64 = 300;
@@ -237,13 +237,30 @@ fn project_message(
         "deliveries": rows,
     });
     if let Some(Value::Object(fields)) = request {
-        view.as_object_mut().expect("message object").extend(fields.clone());
+        view.as_object_mut()
+            .expect("message object")
+            .extend(fields.clone());
     }
     view
 }
 
 type Waiters<K> = Arc<std::sync::Mutex<HashMap<K, usize>>>;
 type PeerWaiterKey = (String, Option<String>);
+type Notifiers<K> = std::sync::Mutex<HashMap<K, Arc<Notify>>>;
+
+// A poll can be parked indefinitely after its first Pending. Never queue
+// behind such a poll for an async map lock: in a busy task it can yield
+// before registering, blocking the publisher that would wake the readers.
+// Only clone the notifier under this lock. All waits happen after release.
+fn notifier<K: Eq + std::hash::Hash>(registry: &Notifiers<K>, key: K) -> Arc<Notify> {
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 64 {
+        map.retain(|_, notify| Arc::strong_count(notify) > 1);
+    }
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Notify::new()))
+        .clone()
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RoomPeerWaiterKey {
@@ -320,13 +337,13 @@ pub struct HubInbox {
     pub(crate) goal_operations: crate::goal::GoalOperations,
     pub(crate) dispatching: std::sync::Mutex<HashSet<(String, String)>>,
     publications: std::sync::Mutex<HashMap<String, std::sync::Weak<std::sync::Mutex<()>>>>,
-    room_notifiers: Mutex<HashMap<(String, String), Arc<Notify>>>,
+    room_notifiers: Notifiers<(String, String)>,
     // The inbox is constructed before its owning HubState. Both room and peer
     // reads need the same delivery lock and ACK path as the queue worker.
     delivery_state: std::sync::OnceLock<std::sync::Weak<HubState>>,
     peer_queues: std::sync::Mutex<HashMap<String, VecDeque<PeerMessage>>>,
-    peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
-    cloud_peer_notifiers: Mutex<HashMap<String, Arc<Notify>>>,
+    peer_notifiers: Notifiers<String>,
+    cloud_peer_notifiers: Notifiers<String>,
     active_room_waiters: Waiters<String>,
     active_peer_waiters: Waiters<PeerWaiterKey>,
     active_room_peer_waiters: Waiters<RoomPeerWaiterKey>,
@@ -378,37 +395,22 @@ impl HubInbox {
     }
 
     pub(crate) async fn room_notify(&self, room_id: &str) -> Arc<Notify> {
-        self.channel_notify(room_id, MAIN_CHANNEL_ID).await
+        self.channel_notify(room_id, MAIN_CHANNEL_ID)
     }
 
-    async fn channel_notify(&self, room_id: &str, channel_id: &str) -> Arc<Notify> {
-        let mut map = self.room_notifiers.lock().await;
-        if map.len() >= 64 {
-            map.retain(|_, notify| Arc::strong_count(notify) > 1);
-        }
-        map.entry((room_id.to_owned(), channel_id.to_owned()))
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
+    fn channel_notify(&self, room_id: &str, channel_id: &str) -> Arc<Notify> {
+        notifier(
+            &self.room_notifiers,
+            (room_id.to_owned(), channel_id.to_owned()),
+        )
     }
 
-    async fn peer_notify(&self, peer_id: &str) -> Arc<Notify> {
-        let mut map = self.peer_notifiers.lock().await;
-        if map.len() >= 64 {
-            map.retain(|_, notify| Arc::strong_count(notify) > 1);
-        }
-        map.entry(peer_id.to_string())
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
+    fn peer_notify(&self, peer_id: &str) -> Arc<Notify> {
+        notifier(&self.peer_notifiers, peer_id.to_owned())
     }
 
     pub async fn cloud_peer_notify(&self, peer_id: &str) -> Arc<Notify> {
-        let mut map = self.cloud_peer_notifiers.lock().await;
-        if map.len() >= 64 {
-            map.retain(|_, notify| Arc::strong_count(notify) > 1);
-        }
-        map.entry(peer_id.to_string())
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
+        notifier(&self.cloud_peer_notifiers, peer_id.to_owned())
     }
 
     /// Wakes waiters for durable CloudPull deliveries targeted at `peer_id`.
@@ -618,9 +620,7 @@ impl HubInbox {
     }
 
     pub async fn notify_channel(&self, room_id: &str, channel_id: &str) {
-        self.channel_notify(room_id, channel_id)
-            .await
-            .notify_waiters();
+        self.channel_notify(room_id, channel_id).notify_waiters();
     }
 
     /// Owner-local push, also usable with a standalone inbox. Store-backed
@@ -631,7 +631,7 @@ impl HubInbox {
     }
 
     pub(crate) async fn notify_peer(&self, peer_id: &str) {
-        self.peer_notify(peer_id).await.notify_waiters();
+        self.peer_notify(peer_id).notify_waiters();
     }
 
     pub(crate) async fn offer_delivery(&self, d: &DeliveryRecord, message: ChatMessage) {
@@ -899,7 +899,7 @@ impl HubInbox {
         session: Option<&str>,
         timeout_secs: u64,
     ) -> HubWaitResult {
-        let notify = self.peer_notify(peer_id).await;
+        let notify = self.peer_notify(peer_id);
         let _guard = WaiterGuard::register(
             &self.active_peer_waiters,
             (peer_id.to_owned(), session.map(str::to_owned)),
@@ -967,9 +967,9 @@ impl HubInbox {
             ));
         }
 
-        let notify = self.channel_notify(room_id, channel_id).await;
+        let notify = self.channel_notify(room_id, channel_id);
         let wake_pull = match exclude_peer {
-            Some(peer) if peer != "human" => Some(self.peer_notify(peer).await),
+            Some(peer) if peer != "human" => Some(self.peer_notify(peer)),
             _ => None,
         };
         let waiter_session_id = waiter_session_id.map(str::trim).filter(|s| !s.is_empty());
