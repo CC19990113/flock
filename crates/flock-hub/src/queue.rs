@@ -597,6 +597,19 @@ async fn validate_and_enqueue_inner(
             *cwd =
                 resolve_inbound_workspace(state, &canonical_target_id, cwd.as_deref(), None).await;
         }
+        // Pin only the exact reply that needs to cross a room boundary. Persisting
+        // Existing also keeps the Auto rechecks and adapter fallback from turning
+        // this reply into a new session if the waiter leaves before dispatch.
+        if matches!(strategy, SessionStrategy::Auto)
+            && let Some(parent) = parent_msg.as_ref()
+            && let Some(session_id) =
+                cross_room_reply_session(state, &target_peer, &room.id, parent).await?
+        {
+            strategy = SessionStrategy::Existing {
+                session_id,
+                fallback_to_new: false,
+            };
+        }
         let resolved_session = resolve_initial_session(
             state,
             &target_peer,
@@ -778,6 +791,7 @@ async fn validate_and_enqueue_inner(
     }
 
     // A reader must never infer a private message is an untargeted room event.
+    state.hub_inbox.attach_delivery_state(state)?;
     {
         let publication = state.hub_inbox.publication(&room.id);
         let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
@@ -882,6 +896,15 @@ async fn validate_and_enqueue_inner(
                     .map(|id| (origin.hub, id, origin.origin_room_id)),
             )?;
         }
+        // This is the only unread copy of a pull-only delivery marked Delivered.
+        // Make it visible with its row so a fast room reader cannot skip past it.
+        for (delivery, &(_, _, _, pull_only)) in deliveries.iter().zip(&routes) {
+            if pull_only && delivery.status == DeliveryStatus::Delivered {
+                state
+                    .hub_inbox
+                    .stage_pull_message(&delivery.target_peer, message.clone());
+            }
+        }
     }
 
     let mut target_peer_ids = Vec::new();
@@ -933,10 +956,7 @@ async fn validate_and_enqueue_inner(
                 .notify_cloud_peer(&delivery.target_peer)
                 .await;
         } else if pull_only && delivery.status == DeliveryStatus::Delivered {
-            state
-                .hub_inbox
-                .push_peer_messages(&delivery.target_peer, vec![message.clone()])
-                .await;
+            state.hub_inbox.notify_peer(&delivery.target_peer).await;
         } else if local
             && matches!(delivery.session_strategy, SessionStrategy::Auto)
             && allows_unscoped_auto_waiter(state, delivery)
@@ -946,7 +966,7 @@ async fn validate_and_enqueue_inner(
         {
             state
                 .hub_inbox
-                .offer_delivery(state, delivery, message.clone())
+                .offer_delivery(delivery, message.clone())
                 .await;
         }
     }
@@ -1027,7 +1047,12 @@ async fn build_send_workspace_hints(
         }
         match &d.session_strategy {
             SessionStrategy::Existing { session_id, .. } => {
-                if let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                if !state.hub_inbox.has_exact_room_peer_waiter(
+                    &state.store,
+                    &d.room_id,
+                    &peer.id,
+                    session_id,
+                ) && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
                     && !adapter.can_resume_session(&peer, session_id).await
                 {
                     hints.push(format!(
@@ -1339,6 +1364,91 @@ pub(crate) fn room_scoped_auto(peer: &PeerProfile) -> bool {
     uses_local_checkout(peer) && peer.permissions.allow_new_session
 }
 
+fn reply_sender_session<'a>(
+    parent: &'a ChatMessage,
+    room_id: &str,
+    peer: &PeerProfile,
+) -> Option<&'a str> {
+    if parent.room_id != room_id || parent.from_peer != peer.id {
+        return None;
+    }
+    let sid = parent.from_session.as_deref()?.trim();
+    (!sid.is_empty() && !is_new_session_key(sid)).then_some(sid)
+}
+
+// A rejected sender must not re-enter via room history, adapter resolution or
+// a session-scoped waiter. Only local Auto replies use this extra check.
+pub(crate) fn valid_reply_session(
+    store: &flock_store::FlockStore,
+    peer: &PeerProfile,
+    sid: &str,
+) -> bool {
+    (peer.harness_kind != flock_core::HarnessKind::Antigravity
+        || flock_core::antigravity::validate_session_id(sid))
+        && store
+            .get_session(&peer.id, sid)
+            .is_ok_and(|s| s.is_none_or(|s| s.run_state != RunState::Offline))
+}
+
+// Only a validated parent at publication can authorize cross-room reuse. History,
+// unbound waiters and subsequent Auto retries still use the isolation predicate.
+async fn cross_room_reply_session(
+    state: &Arc<HubState>,
+    peer: &PeerProfile,
+    room_id: &str,
+    parent: &ChatMessage,
+) -> Result<Option<String>> {
+    if !peer.permissions.allow_reuse_session || !matches!(peer.endpoint, PeerEndpoint::Local) {
+        return Ok(None);
+    }
+    let Some(sid) = reply_sender_session(parent, room_id, peer) else {
+        return Ok(None);
+    };
+    let other_rooms = other_active_rooms_for_session(
+        &state.store,
+        &state.active_room_peer_sessions,
+        room_id,
+        &peer.id,
+        sid,
+    )?;
+    if other_rooms.is_empty() {
+        return Ok(None);
+    }
+    // Reuse the normal admission checks; the only exception is the room
+    // conflict. Never let a waiter resurrect a known-offline session.
+    if !valid_reply_session(&state.store, peer, sid)
+        || is_session_owned_by_other_peer(
+            state,
+            &peer.id,
+            sid,
+            room_id,
+            &state.store.list_room_messages(room_id, 50)?,
+            &state.store.list_deliveries(None, 200)?,
+        )
+    {
+        return Ok(None);
+    }
+    // The adapter knows about native waiters, but not room-scoped MCP readers.
+    if state
+        .hub_inbox
+        .has_exact_room_peer_waiter(&state.store, room_id, &peer.id, sid)
+    {
+        return Ok(Some(sid.to_owned()));
+    }
+    // Unlike same-room routing, crossing a room boundary requires positive
+    // resume evidence. A connected WS alone does not identify this session.
+    let resumable = if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
+        adapter.is_online(peer).await && adapter.can_resume_session(peer, sid).await
+    } else {
+        state.ws_bus.is_connected(&peer.id).await
+            && state
+                .store
+                .get_session(&peer.id, sid)?
+                .is_some_and(|s| s.run_state != RunState::Offline)
+    };
+    Ok(resumable.then(|| sid.to_owned()))
+}
+
 async fn resolve_initial_session(
     state: &Arc<HubState>,
     peer: &PeerProfile,
@@ -1362,35 +1472,46 @@ async fn resolve_initial_session(
             let recent_deliveries = state.store.list_deliveries(None, 200)?;
 
             let mut fallback_room_workspace: Option<String> = None;
+            let local_reply = reply_to.is_some() && matches!(peer.endpoint, PeerEndpoint::Local);
+            let available = |sid: &str| {
+                auto_candidate_is_available(state, room_id, &peer.id, sid)
+                    && (!local_reply || valid_reply_session(&state.store, peer, sid))
+            };
+            let room_candidate = |sid: &str| {
+                available(sid)
+                    && !is_session_owned_by_other_peer(
+                        state,
+                        &peer.id,
+                        sid,
+                        room_id,
+                        &room_msgs,
+                        &recent_deliveries,
+                    )
+            };
+            let can_resume = async |sid: &str| {
+                (!local_reply && !peer.permissions.allow_new_session)
+                    || can_resume_target_session(state, peer, sid).await
+            };
 
             // 1. Reply-to affinity: if replying to a specific message from `peer`, route back to its `from_session`
             if let Some(parent_id) = reply_to
                 && let Some(parent) = state.store.get_message(parent_id)?
-                && parent.room_id == room_id
-                && parent.from_peer == peer.id
-                && let Some(sid) = parent.from_session.filter(|s| !s.trim().is_empty())
-                && auto_candidate_is_available(state, room_id, &peer.id, &sid)
-                && !is_session_owned_by_other_peer(
-                    state,
-                    &peer.id,
-                    &sid,
-                    room_id,
-                    &room_msgs,
-                    &recent_deliveries,
-                )
+                && let Some(sid) = reply_sender_session(&parent, room_id, peer)
+                && room_candidate(sid)
             {
-                let can_resume = if peer.permissions.allow_new_session
-                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+                if (local_reply
+                    && state.hub_inbox.has_exact_room_peer_waiter(
+                        &state.store,
+                        room_id,
+                        &peer.id,
+                        sid,
+                    ))
+                    || can_resume(sid).await
                 {
-                    adapter.can_resume_session(peer, &sid).await
-                } else {
-                    true
-                };
-                if can_resume {
-                    return Ok(Some(sid));
+                    return Ok(Some(sid.to_owned()));
                 }
                 if fallback_room_workspace.is_none()
-                    && let Some(ws) = state.resolve_session_workspace(&peer.id, &sid).await
+                    && let Some(ws) = state.resolve_session_workspace(&peer.id, sid).await
                     && !is_scratch_or_sentinel_workspace(&ws)
                 {
                     fallback_room_workspace = Some(ws);
@@ -1404,26 +1525,9 @@ async fn resolve_initial_session(
                 .filter(|m| m.from_peer == peer.id)
                 .filter_map(|m| m.from_session.as_ref())
                 .map(|s| s.trim())
-                .filter(|sid| {
-                    auto_candidate_is_available(state, room_id, &peer.id, sid)
-                        && !is_session_owned_by_other_peer(
-                            state,
-                            &peer.id,
-                            sid,
-                            room_id,
-                            &room_msgs,
-                            &recent_deliveries,
-                        )
-                })
+                .filter(|sid| room_candidate(sid))
             {
-                let can_resume = if peer.permissions.allow_new_session
-                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
-                {
-                    adapter.can_resume_session(peer, sid).await
-                } else {
-                    true
-                };
-                if can_resume {
+                if can_resume(sid).await {
                     return Ok(Some(sid.to_string()));
                 }
                 if fallback_room_workspace.is_none()
@@ -1444,26 +1548,9 @@ async fn resolve_initial_session(
                 })
                 .filter_map(|d| d.target_session.as_deref())
                 .map(str::trim)
-                .filter(|sid| {
-                    auto_candidate_is_available(state, room_id, &peer.id, sid)
-                        && !is_session_owned_by_other_peer(
-                            state,
-                            &peer.id,
-                            sid,
-                            room_id,
-                            &room_msgs,
-                            &recent_deliveries,
-                        )
-                })
+                .filter(|sid| room_candidate(sid))
             {
-                let can_resume = if peer.permissions.allow_new_session
-                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
-                {
-                    adapter.can_resume_session(peer, sid).await
-                } else {
-                    true
-                };
-                if can_resume {
+                if can_resume(sid).await {
                     return Ok(Some(sid.to_string()));
                 }
                 if fallback_room_workspace.is_none()
@@ -1483,26 +1570,9 @@ async fn resolve_initial_session(
                 })
                 .filter_map(|d| d.target_session.as_deref())
                 .map(str::trim)
-                .filter(|sid| {
-                    auto_candidate_is_available(state, room_id, &peer.id, sid)
-                        && !is_session_owned_by_other_peer(
-                            state,
-                            &peer.id,
-                            sid,
-                            room_id,
-                            &room_msgs,
-                            &recent_deliveries,
-                        )
-                })
+                .filter(|sid| room_candidate(sid))
             {
-                let can_resume = if peer.permissions.allow_new_session
-                    && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
-                {
-                    adapter.can_resume_session(peer, sid).await
-                } else {
-                    true
-                };
-                if can_resume {
+                if can_resume(sid).await {
                     return Ok(Some(sid.to_string()));
                 }
                 if fallback_room_workspace.is_none()
@@ -1535,14 +1605,14 @@ async fn resolve_initial_session(
                 return Ok(adapter
                     .resolve_auto_session(peer, &ctx)
                     .await?
-                    .filter(|sid| auto_candidate_is_available(state, room_id, &peer.id, sid)));
+                    .filter(|sid| available(sid)));
             }
 
             let sessions: Vec<_> = state
                 .store
                 .list_sessions(Some(&peer.id))?
                 .into_iter()
-                .filter(|s| auto_candidate_is_available(state, room_id, &peer.id, &s.session_id))
+                .filter(|s| available(&s.session_id))
                 .collect();
 
             // 5. Fallback. Prefer an Idle session in the caller's workspace. When there is no
@@ -1756,6 +1826,11 @@ pub(crate) async fn describe_wait_reason(
 }
 
 pub fn spawn_queue_worker(state: Arc<HubState>) {
+    // A room reader can run before the worker first polls, even on boot.
+    if let Err(error) = state.hub_inbox.attach_delivery_state(&state) {
+        tracing::error!(%error, "cannot start queue worker");
+        return;
+    }
     tokio::spawn(async move {
         if let Ok(recovered) = state.store.recover_deliveries_on_boot() {
             for d in recovered {
@@ -1859,7 +1934,7 @@ fn allows_unscoped_auto_waiter(state: &HubState, d: &DeliveryRecord) -> bool {
 fn waiting_for_reader(state: &HubState, d: &DeliveryRecord, channel_id: &str) -> Result<bool> {
     if !state.hub_inbox.has_room_waiter(&d.room_id)
         && !state.hub_inbox.has_peer_waiter(&d.target_peer)
-        && !state.hub_inbox.awaiting_room_ack(&d.id)
+        && !state.hub_inbox.awaiting_room_ack(state, &d.id)
     {
         return Ok(false);
     }
@@ -1896,6 +1971,8 @@ fn same_dispatch_batch(
 /// Evaluates all pending deliveries and returns the earliest `Instant` at which a `Debouncing`
 /// batch should be re-evaluated for dispatch.
 pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
+    // Attach even before the first send: this tick can offer deliveries recovered on boot.
+    state.hub_inbox.attach_delivery_state(state)?;
     let paused = state.store.is_paused()?;
     let reclaimed = state.store.reclaim_expired_cloud_leases(now_unix_ms())?;
     for d in reclaimed {
@@ -1994,7 +2071,7 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                 && let Some(message) = state.store.get_message(&d.message_id)?
                 && !state.hub_inbox.absorbs(&d, &message, &channel_id, state)
             {
-                state.hub_inbox.offer_delivery(state, &d, message).await;
+                state.hub_inbox.offer_delivery(&d, message).await;
             }
             let check = now_ms + 250;
             earliest_deadline_ms = Some(earliest_deadline_ms.map_or(check, |m| m.min(check)));
@@ -2931,6 +3008,7 @@ pub(crate) async fn post_direct_reply_if_missing(
         created_at: now_unix_ms(),
         token_usage,
     };
+    state.hub_inbox.attach_delivery_state(state)?;
     let channel_id = {
         // Coordinate the check and insert with both other fallbacks and sends.
         let publication = state.hub_inbox.publication(room_id);
