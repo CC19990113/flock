@@ -6,7 +6,8 @@ use super::{
 };
 use flock_sessiongraph::vault::scan_for_secrets;
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{Map, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -79,11 +80,9 @@ pub fn validate_mirror_url(raw: &str) -> Result<Url> {
     validate_url(raw)
 }
 
-#[derive(Serialize, Deserialize)]
-struct Credentials {
-    endpoint: String,
-    api_key: String,
-}
+const EMBED_NAMESPACE: &str = "embed";
+
+type Credentials = Map<String, Value>;
 
 fn credential_path(home: &Path, create: bool) -> Result<PathBuf> {
     let dir = home.join("memory");
@@ -127,6 +126,59 @@ fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+fn read_credentials(path: &Path) -> Result<Credentials> {
+    if !path.try_exists()? {
+        return Ok(Credentials::new());
+    }
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Err(EmbedError::Credentials);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
+            return Err(EmbedError::Credentials);
+        }
+    }
+    serde_json::from_reader(file).map_err(|_| EmbedError::Credentials)
+}
+
+fn write_credentials(path: &Path, credentials: &Credentials) -> Result<()> {
+    let parent = path.parent().ok_or(EmbedError::UnsafePath)?;
+    let mut file = private_file(parent)?;
+    serde_json::to_writer_pretty(file.as_file_mut(), credentials)
+        .map_err(|_| EmbedError::Credentials)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|_| EmbedError::Credentials)?;
+    Ok(())
+}
+
+fn embed_credentials(credentials: &Credentials) -> Result<Option<(String, String)>> {
+    if let Some(namespace) = credentials.get(EMBED_NAMESPACE) {
+        let namespace = namespace.as_object().ok_or(EmbedError::Credentials)?;
+        let endpoint = namespace
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .ok_or(EmbedError::Credentials)?;
+        let api_key = namespace
+            .get("api_key")
+            .and_then(Value::as_str)
+            .ok_or(EmbedError::Credentials)?;
+        return Ok(Some((endpoint.to_owned(), api_key.to_owned())));
+    }
+    // Compatibility with Slice 1's original flat file.
+    match (
+        credentials.get("endpoint").and_then(Value::as_str),
+        credentials.get("api_key").and_then(Value::as_str),
+    ) {
+        (Some(endpoint), Some(api_key)) => Ok(Some((endpoint.to_owned(), api_key.to_owned()))),
+        (None, None) => Ok(None),
+        _ => Err(EmbedError::Credentials),
+    }
+}
+
 /// Apply the write-only fields after validating and merging the configuration.
 pub fn update_credentials(
     home: &Path,
@@ -139,7 +191,15 @@ pub fn update_credentials(
         }
         let path = credential_path(home, false)?;
         if path.try_exists()? {
-            fs::remove_file(path)?;
+            let mut credentials = read_credentials(&path)?;
+            credentials.remove(EMBED_NAMESPACE);
+            credentials.remove("endpoint");
+            credentials.remove("api_key");
+            if credentials.is_empty() {
+                fs::remove_file(path)?;
+            } else {
+                write_credentials(&path, &credentials)?;
+            }
         }
         return Ok(());
     }
@@ -152,17 +212,18 @@ pub fn update_credentials(
     }
     let endpoint = validate_endpoint(config.endpoint.as_deref().ok_or(EmbedError::Credentials)?)?;
     let path = credential_path(home, true)?;
-    let mut file = private_file(path.parent().ok_or(EmbedError::UnsafePath)?)?;
-    serde_json::to_writer(
-        file.as_file_mut(),
-        &Credentials {
-            endpoint: endpoint.into(),
-            api_key: key.clone(),
-        },
-    )
-    .map_err(|_| EmbedError::Credentials)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|_| EmbedError::Credentials)?;
+    let mut credentials = if path.try_exists()? {
+        read_credentials(&path)?
+    } else {
+        Credentials::new()
+    };
+    credentials.remove("endpoint");
+    credentials.remove("api_key");
+    credentials.insert(
+        EMBED_NAMESPACE.into(),
+        serde_json::json!({"endpoint": endpoint.as_str(), "api_key": key}),
+    );
+    write_credentials(&path, &credentials)?;
     Ok(())
 }
 
@@ -171,25 +232,15 @@ fn load_key(home: &Path, endpoint: &Url) -> Result<Option<String>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    let file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > 16384 {
-        return Err(EmbedError::Credentials);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
-            return Err(EmbedError::Credentials);
-        }
-    }
-    let credentials: Credentials =
-        serde_json::from_reader(file).map_err(|_| EmbedError::Credentials)?;
-    if credentials.endpoint != endpoint.as_str() {
+    let credentials = read_credentials(&path)?;
+    let Some((saved_endpoint, api_key)) = embed_credentials(&credentials)? else {
+        return Ok(None);
+    };
+    if saved_endpoint != endpoint.as_str() {
         return Ok(None);
     }
-    validate_key(&credentials.api_key)?;
-    Ok(Some(credentials.api_key))
+    validate_key(&api_key)?;
+    Ok(Some(api_key))
 }
 
 /// Return only the masked hint for the active HTTP endpoint.

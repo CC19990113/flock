@@ -16,12 +16,30 @@ mod journal;
 pub mod learning;
 pub mod migration;
 
+use crate::{
+    embed::{self, EmbeddingConfig, EmbeddingConfigUpdate, EmbeddingProviderKind, ModelCatalog, ModelManager},
+    refiner::{self, FlockAgentConfig, LocalModelConfig, MemoryRefiner, RefinerConfigUpdate, RefinerFeatures, RefinerMode},
+};
+use crate::semantic::VectorBackend;
+use crate::semantic;
+
 /// Runtime paths backing the standalone Memory v2 HTTP routes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MemoryState {
     pub home: PathBuf,
     pub memory_dir: PathBuf,
     pub sessiongraph_db: PathBuf,
+    pub model_manager: ModelManager,
+}
+
+impl std::fmt::Debug for MemoryState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryState")
+            .field("home", &self.home)
+            .field("memory_dir", &self.memory_dir)
+            .field("sessiongraph_db", &self.sessiongraph_db)
+            .finish()
+    }
 }
 
 use axum::{
@@ -35,7 +53,7 @@ use axum::{
         header::{ETAG, IF_MATCH},
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use flock_core::now_unix_ms;
 use flock_sessiongraph::vault::{self, MemoryMetadata, MemoryScope, MemoryType, MemoryVault};
@@ -229,6 +247,8 @@ pub struct ConsolidateReport {
     #[serde(alias = "indexBytes")]
     pub index_bytes: usize,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    vector_delete_keys: Vec<String>,
 }
 
 impl ConsolidateReport {
@@ -300,6 +320,321 @@ pub struct MaintenanceReport {
     pub warnings: Vec<String>,
     #[serde(flatten)]
     pub request: MaintenanceRequest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EmbeddingCountsResponse {
+    total: usize,
+    embedded: usize,
+    pending: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EmbeddingStatusResponse {
+    provider: String,
+    model: String,
+    dimensions: usize,
+    ready: bool,
+    degraded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    degraded_reason: Option<String>,
+    has_api_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key_hint: Option<String>,
+    download: embed::DownloadProgress,
+    vault: EmbeddingCountsResponse,
+    history: semantic::HistoryProgress,
+    minimum_cosine: f64,
+    context_minimum_cosine: f64,
+    endpoint: Option<String>,
+    mirror_url: Option<String>,
+    local_model_dir: Option<String>,
+    background: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EmbeddingCatalogResponse {
+    models: Vec<embed::ModelSpec>,
+    mirrors: Vec<embed::MirrorPreset>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingBackfillRequest {
+    target: EmbeddingBackfillTarget,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EmbeddingBackfillTarget {
+    Vault,
+    History,
+    All,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RefinerLocalModelUpdate {
+    endpoint: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    clear_api_key: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RefinerUpdateRequest {
+    mode: RefinerMode,
+    features: RefinerFeatures,
+    local_model: Option<RefinerLocalModelUpdate>,
+    flock_agent: Option<FlockAgentConfig>,
+}
+
+async fn embedding_backend(
+    state: &MemoryState,
+) -> Result<(EmbeddingConfig, Arc<semantic::EmbedProviderBackend>)> {
+    let config = embed::load_config(&state.memory_dir)
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    let backend = semantic::EmbedProviderBackend::load(&state.home, &config)
+        .await
+        .map_err(MemoryError::bad)?;
+    Ok((config, backend))
+}
+
+async fn embedding_status(
+    State(state): State<Arc<MemoryState>>,
+) -> Result<Json<EmbeddingStatusResponse>> {
+    let (config, backend) = embedding_backend(&state).await?;
+    let (has_api_key, api_key_hint) = match config.provider {
+        EmbeddingProviderKind::Http => embed::http::credential_status(&state.home, &config)
+            .map_err(|err| MemoryError::bad(err.to_string()))?,
+        _ => (false, None),
+    };
+    let progress = semantic::embedding_progress_with_backend(
+        &VaultStore::from_state(&state),
+        backend.as_ref(),
+    );
+    let degraded_reason = backend.degraded_reason().map(str::to_owned);
+    let ready = degraded_reason.is_none()
+        && (config.provider != EmbeddingProviderKind::Http || has_api_key);
+    Ok(Json(EmbeddingStatusResponse {
+        provider: match config.provider {
+            EmbeddingProviderKind::Hash => "hash",
+            EmbeddingProviderKind::Onnx => "onnx",
+            EmbeddingProviderKind::Http => "http",
+        }
+        .into(),
+        model: config.model,
+        dimensions: config.dimensions,
+        ready,
+        degraded: degraded_reason.is_some(),
+        degraded_reason,
+        has_api_key,
+        api_key_hint,
+        download: state.model_manager.progress(),
+        vault: EmbeddingCountsResponse {
+            total: progress.vault.total,
+            embedded: progress.vault.embedded,
+            pending: progress.vault.pending,
+        },
+        history: progress.history,
+        minimum_cosine: config.minimum_cosine,
+        context_minimum_cosine: config
+            .context_minimum_cosine
+            .unwrap_or(config.minimum_cosine),
+        endpoint: config.endpoint,
+        mirror_url: config.mirror_url,
+        local_model_dir: config
+            .local_model_dir
+            .map(|path| path.to_string_lossy().into_owned()),
+        background: config.background,
+    }))
+}
+
+async fn embedding_catalog(
+    State(state): State<Arc<MemoryState>>,
+) -> Result<Json<EmbeddingCatalogResponse>> {
+    let catalog = ModelCatalog::default();
+    let mut models = catalog.entries().to_vec();
+    state
+        .model_manager
+        .populate_installed(&mut models)
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    Ok(Json(EmbeddingCatalogResponse {
+        models,
+        mirrors: embed::mirror_presets().to_vec(),
+    }))
+}
+
+async fn embedding_config(
+    State(state): State<Arc<MemoryState>>,
+    payload: Payload<EmbeddingConfigUpdate>,
+) -> Result<Response> {
+    let Json(update) = payload.map_err(invalid_json)?;
+    let current = embed::load_config(&state.memory_dir)
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    let next = current
+        .updated(&update, &ModelCatalog::default())
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    embed::http::update_credentials(&state.home, &next, &update)
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    embed::save_config(&state.memory_dir, &next)
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    embedding_status(State(state)).await.map(|Json(value)| Json(value).into_response())
+}
+
+async fn embedding_download(
+    State(state): State<Arc<MemoryState>>,
+    payload: Payload<embed::DownloadRequest>,
+) -> Result<Json<embed::DownloadProgress>> {
+    let Json(request) = payload.map_err(invalid_json)?;
+    let manager = state.model_manager.clone();
+    let catalog = ModelCatalog::default();
+    tokio::spawn(async move {
+        let _ = manager.install(&catalog, &request).await;
+    });
+    Ok(Json(state.model_manager.progress()))
+}
+
+async fn embedding_model_delete(
+    State(state): State<Arc<MemoryState>>,
+    id: std::result::Result<Path<String>, PathRejection>,
+) -> Result<Json<serde_json::Value>> {
+    let Path(id) = id.map_err(|_| MemoryError::bad("invalid model id"))?;
+    state
+        .model_manager
+        .delete_model(&id)
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    Ok(Json(json!({"deleted": true, "model_id": id})))
+}
+
+async fn embedding_backfill(
+    State(state): State<Arc<MemoryState>>,
+    payload: Payload<EmbeddingBackfillRequest>,
+) -> Result<Json<serde_json::Value>> {
+    let Json(request) = payload.map_err(invalid_json)?;
+    let (_config, backend) = embedding_backend(&state).await?;
+    let store = VaultStore::from_state(&state);
+    let mut result = json!({});
+    if matches!(request.target, EmbeddingBackfillTarget::Vault | EmbeddingBackfillTarget::All) {
+        result["vault"] = semantic::backfill_with_backend(
+            store.clone(),
+            false,
+            backend.clone(),
+        )
+        .await
+        .map_err(MemoryError::internal)?;
+    }
+    if matches!(request.target, EmbeddingBackfillTarget::History | EmbeddingBackfillTarget::All) {
+        result["history"] = semantic::backfill_with_backend(store, true, backend)
+            .await
+            .map_err(MemoryError::internal)?;
+    }
+    Ok(Json(result))
+}
+
+fn refiner_for(state: &MemoryState) -> MemoryRefiner {
+    let refiner = MemoryRefiner::new(state.memory_dir.clone(), state.memory_dir.clone());
+    let Some(raw) = std::env::var_os("FLOCK_ADDR") else {
+        return refiner;
+    };
+    let raw = raw.to_string_lossy();
+    let base = if raw.contains("://") {
+        raw.into_owned()
+    } else {
+        format!("http://{raw}")
+    };
+    refiner.clone().with_flockd_url(&base).unwrap_or(refiner)
+}
+
+pub(crate) fn keep_refiner_advisory<T>(
+    outcome: refiner::RefineOutcome<T>,
+) -> Option<refiner::RefineOutcome<T>> {
+    (outcome.source != refiner::RefineSource::Deterministic).then_some(outcome)
+}
+
+pub(crate) fn schedule_note_vector_sync(state: &MemoryState, note: &VaultNote) {
+    if !state.memory_dir.join("embedding.json").is_file() {
+        return;
+    }
+    let Some(handle) = tokio::runtime::Handle::try_current().ok() else {
+        return;
+    };
+    let home = state.home.clone();
+    let root = state.memory_dir.clone();
+    let note = note.clone();
+    handle.spawn(async move {
+        let config = match embed::load_config(&root) {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::warn!(%error, note = %note.id, "embedding sync deferred after note publish");
+                return;
+            }
+        };
+        let backend = match semantic::EmbedProviderBackend::load(&home, &config).await {
+            Ok(backend) => backend,
+            Err(error) => {
+                tracing::warn!(%error, note = %note.id, "embedding backend unavailable after note publish");
+                return;
+            }
+        };
+        match semantic::sync_note_vector_with_backend(&root, &note, backend).await {
+            semantic::SyncOutcome::Pending => {
+                tracing::debug!(note = %note.id, "embedding sync pending after note publish");
+            }
+            semantic::SyncOutcome::Embedded | semantic::SyncOutcome::Skipped => {}
+        }
+    });
+}
+
+async fn refiner_config_get(
+    State(state): State<Arc<MemoryState>>,
+) -> Result<Json<refiner::RefinerConfigView>> {
+    refiner_for(&state)
+        .load_config()
+        .await
+        .map(Json)
+        .map_err(|err| MemoryError::bad(err.to_string()))
+}
+
+async fn refiner_config_put(
+    State(state): State<Arc<MemoryState>>,
+    payload: Payload<RefinerUpdateRequest>,
+) -> Result<Json<refiner::RefinerConfigView>> {
+    let Json(request) = payload.map_err(invalid_json)?;
+    let refiner = refiner_for(&state);
+    let current = refiner
+        .load_config()
+        .await
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    let local_update = request.local_model.unwrap_or_default();
+    let local = LocalModelConfig {
+        endpoint: local_update
+            .endpoint
+            .unwrap_or(current.local_model.endpoint),
+        model: local_update.model.unwrap_or(current.local_model.model),
+        timeout_secs: 30,
+    };
+    let agent = request.flock_agent.unwrap_or(current.flock_agent);
+    let update = RefinerConfigUpdate {
+        mode: request.mode,
+        features: request.features,
+        local_model: local,
+        flock_agent: agent,
+        api_key: local_update.api_key,
+        clear_api_key: local_update.clear_api_key,
+    };
+    refiner
+        .save_config(update)
+        .await
+        .map(Json)
+        .map_err(|err| MemoryError::bad(err.to_string()))
+}
+
+async fn refiner_test(
+    State(state): State<Arc<MemoryState>>,
+) -> Result<Json<refiner::TestConnectionResult>> {
+    Ok(Json(refiner_for(&state).test_connection().await))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1208,6 +1543,16 @@ impl VaultStore {
             warnings.push(SYNC_PENDING.into());
         }
     }
+    fn delete_note_vectors(&self, keys: impl IntoIterator<Item = String>) {
+        if self.index_path.is_none() {
+            return;
+        }
+        for key in keys {
+            if let Err(error) = semantic::delete_note_vector(&self.root, &key) {
+                tracing::warn!(%error, note_key = %key, "embedding vector cleanup deferred");
+            }
+        }
+    }
     pub(crate) fn index_path(&self) -> Option<&FsPath> {
         self.index_path.as_deref()
     }
@@ -1543,6 +1888,7 @@ impl VaultStore {
             &req.id,
         );
         let condition = condition.map(IfMatch::parse).transpose()?;
+        let mut vector_delete_keys = Vec::new();
         let mut saved = self.with_image(true, |old| {
             let mut before = old.notes.get(&key);
             // A conditional scope move requires an unambiguous source.
@@ -1590,12 +1936,16 @@ impl VaultStore {
             n.refresh()?;
             let mut next = old.notes.clone();
             if let Some(prior) = before {
+                if prior.key() != key || n.draft {
+                    vector_delete_keys.push(prior.key());
+                }
                 next.remove(&prior.key());
             }
             next.insert(key, n.clone());
             old.check_aliases(&next)?;
             self.commit_note(&old, next, n, &[])
         })?;
+        self.delete_note_vectors(vector_delete_keys);
         self.sync_after_publish(&mut saved.warnings);
         Ok(saved)
     }
@@ -1700,6 +2050,7 @@ impl VaultStore {
             next.remove(&note.key());
             self.commit_note(&old, next, note.clone(), &[])
         })?;
+        self.delete_note_vectors([saved.note.key()]);
         self.sync_after_publish(&mut saved.warnings);
         Ok(saved)
     }
@@ -1736,6 +2087,7 @@ impl VaultStore {
             self.consolidate_image(old, req, condition)
         })?;
         if !req.dry_run {
+            self.delete_note_vectors(std::mem::take(&mut report.vector_delete_keys));
             self.sync_after_publish(&mut report.warnings);
         }
         Ok(report)
@@ -1886,6 +2238,15 @@ impl VaultStore {
             });
         }
         report.memory_md = index.clone();
+        report.vector_delete_keys = old
+            .notes
+            .iter()
+            .filter(|(key, note)| {
+                next.get(*key)
+                    .is_none_or(|replacement| replacement.draft || replacement.etag != note.etag)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         if !req.dry_run {
             let image = Image {
                 notes: next,
@@ -1931,6 +2292,103 @@ impl VaultStore {
             Ok(json!({
                 "kind": "vault", "retrieval": if semantic.is_some() { "hybrid" } else { "lexical" },
                 "notes": notes, "truncated": truncated
+            }))
+        })?;
+        if history {
+            let workspace = q
+                .workspace
+                .as_deref()
+                .filter(|ws| vault::project_id(ws).is_some() && !ws.ends_with(['/', '\\']))
+                .ok_or_else(|| {
+                    MemoryError::bad(
+                        "history requires an exact absolute workspace without a trailing separator",
+                    )
+                })?;
+            let evidence = self
+                .index_path
+                .as_ref()
+                .and_then(|p| flock_sessiongraph::query::open_index(p).ok())
+                .and_then(|db| {
+                    let tx = db.unchecked_transaction().ok()?;
+                    let scores = semantic.and_then(|vector| vector.history_scores(&tx, workspace));
+                    let mut result = flock_sessiongraph::query::recall_workspace(
+                        &tx,
+                        workspace,
+                        q.query.as_deref().unwrap_or_default(),
+                        q.limit.unwrap_or(5),
+                        scores.as_deref(),
+                    )
+                    .ok()?;
+                    result["retrieval"] = json!(if scores.is_some() {
+                        "hybrid"
+                    } else {
+                        "default"
+                    });
+                    Some(result)
+                });
+            response["history"] = evidence.unwrap_or_else(
+                || json!({"cards":[],"degraded":true,"reason":"local history index unavailable"}),
+            );
+        }
+        Ok(response)
+    }
+
+    pub fn search_ranked_with_retrieval(
+        &self,
+        q: &ContextQuery,
+        semantic: Option<&crate::semantic::QueryVector>,
+        retrieval: &crate::semantic::RetrievalMeta,
+        history: bool,
+    ) -> Result<serde_json::Value> {
+        if q.query.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err(MemoryError::bad("query is required for Vault search"));
+        }
+        let mut response = self.with_image(false, |image| {
+            let mut lexical = context_notes_for(&image.notes, q, true);
+            let mut breakdowns = BTreeMap::new();
+            if let Some(vector) = semantic {
+                let visible = image.notes.values().filter(|n| {
+                    visible_in_context(n, q) && !n.stale
+                });
+                let fused = vector.fuse_with_explain(&self.root, lexical, visible);
+                lexical = fused.notes.iter().map(|hit| hit.note).collect();
+                for hit in fused.notes {
+                    breakdowns.insert(hit.note.key(), hit.score_breakdown);
+                }
+            } else {
+                for (index, note) in lexical.iter().enumerate() {
+                    breakdowns.insert(
+                        note.key(),
+                        crate::semantic::ScoreBreakdown {
+                            lexical_rank: Some(index + 1),
+                            semantic_score: None,
+                            rrf_score: 1.0 / (61 + index) as f64,
+                        },
+                    );
+                }
+            }
+            let truncated = select_context(&mut lexical, checked_limit(q.limit)?, ContextBudget::Search, true);
+            let notes = lexical
+                .iter()
+                .map(|n| {
+                    json!({
+                        "id": n.id,
+                        "scope": n.scope,
+                        "type": n.kind,
+                        "workspace": n.workspace,
+                        "agent": n.agent,
+                        "title": n.title,
+                        "updated_at": n.updated_at,
+                        "stale": n.stale,
+                        "score_breakdown": breakdowns.get(&n.key()),
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({
+                "kind": "vault",
+                "retrieval": retrieval,
+                "notes": notes,
+                "truncated": truncated,
             }))
         })?;
         if history {
@@ -2257,6 +2715,9 @@ pub fn memory_v2_read_router() -> Router<Arc<MemoryState>> {
         .route("/api/v1/sessiongraph/vault-search", get(vault_search))
         .route("/api/v1/sessiongraph/context", get(context_get))
         .route("/internal/context/notes", get(context_notes))
+        .route("/api/v1/memory/embedding/status", get(embedding_status))
+        .route("/api/v1/memory/embedding/catalog", get(embedding_catalog))
+        .route("/api/v1/memory/refiner/config", get(refiner_config_get))
 }
 
 /// Merge before applying require_admin_middleware, including for dry runs.
@@ -2271,6 +2732,15 @@ pub fn memory_v2_write_router() -> Router<Arc<MemoryState>> {
             post(vault_consolidate),
         )
         .route("/api/v1/sessiongraph/maintenance", post(maintenance))
+        .route("/api/v1/memory/embedding/config", put(embedding_config))
+        .route("/api/v1/memory/embedding/download", post(embedding_download))
+        .route("/api/v1/memory/embedding/backfill", post(embedding_backfill))
+        .route(
+            "/api/v1/memory/embedding/models/{id}",
+            delete(embedding_model_delete),
+        )
+        .route("/api/v1/memory/refiner/config", put(refiner_config_put))
+        .route("/api/v1/memory/refiner/test", post(refiner_test))
 }
 
 pub fn memory_v2_router() -> Router<Arc<MemoryState>> {
@@ -2335,6 +2805,7 @@ pub async fn vault_upsert(
     let cond = condition(&headers)?;
     let store = VaultStore::from_state(&state);
     let saved = blocking(move || store.upsert_with_snapshot(req, cond.as_deref())).await?;
+    schedule_note_vector_sync(&state, &saved.note);
     Ok(tagged(&saved.etag, &saved))
 }
 pub async fn vault_delete(
@@ -2390,10 +2861,46 @@ pub async fn vault_consolidate(
     let Json(req) = payload.map_err(invalid_json)?;
     let store = VaultStore::from_state(&state);
     let cond = condition(&headers)?;
+    let snapshot_store = store.clone();
+    let refiner_req = req.clone();
     let report = blocking(move || store.consolidate_if_match(&req, cond.as_deref()))
         .await?
         .for_response();
-    Ok(tagged(&report.etag, &report))
+    let mut body = serde_json::to_value(&report)
+        .map_err(|_| MemoryError::internal("could not serialize consolidate report"))?;
+    if report.dry_run {
+        let snapshot = snapshot_store.snapshot(&VaultListQuery {
+            scope: refiner_req.scope.clone(),
+            kind: refiner_req.kind.clone(),
+            workspace: refiner_req.workspace.clone(),
+            agent: refiner_req.agent.clone(),
+            query: refiner_req.query.clone(),
+            id: refiner_req.id.clone(),
+            stale_only: refiner_req.stale_only,
+            staleness_days: refiner_req.staleness_days,
+            ..Default::default()
+        })?;
+        let notes = snapshot
+            .notes
+            .into_iter()
+            .filter(|note| !note.draft)
+            .map(|note| refiner::RefineNote {
+                id: note.id,
+                content: note.content,
+            })
+            .collect();
+        let outcome = refiner_for(&state)
+            .refine_consolidate(
+                &refiner::ConsolidateRefineInput { notes },
+                refiner::ConsolidateDraftResponse::default,
+            )
+            .await;
+        if let Some(advisory) = keep_refiner_advisory(outcome) {
+            body["refiner"] = serde_json::to_value(advisory)
+                .map_err(|_| MemoryError::internal("could not serialize refiner advice"))?;
+        }
+    }
+    Ok(tagged(&report.etag, &body))
 }
 // The Hub budgets the serialized MCP envelope including IDs and escapes.
 // Keep note boundaries until then, using the same selection as REST and CLI.
@@ -2406,7 +2913,16 @@ async fn context_notes(
     let Query(options) = options.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
     let semantic = if options.adaptive {
-        crate::semantic::context_query(store.root(), q.query.as_deref()).await
+        match embedding_backend(&state).await {
+            Ok((_, backend)) => crate::semantic::context_query_with_backend(
+                store.root(),
+                q.query.as_deref(),
+                backend,
+            )
+            .await
+            .0,
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -2431,8 +2947,18 @@ async fn vault_search(
     let Query(options) = options.map_err(invalid_query)?;
     let Query(q) = query.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
-    let semantic = crate::semantic::query(store.root(), q.query.as_deref()).await;
-    blocking(move || store.search_ranked(&q, semantic.as_ref(), options.history))
+    let (semantic, retrieval) = match embedding_backend(&state).await {
+        Ok((_, backend)) => crate::semantic::query_with_backend(
+            store.root(),
+            q.query.as_deref(),
+            backend,
+        )
+        .await,
+        Err(_) => crate::semantic::query_with_meta(store.root(), q.query.as_deref()).await,
+    };
+    blocking(move || {
+        store.search_ranked_with_retrieval(&q, semantic.as_ref(), &retrieval, options.history)
+    })
         .await
         .map(Json)
 }
@@ -2446,7 +2972,16 @@ pub async fn context_get(
     let Query(options) = options.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
     let semantic = if options.adaptive {
-        crate::semantic::context_query(store.root(), q.query.as_deref()).await
+        match embedding_backend(&state).await {
+            Ok((_, backend)) => crate::semantic::context_query_with_backend(
+                store.root(),
+                q.query.as_deref(),
+                backend,
+            )
+            .await
+            .0,
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -3640,6 +4175,7 @@ mod tests {
             home: home.to_path_buf(),
             memory_dir: home.join("memory"),
             sessiongraph_db: home.join("sessiongraph.db"),
+            model_manager: ModelManager::new(home),
         });
         assert_eq!(VaultStore::from_state(&state).root(), home.join("memory"));
         state

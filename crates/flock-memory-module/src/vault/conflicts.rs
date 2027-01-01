@@ -274,6 +274,7 @@ impl VaultStore {
                 "preview and pass its ETag in If-Match",
             )
         })?)?;
+        let mut vector_delete_keys = Vec::new();
         let mut report = self.with_image(true, |old| {
             let history = archived(&self.root, workspace, old.scanned_at)?;
             let current = self.review_report(&old, workspace, history);
@@ -295,6 +296,7 @@ impl VaultStore {
                         .ok_or_else(|| MemoryError::conflict("note is not in a conflict"))?;
                     let note = group.iter().find(|n| n.id == id).unwrap();
                     survivors.extend(group.iter().filter(|n| n.id != id));
+                    vector_delete_keys.push(note.key());
                     notes.remove(&note.key());
                     remaining.push(note.clone());
                     Revision::Archive(note)
@@ -331,6 +333,7 @@ impl VaultStore {
             self.save(&old, &next.notes, next.indexes, survivors, &[revision])?;
             Ok(result)
         })?;
+        self.delete_note_vectors(vector_delete_keys);
         self.sync_after_publish(&mut report.warnings);
         Ok(report)
     }
@@ -343,8 +346,30 @@ pub(super) async fn handler(
 ) -> Result<Response> {
     let Json(req) = payload.map_err(invalid_json)?;
     let tag = condition(&headers)?;
+    let store_state = Arc::clone(&state);
     let report =
-        blocking(move || VaultStore::from_state(&state).review_conflicts(req, tag.as_deref()))
+        blocking(move || VaultStore::from_state(&store_state).review_conflicts(req, tag.as_deref()))
             .await?;
-    Ok(tagged(&report.etag, &report))
+    let notes = report
+        .conflicts
+        .iter()
+        .flatten()
+        .map(|note| refiner::RefineNote {
+            id: note.id.clone(),
+            content: note.content.clone(),
+        })
+        .collect();
+    let outcome = super::refiner_for(&state)
+        .refine_conflicts(
+            &refiner::ConflictsRefineInput { notes },
+            refiner::ConflictAdviceResponse::default,
+        )
+        .await;
+    let mut body = serde_json::to_value(&report)
+        .map_err(|_| MemoryError::internal("could not serialize conflict report"))?;
+    if let Some(advisory) = super::keep_refiner_advisory(outcome) {
+        body["refiner"] = serde_json::to_value(advisory)
+            .map_err(|_| MemoryError::internal("could not serialize refiner advice"))?;
+    }
+    Ok(tagged(&report.etag, &body))
 }

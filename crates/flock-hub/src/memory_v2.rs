@@ -18,7 +18,7 @@ use axum::{
         header::{CONTENT_TYPE, ETAG, IF_MATCH},
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use flock_core::{FlockError, ModuleId};
 use flock_sessiongraph::vault;
@@ -501,6 +501,15 @@ async fn review(
     proxy_route(state, Method::POST, uri, headers, Some(body)).await
 }
 
+async fn update_proxy(
+    State(state): State<Arc<HubState>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_route(state, Method::PUT, uri, headers, Some(body)).await
+}
+
 pub async fn maintenance(
     State(state): State<Arc<HubState>>,
     uri: Uri,
@@ -516,6 +525,9 @@ pub fn memory_v2_read_router() -> Router<Arc<HubState>> {
         .route("/api/v1/sessiongraph/vault", get(vault_get))
         .route("/api/v1/sessiongraph/vault-search", get(vault_get))
         .route("/api/v1/sessiongraph/context", get(context_get))
+        .route("/api/v1/memory/embedding/status", get(vault_get))
+        .route("/api/v1/memory/embedding/catalog", get(vault_get))
+        .route("/api/v1/memory/refiner/config", get(vault_get))
 }
 
 /// Merge before applying require_admin_middleware, including for dry runs.
@@ -530,6 +542,15 @@ pub fn memory_v2_write_router() -> Router<Arc<HubState>> {
             post(vault_consolidate),
         )
         .route("/api/v1/sessiongraph/maintenance", post(maintenance))
+        .route("/api/v1/memory/embedding/config", put(update_proxy))
+        .route("/api/v1/memory/embedding/download", post(review))
+        .route("/api/v1/memory/embedding/backfill", post(review))
+        .route(
+            "/api/v1/memory/embedding/models/{id}",
+            delete(vault_delete),
+        )
+        .route("/api/v1/memory/refiner/config", put(update_proxy))
+        .route("/api/v1/memory/refiner/test", post(review))
 }
 
 pub fn memory_v2_router() -> Router<Arc<HubState>> {
@@ -671,7 +692,7 @@ mod tests {
 
         // Read route reaches the proxy layer and returns 503 (module_required), not 403.
         let res = oneshot(
-            app,
+            app.clone(),
             Request::builder()
                 .method("GET")
                 .uri("/api/v1/sessiongraph/vault")
@@ -735,6 +756,12 @@ class H(http.server.BaseHTTPRequestHandler):
             }, {"ETag": '"tag-v1"'})
         if self.path.startswith("/api/v1/sessiongraph/context"):
             return self._reply(200, {"context": "hello", "note_ids": [], "tokens": 5, "truncated": False})
+        if self.path in [
+            "/api/v1/memory/embedding/status",
+            "/api/v1/memory/embedding/catalog",
+            "/api/v1/memory/refiner/config",
+        ]:
+            return self._reply(200, {"proxied": self.path}, {"ETag": '"tag-memory-get"'})
         self._reply(404, {"status": 404, "error": "not found"})
     def do_POST(self):
         if not self._auth():
@@ -750,6 +777,23 @@ class H(http.server.BaseHTTPRequestHandler):
             return self._reply(200, {"etag": "tag-v3", "dry_run": body.get("dry_run", False)}, {"ETag": '"tag-v3"'})
         if self.path == "/api/v1/sessiongraph/maintenance":
             return self._reply(200, {"ok": True, "status": "ok", "details": "ok", "warnings": [], "action": body["action"]})
+        if self.path in [
+            "/api/v1/memory/embedding/download",
+            "/api/v1/memory/embedding/backfill",
+            "/api/v1/memory/refiner/test",
+        ]:
+            return self._reply(200, {"proxied": self.path})
+        self._reply(404, {"status": 404, "error": "not found"})
+    def do_PUT(self):
+        if not self._auth():
+            return self._reply(401, {"status": 401, "error": "unauthorized"})
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        if self.path in [
+            "/api/v1/memory/embedding/config",
+            "/api/v1/memory/refiner/config",
+        ]:
+            return self._reply(200, {"proxied": self.path}, {"ETag": '"tag-memory-put"'})
         self._reply(404, {"status": 404, "error": "not found"})
     def do_DELETE(self):
         if not self._auth():
@@ -760,6 +804,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 {"deleted": True, "id": "note-1", "etag": "tag-v4"},
                 {"ETag": '"tag-v4"', "x-flock-memory-sync": "pending"},
             )
+        if self.path == "/api/v1/memory/embedding/models/fixture":
+            return self._reply(200, {"proxied": self.path})
         self._reply(404, {"status": 404, "error": "not found"})
     def log_message(self, *a): pass
 
@@ -869,7 +915,7 @@ srv.shutdown()
 
         // POST maintenance
         let res = oneshot(
-            app,
+            app.clone(),
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/sessiongraph/maintenance")
@@ -879,6 +925,34 @@ srv.shutdown()
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
+
+        // All nine Memory embedding/refiner proxy routes preserve the sidecar body.
+        for (method, uri, body) in [
+            ("GET", "/api/v1/memory/embedding/status", Body::empty()),
+            ("GET", "/api/v1/memory/embedding/catalog", Body::empty()),
+            ("PUT", "/api/v1/memory/embedding/config", Body::from("{}")),
+            ("POST", "/api/v1/memory/embedding/download", Body::from("{}")),
+            ("DELETE", "/api/v1/memory/embedding/models/fixture", Body::empty()),
+            ("POST", "/api/v1/memory/embedding/backfill", Body::from("{}")),
+            ("GET", "/api/v1/memory/refiner/config", Body::empty()),
+            ("PUT", "/api/v1/memory/refiner/config", Body::from("{}")),
+            ("POST", "/api/v1/memory/refiner/test", Body::from("{}")),
+        ] {
+            let res = oneshot(
+                app.clone(),
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK, "{method} {uri}");
+            let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["proxied"], uri);
+        }
 
         state.modules.shutdown_all(&state).await;
     }

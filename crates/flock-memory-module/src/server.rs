@@ -164,6 +164,7 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
         .port();
 
     let state = Arc::new(MemoryState {
+        model_manager: crate::embed::ModelManager::new(&cfg.flock_home),
         home: cfg.flock_home,
         memory_dir: cfg.memory_dir,
         sessiongraph_db: cfg.sessiongraph_db,
@@ -241,6 +242,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             memory_dir: dir.path().join("memory"),
             sessiongraph_db: dir.path().join("sessiongraph.db"),
+            model_manager: crate::embed::ModelManager::new(dir.path()),
         });
         let app = build_app(state, "loopback-test-bearer");
 

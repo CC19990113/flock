@@ -10,7 +10,11 @@ pub mod http;
 pub mod model_manager;
 pub mod onnx;
 pub use model_manager::{DownloadProgress, DownloadRequest, DownloadState, ModelManager};
-use std::path::{Path, PathBuf};
+use std::{fs, io::Write, path::{Path, PathBuf}};
+use tempfile::NamedTempFile;
+
+const CONFIG_FILE: &str = "embedding.json";
+const MAX_CONFIG_BYTES: u64 = 32 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EmbedError {
@@ -267,6 +271,48 @@ impl EmbeddingConfig {
         next.validate()?;
         Ok(next)
     }
+}
+
+pub fn load_config(memory_dir: &Path) -> Result<EmbeddingConfig> {
+    let path = memory_dir.join(CONFIG_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_CONFIG_BYTES => {
+            let config: EmbeddingConfig = serde_json::from_slice(&fs::read(path)?)
+                .map_err(|_| EmbedError::Invalid("embedding configuration"))?;
+            config.validate()?;
+            Ok(config)
+        }
+        Ok(_) => Err(EmbedError::UnsafePath),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(EmbeddingConfig::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub fn save_config(memory_dir: &Path, config: &EmbeddingConfig) -> Result<()> {
+    config.validate()?;
+    fs::create_dir_all(memory_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        if !memory_dir.try_exists()? {
+            builder.create(memory_dir)?;
+        }
+        fs::set_permissions(memory_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let path = memory_dir.join(CONFIG_FILE);
+    let data = serde_json::to_vec_pretty(config).map_err(|_| EmbedError::Invalid("embedding configuration"))?;
+    let mut file = NamedTempFile::new_in(memory_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(&data)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

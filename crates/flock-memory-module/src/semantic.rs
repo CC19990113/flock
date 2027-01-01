@@ -1,6 +1,6 @@
 //! Optional embedding inference. An index entry is usable only for a current, visible note.
 mod history;
-use crate::vault::{VaultNote, VaultStore};
+use crate::{embed::{self, EmbedPurpose, EmbedProvider, EmbeddingConfig}, vault::{VaultNote, VaultStore}};
 use flock_sessiongraph::embed::{cosine_similarity_quantized, quantize_i8};
 use flock_sessiongraph::vault::{check_vault_path, scan_for_secrets};
 pub use history::{
@@ -30,7 +30,7 @@ struct Config {
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
-    endpoint: String,
+    endpoint: Option<String>,
     #[serde(default)]
     model: String,
     #[serde(default)]
@@ -51,13 +51,19 @@ struct Config {
     query_prefix: String,
     #[serde(default)]
     passage_prefix: String,
+    #[serde(default)]
+    mirror_url: Option<String>,
+    #[serde(default)]
+    local_model_dir: Option<PathBuf>,
 }
 impl Config {
     fn load(root: &Path) -> Result<Option<Self>, String> {
         let Some(config) = Self::read(root)? else {
             return Ok(None);
         };
-        config.url()?;
+        if config.provider.as_deref().unwrap_or("http") == "http" {
+            config.url()?;
+        }
         if config.model.trim().is_empty()
             || config.revision.trim().is_empty()
             || config.minimum_cosine.is_none()
@@ -107,10 +113,13 @@ impl Config {
         Ok(Some(config))
     }
     fn url(&self) -> Result<Url, String> {
-        let url = Url::parse(&self.endpoint).map_err(|_| "invalid embedding endpoint URL")?;
+        let endpoint = self.endpoint.as_deref().ok_or("missing embedding endpoint")?;
+        let url = Url::parse(endpoint).map_err(|_| "invalid embedding endpoint URL")?;
         // URL parsing normalizes dot segments and discards empty userinfo.
         let authority = self
             .endpoint
+            .as_deref()
+            .unwrap_or_default()
             .split_once("://")
             .and_then(|(_, rest)| rest.strip_suffix("/v1/embeddings"));
         if self.provider.as_deref().is_some_and(|p| p != "http")
@@ -137,7 +146,9 @@ impl Config {
                 self.revision,
                 self.dimensions,
                 self.query_prefix,
-                self.passage_prefix
+                self.passage_prefix,
+                self.mirror_url,
+                self.local_model_dir
             ])
             .to_string()
             .as_bytes(),
@@ -235,6 +246,12 @@ pub trait VectorBackend: Send + Sync {
     fn dimensions(&self) -> usize;
     fn generation_key(&self) -> String;
     fn embed(&self, inputs: Vec<String>, timeout: Duration) -> EmbeddingFuture<'_>;
+    fn embed_query(&self, inputs: Vec<String>, timeout: Duration) -> EmbeddingFuture<'_> {
+        self.embed(inputs, timeout)
+    }
+    fn degraded_reason(&self) -> Option<&str> {
+        None
+    }
 }
 
 pub struct HttpConfigBackend(Config);
@@ -261,6 +278,91 @@ impl VectorBackend for HttpConfigBackend {
     fn embed(&self, inputs: Vec<String>, timeout: Duration) -> EmbeddingFuture<'_> {
         Box::pin(self.0.embed(inputs, timeout))
     }
+}
+
+pub struct EmbedProviderBackend {
+    provider: EmbedProvider,
+    provider_name: String,
+    model_id: String,
+    dimensions: usize,
+    generation: String,
+    degraded_reason: Option<String>,
+}
+
+impl EmbedProviderBackend {
+    pub async fn load(
+        flock_home: &Path,
+        config: &EmbeddingConfig,
+    ) -> Result<Arc<Self>, String> {
+        let resolved = embed::resolve_provider(flock_home, config)
+            .await
+            .map_err(|err| err.to_string())?;
+        let provider_name = match config.provider {
+            embed::EmbeddingProviderKind::Hash => "hash",
+            embed::EmbeddingProviderKind::Onnx => "onnx",
+            embed::EmbeddingProviderKind::Http => "http",
+        };
+        Ok(Arc::new(Self {
+            provider: resolved.provider,
+            provider_name: provider_name.into(),
+            model_id: config.model.clone(),
+            dimensions: config.dimensions,
+            generation: backend_generation(config),
+            degraded_reason: resolved.degraded_reason,
+        }))
+    }
+}
+
+fn backend_generation(config: &EmbeddingConfig) -> String {
+    blake3::hash(
+        json!([
+            1,
+            config.endpoint,
+            config.model,
+            config.revision,
+            config.dimensions,
+            config.query_prefix,
+            config.passage_prefix
+        ])
+        .to_string()
+        .as_bytes(),
+    )
+    .to_hex()
+    .to_string()
+}
+
+impl VectorBackend for EmbedProviderBackend {
+    fn provider_name(&self) -> &str { &self.provider_name }
+    fn model_id(&self) -> &str { &self.model_id }
+    fn dimensions(&self) -> usize { self.dimensions }
+    fn generation_key(&self) -> String { self.generation.clone() }
+    fn embed(&self, inputs: Vec<String>, _timeout: Duration) -> EmbeddingFuture<'_> {
+        Box::pin(async move {
+            let refs = inputs.iter().map(String::as_str).collect::<Vec<_>>();
+            self.provider
+                .embed_batch(&refs, EmbedPurpose::Passage)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+    fn embed_query(&self, inputs: Vec<String>, _timeout: Duration) -> EmbeddingFuture<'_> {
+        Box::pin(async move {
+            let refs = inputs.iter().map(String::as_str).collect::<Vec<_>>();
+            self.provider
+                .embed_batch(&refs, EmbedPurpose::Query)
+                .await
+                .map_err(|err| err.to_string())
+        })
+    }
+    fn degraded_reason(&self) -> Option<&str> { self.degraded_reason.as_deref() }
+}
+
+pub async fn runtime_backend(
+    flock_home: &Path,
+    memory_dir: &Path,
+) -> Result<Arc<EmbedProviderBackend>, String> {
+    let config = embed::load_config(memory_dir).map_err(|err| err.to_string())?;
+    EmbedProviderBackend::load(flock_home, &config).await
 }
 
 struct Vectorizer {
@@ -324,6 +426,22 @@ impl Vectorizer {
             || vectors
                 .iter()
                 .any(|v| !valid_embedding(v, self.backend.dimensions()))
+        {
+            return Err("invalid embedding output".into());
+        }
+        Ok(vectors)
+    }
+
+    async fn embed_query(&self, inputs: Vec<String>, timeout: Duration) -> Result<Vec<Vec<f32>>, String> {
+        let count = inputs.len();
+        let vectors = tokio::time::timeout(timeout, self.backend.embed_query(inputs, timeout))
+            .await
+            .map_err(|_| "embedding timed out")??;
+        if self.backend.generation_key() != self.generation {
+            return Err("embedding backend changed during inference".into());
+        }
+        if vectors.len() != count
+            || vectors.iter().any(|v| !valid_embedding(v, self.backend.dimensions()))
         {
             return Err("invalid embedding output".into());
         }
@@ -997,7 +1115,7 @@ async fn query_with_mode(
         Err(_) => return fallback("cache_unavailable"),
     }
     let result = engine
-        .embed(
+        .embed_query(
             vec![bounded(&engine.cfg.query_prefix, text)],
             INTERACTIVE_TIMEOUT,
         )
@@ -1009,7 +1127,7 @@ async fn query_with_mode(
         mode: RetrievalMode::Hybrid,
         provider: provider.into(),
         model_id: model_id.into(),
-        degraded_reason: None,
+        degraded_reason: engine.backend.degraded_reason().map(str::to_owned),
     };
     let vector = QueryVector {
         root: root.to_owned(),

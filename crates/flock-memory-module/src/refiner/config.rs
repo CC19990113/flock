@@ -15,8 +15,11 @@ const CONFIG: &str = "refiner.json";
 const MAX_CONFIG: u64 = 16 * 1024;
 const CREDENTIALS: &str = ".credentials.json";
 const MAX_CREDENTIALS: u64 = 64 * 1024;
-const KEY: &str = "refiner_api_key";
-const KEY_ENDPOINT: &str = "refiner_endpoint";
+const NAMESPACE: &str = "refiner";
+const KEY: &str = "api_key";
+const KEY_ENDPOINT: &str = "endpoint";
+const LEGACY_KEY: &str = "refiner_api_key";
+const LEGACY_KEY_ENDPOINT: &str = "refiner_endpoint";
 const DEFAULT_TIMEOUT: u64 = 30;
 type Credentials = Map<String, Value>;
 
@@ -305,11 +308,16 @@ impl LocalModelConfig {
         credentials: &'a Credentials,
     ) -> Result<Option<&'a str>, RefinerError> {
         // A vault config edit must never forward the old credential to another host.
-        if credentials.get(KEY_ENDPOINT).and_then(Value::as_str) != Some(&self.endpoint) {
+        let namespace = credentials.get(NAMESPACE).and_then(Value::as_object);
+        let endpoint = namespace
+            .and_then(|fields| fields.get(KEY_ENDPOINT).and_then(Value::as_str))
+            .or_else(|| credentials.get(LEGACY_KEY_ENDPOINT).and_then(Value::as_str));
+        if endpoint != Some(&self.endpoint) {
             return Ok(None);
         }
-        credentials
-            .get(KEY)
+        namespace
+            .and_then(|fields| fields.get(KEY))
+            .or_else(|| credentials.get(LEGACY_KEY))
             .map(|value| checked_key(value.as_str().ok_or(RefinerError::InvalidConfig)?))
             .transpose()
     }
@@ -368,9 +376,17 @@ pub(super) fn save(
     config.validate()?;
     let mut credentials = read_credentials(memory_dir)?;
     let changed = if update.clear_api_key {
-        let removed_key = credentials.remove(KEY).is_some();
-        let removed_endpoint = credentials.remove(KEY_ENDPOINT).is_some();
-        removed_key || removed_endpoint
+        let mut removed = false;
+        if let Some(namespace) = credentials.get_mut(NAMESPACE).and_then(Value::as_object_mut) {
+            removed |= namespace.remove(KEY).is_some();
+            removed |= namespace.remove(KEY_ENDPOINT).is_some();
+            if namespace.is_empty() {
+                credentials.remove(NAMESPACE);
+            }
+        }
+        removed |= credentials.remove(LEGACY_KEY).is_some();
+        removed |= credentials.remove(LEGACY_KEY_ENDPOINT).is_some();
+        removed
     } else if let Some(key) = update
         .api_key
         .as_deref()
@@ -378,11 +394,18 @@ pub(super) fn save(
         .filter(|k| !k.is_empty())
     {
         config.local_model.url()?;
-        credentials.insert(KEY.into(), Value::String(checked_key(key)?.into()));
-        credentials.insert(
+        let namespace = credentials
+            .entry(NAMESPACE)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or(RefinerError::Storage)?;
+        namespace.insert(KEY.into(), Value::String(checked_key(key)?.into()));
+        namespace.insert(
             KEY_ENDPOINT.into(),
             Value::String(config.local_model.endpoint.clone()),
         );
+        credentials.remove(LEGACY_KEY);
+        credentials.remove(LEGACY_KEY_ENDPOINT);
         true
     } else {
         false
