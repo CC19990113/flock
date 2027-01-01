@@ -13,6 +13,7 @@ import { createCommandLogQueue } from "../runtime/commandLogs";
 import { reportFailure } from "../runtime/diagnostics";
 import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
+import { getRoomSummaryMessages } from "../features/rooms/summary/messages";
 import { mergeRuns, sortSchedules } from "../features/schedules/model";
 import { getModulesSnapshot, setModuleBusy, setModulesSnapshot } from "../features/modules/store";
 import { createModuleRequests, type ModuleAction } from "../features/modules/requests";
@@ -28,7 +29,7 @@ import type {
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
   ModuleActionRequest, ModuleActionResponse, ModuleId, ModuleStatusSnapshot,
   ResolveRoomApprovalRequest, Room, RoomApproval, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
-  SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
+  SessionRef, SleepStatusPayload, UpdateRoomRequest, RoomSummaryWriteRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
 import type { ReadKey } from "./messages";
 import { bindRoomStore, mergeRoomList, type RoomChanges } from "./rooms";
@@ -80,7 +81,7 @@ function readOnboardingState(): OnboardingState {
 }
 
 export function useDesktopController(scopeId: number) {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
   const [route, setRoute] = useState<RouteTarget>({ tab: "rooms" });
   const activeTab = route.tab;
   const [online, setOnline] = useState(false);
@@ -159,7 +160,9 @@ export function useDesktopController(scopeId: number) {
   const history = useRef<{ id: string; refresh: () => void; cancel: () => void } | null>(null);
   const [historyVersion, renewHistory] = useReducer((version: number) => version + 1, 0);
   // Invalidate synchronously: React can batch both legs of A -> B -> A.
+  const summaryWriteVersion = useRef(0);
   const leaveRoom = useCallback(() => {
+    summaryWriteVersion.current += 1;
     if (!history.current) return;
     history.current.cancel();
     renewHistory();
@@ -1341,6 +1344,38 @@ export function useDesktopController(scopeId: number) {
     await refreshAll();
   };
 
+  const writeRoomSummary = async (id: string, action: "put" | "delete", request: Promise<Room>) => {
+    const version = ++summaryWriteVersion.current;
+    const isCurrent = () => scopeId === getScopeId() && version === summaryWriteVersion.current && selectedRoomRef.current === id;
+    const before = roomsRef.current.find(room => room.id === id);
+    let result: Room;
+    try {
+      result = await request;
+    } catch (reason) {
+      if (!isCurrent()) return;
+      throw reason;
+    }
+    if (!isCurrent()) return;
+    if (!rows.room(result) || result.id !== id || (action === "put") !== Boolean(result.summary)) {
+      throw new Error(getRoomSummaryMessages(resolvedLocale).notConfirmed);
+    }
+    // A newer room_updated may already have arrived, or another field may
+    // have changed while the request was pending. Don't roll back either.
+    const current = roomsRef.current.find(room => room.id === id);
+    if (!current || current.summary?.rev !== before?.summary?.rev ||
+        (current.authority_epoch ?? 0) > (result.authority_epoch ?? 0)) return;
+    refreshInFlightRef.current?.rooms.set(id, "replace");
+    const next = current === before ? result : {
+      ...current, summary: result.summary, updated_at: Math.max(current.updated_at, result.updated_at),
+    };
+    setRooms(prev => prev.map(room => room.id === id ? next : room));
+  };
+
+  const handlePutRoomSummary = (id: string, body: RoomSummaryWriteRequest) =>
+    writeRoomSummary(id, "put", api.putRoomSummary(id, body));
+  const handleDeleteRoomSummary = (id: string, baseRev: number) =>
+    writeRoomSummary(id, "delete", api.deleteRoomSummary(id, baseRev));
+
   const handleCreateRoom = async (req: CreateRoomRequest): Promise<Room> => {
     const result = await api.createRoom(req);
     if (scopeId !== getScopeId()) return result;
@@ -1450,6 +1485,7 @@ export function useDesktopController(scopeId: number) {
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads,
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
+    handlePutRoomSummary, handleDeleteRoomSummary,
     handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
     goals, selectedGoalId, handleCreateGoal, handleCreateRoomGoal, handleControlGoal, handleDeleteGoal,

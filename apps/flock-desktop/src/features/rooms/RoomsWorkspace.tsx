@@ -95,6 +95,8 @@ export interface RoomsWorkspaceProps {
   onScheduleFromRoom?: (room: Room) => void;
   /** Newly created or focused room ID to auto-expand its workspace group & highlight. */
   highlightedRoomId?: string | null;
+  /** Optional render slot for the sticky room summary card below the header. */
+  renderSummary?: (ctx: RoomsWorkspaceSlotContext) => ReactNode;
   /** Optional render slot for the collapsible search bar (default hidden). */
   renderSearchBar?: (ctx: RoomsWorkspaceSlotContext) => ReactNode;
   /** Optional render slot for the main timeline/messages stream + inline approvals. */
@@ -140,6 +142,7 @@ export function RoomsWorkspace({
   onCreateRoomGoal,
   onScheduleFromRoom,
   highlightedRoomId = null,
+  renderSummary,
   renderSearchBar,
   renderTimeline,
   renderComposer,
@@ -507,6 +510,8 @@ export function RoomsWorkspace({
               overviewPinned && currentRoom && "lg:pr-[332px]",
             )}
           >
+            {renderSummary && currentRoom && renderSummary(slotContext)}
+
             {/* Optional collapsible search strip (default hidden) */}
             {searchOpen && renderSearchBar && (
               <div className="shrink-0 border-b border-border/60 bg-background px-4 py-2">

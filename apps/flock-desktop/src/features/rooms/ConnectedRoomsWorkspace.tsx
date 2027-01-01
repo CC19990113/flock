@@ -27,6 +27,7 @@ import {
   type CreateRoomPayload,
 } from "./composer/v2";
 import { RoomsWorkspace } from "./RoomsWorkspace";
+import { RoomSummaryPanel } from "./summary";
 import { FirstMessageError, useFirstMessage } from "./useFirstMessage";
 import { useRoomPeerModels } from "./useRoomPeerModels";
 import { createDeliveryLock } from "./timeline/model";
@@ -62,6 +63,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     handleCreateRoom,
     handleUpdateRoom,
     handleDeleteRoom,
+    handlePutRoomSummary,
+    handleDeleteRoomSummary,
     handleSendRoomMessage,
     handleCancelDelivery,
     handleRetryDelivery,
@@ -333,6 +336,17 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         onOpenGoal={(goalId) => navigate({ tab: "goals", goalId })}
         onCreateRoomGoal={room => setGoalRoomId(room.id)}
         onScheduleFromRoom={(room) => setScheduleRoom(room)}
+        renderSummary={({ room }) => room ? (
+          <RoomSummaryPanel
+            room={room}
+            locale={resolvedLocale}
+            disabled={!canInteract}
+            messages={history}
+            onJumpToMessage={(messageId) => navigate({ tab: "rooms", roomId: room.id, messageId })}
+            onSave={handlePutRoomSummary}
+            onDelete={handleDeleteRoomSummary}
+          />
+        ) : null}
         renderSearchBar={({ searchOpen, setSearchOpen }) => (
           <SearchOverlay
             rooms={rooms}
@@ -364,7 +378,10 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               actions={deliveryActions}
               hit={searchHit}
               onHit={handleSearchHit}
-              onClearHit={() => setSearchHit(null)}
+              onClearHit={() => {
+                setSearchHit(null);
+                navigate({ tab: "rooms", roomId: currentRoom.id });
+              }}
               onReply={setReplyTo}
               searchOpen={searchOpen}
               onSearchOpenChange={setSearchOpen}

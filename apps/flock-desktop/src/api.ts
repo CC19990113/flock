@@ -65,6 +65,7 @@ import type {
   RollbackSkillRequest,
   Room,
   RoomApproval,
+  RoomSummaryWriteRequest,
   RoomApprovalStatus,
   RoomTokenUsageSummary,
   SendMessageRequest,
@@ -575,6 +576,26 @@ export const api = {
         method: "DELETE",
       }
     ),
+  putRoomSummary: (
+    id: string,
+    body: RoomSummaryWriteRequest,
+    opts?: { signal?: AbortSignal }
+  ) => request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}/summary`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+    signal: opts?.signal,
+  }),
+  deleteRoomSummary: (
+    id: string,
+    baseRev?: number,
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const query = baseRev === undefined ? "" : `?base_rev=${encodeURIComponent(baseRev)}`;
+    return request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}/summary${query}`, {
+      method: "DELETE",
+      signal: opts?.signal,
+    });
+  },
   listRoomMessages: async (roomId: string, limit?: number, opts?: { signal?: AbortSignal }): Promise<ChatMessage[]> => {
     const query = limit !== undefined && Number.isFinite(limit)
       ? `?limit=${Math.max(1, Math.min(500, Math.floor(limit)))}`
