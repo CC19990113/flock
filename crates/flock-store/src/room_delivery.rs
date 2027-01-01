@@ -11,6 +11,9 @@ fn storage(error: rusqlite::Error) -> FlockError {
 }
 
 pub(super) fn init_room_delivery_schema(conn: &Connection) -> Result<()> {
+    // A route can remain unclaimed across a room rebind and a reboot.
+    // NULL leaves old deliveries and unscoped rooms on their existing policy.
+    FlockStore::ensure_column_exists(conn, "deliveries", "delivery_workspace", "TEXT")?;
     // Legacy snapshots may contain wait_reason=local_pull_pending even for
     // WaitingIdle. Never infer a route for old Delivered or terminal rows.
     FlockStore::ensure_column_exists(
@@ -51,6 +54,111 @@ pub(super) fn init_room_delivery_schema(conn: &Connection) -> Result<()> {
 }
 
 impl FlockStore {
+    /// Freeze the resolved local workspace. A validated direct reply goes
+    /// back to the author's checkout even after the room switched projects.
+    pub(super) fn delivery_workspace_on_insert(
+        conn: &Connection,
+        d: &DeliveryRecord,
+    ) -> Result<Option<String>> {
+        if matches!(d.session_strategy, flock_core::SessionStrategy::New { .. })
+            || d.target_peer == "human"
+            || !Self::get_peer_on(conn, &d.target_peer)?
+                .is_some_and(|peer| matches!(peer.endpoint, flock_core::PeerEndpoint::Local))
+        {
+            return Ok(None);
+        }
+        let path: Option<String> = conn
+            .query_row(
+                "SELECT CASE WHEN ?5 OR EXISTS (
+                SELECT 1 FROM messages m JOIN messages parent ON parent.id=m.reply_to
+                WHERE m.id=?1 AND m.room_id=?2 AND parent.room_id=?2
+                  AND parent.from_peer=?3 AND parent.from_session=?4
+             ) THEN (SELECT workspace_path FROM sessions WHERE peer_id=?3 AND session_id=?4)
+             ELSE (SELECT default_cwd FROM rooms WHERE id=?2) END",
+                params![
+                    d.message_id,
+                    d.room_id,
+                    d.target_peer,
+                    d.target_session,
+                    matches!(
+                        d.session_strategy,
+                        flock_core::SessionStrategy::Existing { .. }
+                    )
+                ],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        Ok(path.filter(|p| !flock_core::is_scratch_workspace(p)))
+    }
+
+    pub fn delivery_workspace(&self, d: &DeliveryRecord) -> Result<Option<String>> {
+        if matches!(d.session_strategy, flock_core::SessionStrategy::New { .. }) {
+            return Ok(None);
+        }
+        let conn = self.lock_conn()?;
+        Self::delivery_workspace_on(&conn, d)
+    }
+
+    fn delivery_workspace_on(conn: &Connection, d: &DeliveryRecord) -> Result<Option<String>> {
+        conn.query_row(
+            "SELECT (SELECT delivery_workspace FROM deliveries WHERE id=?1 AND room_id=?2 AND target_peer=?3)",
+            params![d.id, d.room_id, d.target_peer],
+            |row| row.get(0),
+        ).map_err(storage)
+    }
+
+    /// The same eligibility check runs when offering work and again in
+    /// the SQLite write transaction that actually takes or starts it.
+    pub fn delivery_session_matches(&self, d: &DeliveryRecord, sid: Option<&str>) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        Self::delivery_session_matches_on(&conn, d, sid)
+    }
+
+    /// An adapter lookup can finish after a newer registration. Only fill
+    /// missing workspace evidence. Preserve a live session's state and owner.
+    pub fn remember_session_workspace(&self, session: &flock_core::SessionRef) -> Result<()> {
+        let Some(path) = session.workspace_path.as_deref() else {
+            return Ok(());
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO sessions (peer_id, session_id, title, workspace_path, run_state,
+                                   updated_at, summary, stalled, busy_since)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(peer_id, session_id) DO UPDATE SET workspace_path=excluded.workspace_path
+             WHERE sessions.workspace_path IS NULL",
+            params![
+                session.peer_id,
+                session.session_id,
+                session.title,
+                path,
+                serde_json::to_string(&session.run_state)?,
+                session.updated_at,
+                session.summary,
+                session.stalled,
+                session.busy_since
+            ],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub(super) fn delivery_session_matches_on(
+        conn: &Connection,
+        d: &DeliveryRecord,
+        sid: Option<&str>,
+    ) -> Result<bool> {
+        let Some(project) = Self::delivery_workspace_on(conn, d)? else {
+            return Ok(true);
+        };
+        let Some(sid) = sid else {
+            return Ok(false);
+        };
+        Ok(Self::get_session_on(conn, &d.target_peer, sid)?
+            .and_then(|s| s.workspace_path)
+            .is_some_and(|path| flock_core::workspace_paths_match(&path, &project)))
+    }
+
     pub fn session_dispatch_active(&self, peer: &str, session: &str) -> Result<bool> {
         let conn = self.lock_conn()?;
         Self::session_dispatch_active_on(&conn, peer, session)

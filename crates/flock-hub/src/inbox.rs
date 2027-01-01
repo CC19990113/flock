@@ -1169,24 +1169,26 @@ pub(crate) fn can_claim(
     {
         return false;
     }
-    // A listener is not a project binding. For unresolved Auto in a project
-    // room, require the same positive evidence as adapter fallback. A pinned
-    // session (including a validated parent) already has routing evidence.
+    // Check pinned projects again at ACK. An unbound pre-upgrade Auto
+    // delivery still uses the room's current project if one is available.
+    if !store.delivery_session_matches(d, session).unwrap_or(false) {
+        return false;
+    }
     if target.is_none()
         && matches!(d.session_strategy, SessionStrategy::Auto)
         && let Some(project) = room
             .default_cwd
             .as_deref()
             .filter(|p| !flock_core::is_scratch_workspace(p))
+        && store.delivery_workspace(d).ok().flatten().is_none()
     {
         let Some(sid) = session else { return false };
-        let Ok(Some(s)) = store.get_session(&peer.id, sid) else {
-            return false;
-        };
-        if !s
-            .workspace_path
-            .as_deref()
-            .is_some_and(|p| crate::queue::workspace_paths_match(p, project))
+        if !store
+            .get_session(&peer.id, sid)
+            .ok()
+            .flatten()
+            .and_then(|s| s.workspace_path)
+            .is_some_and(|p| flock_core::workspace_paths_match(&p, project))
         {
             return false;
         }
@@ -1527,6 +1529,21 @@ fn acknowledge_offers(
             && ack_delivery(state, &d, session, now).is_some()
         {
             claimed.insert(d.message_id);
+        } else {
+            // This offer has been consumed even if the reader changed projects.
+            // Release only its own ACK window so a valid waiter can take over.
+            let mut deadlines = state
+                .hub_inbox
+                .room_ack_deadlines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if deadlines
+                .get(&d.id)
+                .is_some_and(|w| w.version == d.updated_at)
+            {
+                deadlines.remove(&d.id);
+                state.queue_notify.notify_one();
+            }
         }
     }
     claimed

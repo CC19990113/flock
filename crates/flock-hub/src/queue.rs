@@ -827,8 +827,8 @@ async fn validate_and_enqueue_inner(
             &strategy,
             &room.id,
             reply_to,
-            &from_peer,
-            sanitized_from_session.as_deref(),
+            (&from_peer, sanitized_from_session.as_deref()),
+            routing_cwd,
         )
         .await?;
 
@@ -1829,8 +1829,8 @@ pub(crate) async fn resolve_initial_session(
     strategy: &SessionStrategy,
     room_id: &str,
     reply_to: Option<&str>,
-    from_peer: &str,
-    from_session: Option<&str>,
+    sender: (&str, Option<&str>),
+    project: Option<&str>,
 ) -> Result<Option<String>> {
     match strategy {
         SessionStrategy::Existing { session_id, .. } => Ok(Some(session_id.clone())),
@@ -1897,6 +1897,20 @@ pub(crate) async fn resolve_initial_session(
                 }
             }
 
+            // A direct return has its own routing evidence. Ordinary history
+            // must still refer to the project this operation was published for.
+            let history_candidate = |sid: &str| {
+                room_candidate(sid)
+                    && (!matches!(peer.endpoint, PeerEndpoint::Local)
+                        || project.is_none_or(|cwd| {
+                            is_scratch_or_sentinel_workspace(cwd)
+                                || state.store.get_session(&peer.id, sid).is_ok_and(|session| {
+                                    session.and_then(|s| s.workspace_path)
+                                        .is_some_and(|path| flock_core::workspace_paths_match(&path, cwd))
+                                })
+                        }))
+            };
+
             // 2. Room history affinity: newest resumable message in this room originating from `peer`
             for sid in room_msgs
                 .iter()
@@ -1904,7 +1918,7 @@ pub(crate) async fn resolve_initial_session(
                 .filter(|m| m.from_peer == peer.id)
                 .filter_map(|m| m.from_session.as_ref())
                 .map(|s| s.trim())
-                .filter(|sid| room_candidate(sid))
+                .filter(|sid| history_candidate(sid))
             {
                 if can_resume(sid).await {
                     return Ok(Some(sid.to_string()));
@@ -1927,7 +1941,7 @@ pub(crate) async fn resolve_initial_session(
                 })
                 .filter_map(|d| d.target_session.as_deref())
                 .map(str::trim)
-                .filter(|sid| room_candidate(sid))
+                .filter(|sid| history_candidate(sid))
             {
                 if can_resume(sid).await {
                     return Ok(Some(sid.to_string()));
@@ -1949,7 +1963,7 @@ pub(crate) async fn resolve_initial_session(
                 })
                 .filter_map(|d| d.target_session.as_deref())
                 .map(str::trim)
-                .filter(|sid| room_candidate(sid))
+                .filter(|sid| history_candidate(sid))
             {
                 if can_resume(sid).await {
                     return Ok(Some(sid.to_string()));
@@ -1965,10 +1979,9 @@ pub(crate) async fn resolve_initial_session(
             if room_scoped_auto(peer) || matches!(peer.endpoint, PeerEndpoint::Remote { .. }) {
                 return Ok(None);
             }
-            let caller_workspace = match state.store.get_room(room_id)?.and_then(|r| r.default_cwd)
-            {
-                Some(cwd) => Some(cwd),
-                None => resolve_caller_workspace(state, from_peer, from_session)
+            let caller_workspace = match project {
+                Some(cwd) => Some(cwd.to_owned()),
+                None => resolve_caller_workspace(state, sender.0, sender.1)
                     .await
                     .or(fallback_room_workspace),
             };
@@ -1990,7 +2003,7 @@ pub(crate) async fn resolve_initial_session(
                 s.peer_id == peer.id
                     && s.workspace_path
                         .as_deref()
-                        .is_some_and(|path| workspace_paths_match(path, &workspace))
+                        .is_some_and(|path| flock_core::workspace_paths_match(path, &workspace))
             };
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
                 let ctx = AdapterRoutingContext {
@@ -2128,19 +2141,6 @@ async fn can_resume_target_session(
     } else {
         true
     }
-}
-
-pub(crate) fn workspace_paths_match(a: &str, b: &str) -> bool {
-    fn norm(p: &str) -> String {
-        let t = p.trim().replace('\\', "/");
-        let t = t.trim_end_matches('/');
-        if t.is_empty() {
-            "/".to_string()
-        } else {
-            t.to_string()
-        }
-    }
-    norm(a) == norm(b)
 }
 
 pub fn notify_origin_delivery_status(state: &Arc<HubState>, delivery: &DeliveryRecord) {
@@ -2366,6 +2366,41 @@ fn same_dispatch_batch(
         && a.model == b.model
 }
 
+fn auto_delivery_available(state: &HubState, d: &DeliveryRecord, sid: &str) -> bool {
+    auto_candidate_is_available(state, &d.room_id, &d.target_peer, sid)
+        && state.store.delivery_session_matches(d, Some(sid)).unwrap_or(false)
+}
+
+// Some adapters list sessions before emitting a state refresh. Verify only
+// the proposed session, after publication and before taking the queue lock.
+async fn hydrate_delivery_workspace(state: &HubState, d: &DeliveryRecord, sid: &str) -> Result<()> {
+    let Some(project) = state.store.delivery_workspace(d)? else {
+        return Ok(());
+    };
+    if state.store.get_session(&d.target_peer, sid)?.is_some_and(|s| s.workspace_path.is_some()) {
+        return Ok(());
+    }
+    let Some(peer) = state.store.get_peer(&d.target_peer)? else {
+        return Ok(());
+    };
+    let filter = flock_core::SessionFilter {
+        workspace_path: Some(project.clone()),
+        limit: Some(200),
+        ..Default::default()
+    };
+    if matches!(peer.endpoint, PeerEndpoint::Local)
+        && let Some(adapter) = state.runtime_adapter(peer.harness_kind)
+        && let Ok(sessions) = adapter.list_sessions(&peer, &filter).await
+        && let Some(found) = sessions.iter().find(|s| {
+            s.peer_id == peer.id && s.session_id == sid
+                && s.workspace_path.as_deref().is_some_and(|p| flock_core::workspace_paths_match(p, &project))
+        })
+    {
+        state.store.remember_session_workspace(found)?;
+    }
+    Ok(())
+}
+
 fn clear_unavailable_auto(
     state: &HubState,
     current: &DeliveryRecord,
@@ -2476,9 +2511,34 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             earliest_deadline_ms = Some(earliest_deadline_ms.map_or(retry_at, |m| m.min(retry_at)));
             continue;
         }
+        if let Some(sid) = d.target_session.as_deref()
+            && !matches!(d.session_strategy, SessionStrategy::New { .. })
+        {
+            hydrate_delivery_workspace(state, &d, sid).await?;
+            if matches!(d.session_strategy, SessionStrategy::Existing { .. })
+                && !state.store.delivery_session_matches(&d, Some(sid))?
+            {
+                // Existing may wait for its own session. It must not select a
+                // different one or start in the new location of the same SID.
+                let reason = "workspace_changed: waiting for the confirmed session workspace";
+                if d.wait_reason.as_deref() != Some(reason) {
+                    let _guard = state.lock_delivery_updates();
+                    let held = DeliveryRecord {
+                        status: DeliveryStatus::WaitingIdle,
+                        wait_reason: Some(reason.into()),
+                        debounce_until: None,
+                        ..d.clone()
+                    };
+                    if let Some(row) = state.store.update_delivery_if_current(&d, &held, true)? {
+                        notify_origin_delivery_status(state, &row);
+                        state.broadcast_ui(WsUiEvent::DeliveryUpdated(row));
+                    }
+                }
+                continue;
+            }
+        }
         if matches!(d.session_strategy, SessionStrategy::Auto)
-            && let Some(sid) = d.target_session.as_deref()
-            && !auto_candidate_is_available(state, &d.room_id, &d.target_peer, sid)
+            && d.target_session.as_deref().is_some_and(|sid| !auto_delivery_available(state, &d, sid))
         {
             let _guard = state.lock_delivery_updates();
             if state.store.get_delivery(&d.id)?.as_ref() != Some(&d) {
@@ -2514,23 +2574,32 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
                 .map(|m| m.from_peer.as_str())
                 .unwrap_or(d.from_peer.as_str());
             let from_session = msg.as_ref().and_then(|m| m.from_session.as_deref());
+            let project = match state.store.delivery_workspace(&d)? {
+                Some(cwd) => Some(cwd),
+                None => state.store.get_room(&d.room_id)?.and_then(|r| r.default_cwd),
+            };
             if let Ok(Some(resolved)) = resolve_initial_session(
                 state,
                 &peer,
                 &d.session_strategy,
                 &d.room_id,
                 reply_to,
-                from_peer,
-                from_session,
+                (from_peer, from_session),
+                project.as_deref(),
             )
             .await
             {
+                hydrate_delivery_workspace(state, &d, &resolved).await?;
                 let _guard = state.lock_delivery_updates();
                 if state.store.get_delivery(&d.id)?.as_ref() != Some(&d) {
                     continue;
                 }
-                if !auto_candidate_is_available(state, &d.room_id, &d.target_peer, &resolved) {
-                    state.queue_notify.notify_one();
+                if !auto_delivery_available(state, &d, &resolved) {
+                    // The adapter may see a session before local registration.
+                    // Wait for refresh rather than spinning on its stale result.
+                    let check = now_ms + 250;
+                    earliest_deadline_ms =
+                        Some(earliest_deadline_ms.map_or(check, |m| m.min(check)));
                     continue;
                 }
                 let next = DeliveryRecord {
@@ -2675,7 +2744,7 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             {
                 if matches!(d.session_strategy, SessionStrategy::Auto)
                     && d.target_session.as_deref().is_some_and(|sid| {
-                        !auto_candidate_is_available(state, &d.room_id, &d.target_peer, sid)
+                        !auto_delivery_available(state, &d, sid)
                     })
                 {
                     if let Some(updated) = clear_unavailable_auto(state, &d)? {
@@ -3315,6 +3384,9 @@ pub(crate) async fn dispatch_ws_adapter(
             SessionStrategy::New { title, cwd } => (title.clone(), cwd.clone()),
             _ => (None, None),
         };
+        if let Some(project) = state.store.delivery_workspace(first_delivery)? {
+            cwd = Some(project);
+        }
         if track_completion {
             cwd = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             if cwd.is_none() {
@@ -3462,7 +3534,10 @@ async fn prepare_runtime_request(
 ) -> Result<AdapterDispatchRequest> {
     let first_msg = &messages[0];
     let room = state.store.get_room(&first_msg.room_id)?;
-    let room_cwd = room.as_ref().and_then(|r| r.default_cwd.as_deref());
+    let published = state.store.delivery_workspace(first_delivery)?;
+    let room_cwd = published
+        .as_deref()
+        .or_else(|| room.as_ref().and_then(|r| r.default_cwd.as_deref()));
     let explicit_session_workspace = if is_new_session_key(session_key) {
         None
     } else {
@@ -3473,6 +3548,17 @@ async fn prepare_runtime_request(
             .filter(|path| flock_core::local_workspace_dir(path).is_some())
     };
     let mut strategy = first_delivery.session_strategy.clone();
+    if is_new_session_key(session_key)
+        && let Some(cwd) = published.as_ref()
+        && peer.permissions.allow_new_session
+    {
+        // Auto selected a new push. Use exactly its published directory, or
+        // reject it if that directory disappeared during the queue delay.
+        strategy = SessionStrategy::New {
+            title: None,
+            cwd: Some(cwd.clone()),
+        };
+    }
     validate_local_checkout(peer, &mut strategy)?;
     let explicit_cwd = match &strategy {
         SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|s| !s.is_empty()),
@@ -3754,8 +3840,8 @@ async fn local_handoff_route(
         &SessionStrategy::Auto,
         &room.id,
         reply.reply_to.as_deref(),
-        &reply.from_peer,
-        reply.from_session.as_deref(),
+        (&reply.from_peer, reply.from_session.as_deref()),
+        room.default_cwd.as_deref(),
     )
     .await?;
     if session.is_none() && !peer.permissions.allow_new_session {
@@ -5369,7 +5455,7 @@ mod tests {
             &SessionStrategy::Auto,
             "room-poison",
             Some("msg-bad"),
-            "claude",
+            ("claude", None),
             None,
         )
         .await
@@ -5733,7 +5819,7 @@ mod tests {
             &SessionStrategy::Auto,
             "room-app-only",
             Some("msg-app-1"),
-            "chatgpt",
+            ("chatgpt", None),
             None,
         )
         .await

@@ -407,6 +407,62 @@ async fn t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usa
 }
 
 #[tokio::test]
+async fn t05_confirmed_existing_session_cannot_move_the_request_to_another_workspace() {
+    use axum::{
+        Extension, Json,
+        extract::{Path, State},
+    };
+    use flock_hub::{
+        auth::AuthRole, room_policy::resolve_human_channel, routes::post_human_channel_message,
+    };
+
+    let mut h = Hub::new();
+    let project = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut session = h.state.store.get_session(AUTHOR, SID).unwrap().unwrap();
+    session.workspace_path = Some(project.path().display().to_string());
+    h.state.store.upsert_session(&session).unwrap();
+    let mut draft = serde_json::from_value(serde_json::json!({
+        "op_id":"pin-existing", "content":"inspect", "targets":[AUTHOR],
+        "routes":[{"peer_id":AUTHOR, "session_strategy":existing(SID)}]
+    }))
+    .unwrap();
+    let preview = resolve_human_channel(&h.state, ROOM, &draft).await.unwrap();
+    assert_eq!(preview.workspaces[AUTHOR], session.workspace_path);
+    draft.preview_fingerprint = Some(preview.plan.fingerprint);
+    let Json(sent) = post_human_channel_message(
+        Path(ROOM.into()),
+        State(h.state.clone()),
+        Extension(AuthRole::Admin),
+        Default::default(),
+        Json(draft),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.0));
+    let id = sent["deliveries"][0]["id"].as_str().unwrap();
+    session.workspace_path = Some(other.path().display().to_string());
+    h.state.store.upsert_session(&session).unwrap();
+    run_queue_tick(&h.state).await.unwrap();
+    let waiting = h.state.store.get_delivery(id).unwrap().unwrap();
+    assert_eq!(waiting.status, DeliveryStatus::WaitingIdle);
+    assert!(
+        waiting
+            .wait_reason
+            .as_deref()
+            .unwrap()
+            .contains("workspace")
+    );
+    assert_eq!(waiting.attempts, 0);
+    assert!(h.starts.try_recv().is_err());
+    session.workspace_path = Some(project.path().display().to_string());
+    h.state.store.upsert_session(&session).unwrap();
+    let turn = h.start(&waiting).await;
+    assert_eq!(turn.input.session_key, SID);
+    assert_eq!(turn.input.caller_workspace, session.workspace_path);
+    h.finish(&waiting, turn, SID).await;
+}
+
+#[tokio::test]
 async fn t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance() {
     use axum::{
         Extension, Json,
@@ -479,6 +535,84 @@ async fn t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance() {
             h.finish(&d, turn, "fresh").await;
         }
     }
+}
+
+#[tokio::test]
+async fn t05_auto_push_retains_the_published_project_when_the_room_moves() {
+    let mut h = Hub::new();
+    let first = tempfile::tempdir().unwrap();
+    let later = tempfile::tempdir().unwrap();
+    h.state
+        .store
+        .set_room_workspace(ROOM, first.path().to_str(), None)
+        .unwrap();
+    let d = h
+        .send(OTHER, SessionStrategy::Auto, "only the first project", None)
+        .await;
+    assert!(d.target_session.is_none());
+    h.state
+        .store
+        .set_room_workspace(ROOM, later.path().to_str(), None)
+        .unwrap();
+    run_queue_tick(&h.state).await.unwrap();
+    let turn = timeout(LIMIT, h.starts.recv()).await.unwrap().unwrap();
+    assert_eq!(turn.input.messages[0].id, d.message_id);
+    assert!(turn.input.is_new_session);
+    assert_eq!(
+        turn.input.caller_workspace.as_deref(),
+        first.path().to_str()
+    );
+    turn.finish.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn t05_rebind_skips_stale_history_but_a_direct_reply_returns_to_its_author() {
+    let mut h = Hub::new();
+    let current = tempfile::tempdir().unwrap();
+    let prior = tempfile::tempdir().unwrap();
+    let mut session = h.state.store.get_session(AUTHOR, SID).unwrap().unwrap();
+    session.workspace_path = Some(prior.path().display().to_string());
+    h.state.store.upsert_session(&session).unwrap();
+    h.state
+        .store
+        .set_room_workspace(ROOM, prior.path().to_str(), None)
+        .unwrap();
+    let parent = h
+        .send(HUMAN, SessionStrategy::Auto, "earlier review", None)
+        .await;
+    h.state
+        .store
+        .set_room_workspace(ROOM, current.path().to_str(), None)
+        .unwrap();
+
+    let fresh = h
+        .send(AUTHOR, SessionStrategy::Auto, "new review", None)
+        .await;
+    assert!(fresh.target_session.is_none());
+    let turn = h.start(&fresh).await;
+    assert!(turn.input.is_new_session);
+    assert_eq!(
+        turn.input.caller_workspace.as_deref(),
+        current.path().to_str()
+    );
+    h.finish(&fresh, turn, "fresh").await;
+
+    let followup = h
+        .send(
+            AUTHOR,
+            SessionStrategy::Auto,
+            "explain",
+            Some(&parent.message_id),
+        )
+        .await;
+    assert_eq!(followup.target_session.as_deref(), Some(SID));
+    let turn = h.start(&followup).await;
+    assert_eq!(turn.input.session_key, SID);
+    assert_eq!(
+        turn.input.caller_workspace.as_deref(),
+        prior.path().to_str()
+    );
+    h.finish(&followup, turn, SID).await;
 }
 
 #[tokio::test]

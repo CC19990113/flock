@@ -10,6 +10,20 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 2000;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 3000;
 
+/// Compare recorded routing paths without resolving them on a different host.
+pub fn workspace_paths_match(a: &str, b: &str) -> bool {
+    fn norm(p: &str) -> String {
+        let t = p.trim().replace('\\', "/");
+        let t = t.trim_end_matches('/');
+        if t.is_empty() {
+            "/".to_string()
+        } else {
+            t.to_string()
+        }
+    }
+    norm(a) == norm(b)
+}
+
 /// Accepts only an existing absolute workspace on this host.
 /// Windows drive paths with a spurious leading slash are never local.
 pub fn local_workspace_dir(raw: &str) -> Option<&str> {

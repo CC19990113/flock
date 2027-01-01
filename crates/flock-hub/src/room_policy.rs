@@ -456,8 +456,8 @@ pub async fn resolve_human_channel(
                 &target.session_strategy,
                 room_id,
                 request.reply_to.as_deref(),
-                "human",
-                None,
+                ("human", None),
+                room.default_cwd.as_deref(),
             )
             .await?
         {

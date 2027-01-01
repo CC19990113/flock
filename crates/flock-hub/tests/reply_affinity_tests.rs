@@ -22,6 +22,7 @@ struct Runtime {
     calls: Mutex<Vec<AdapterDispatchRequest>>,
     offline: bool,
     proposed: Option<String>,
+    listed: Vec<SessionRef>,
 }
 
 #[async_trait::async_trait]
@@ -36,7 +37,7 @@ impl HarnessRuntimeAdapter for Runtime {
         !self.offline
     }
     async fn list_sessions(&self, _: &PeerProfile, _: &SessionFilter) -> Result<Vec<SessionRef>> {
-        Ok(vec![])
+        Ok(self.listed.clone())
     }
     async fn resolve_auto_session(
         &self,
@@ -270,6 +271,40 @@ fn request(parent: Option<&str>, text: &str) -> SendMessageRequest {
         reply_to: parent.map(str::to_owned),
         attachments: None,
     }
+}
+
+#[tokio::test]
+async fn t05_live_adapter_proof_resumes_the_only_allowed_session_before_background_refresh() {
+    let project = tempfile::tempdir().unwrap();
+    let listed = serde_json::from_value(serde_json::json!({
+        "peer_id":AG, "session_id":SID, "workspace_path":project.path(), "run_state":"idle"
+    }))
+    .unwrap();
+    let h = Hub::with_runtime(Runtime {
+        proposed: Some(SID.into()),
+        listed: vec![listed],
+        ..Default::default()
+    });
+    let store = &h.state.store;
+    let mut peer = store.get_peer(AG).unwrap().unwrap();
+    peer.permissions.allow_new_session = false;
+    store.upsert_peer(&peer).unwrap();
+    store
+        .set_room_workspace(ROOM, project.path().to_str(), None)
+        .unwrap();
+    let d = h.send(None, "work in the current project").await;
+    assert_eq!(d.target_session.as_deref(), Some(SID));
+    assert!(store.get_session(AG, SID).unwrap().is_none());
+    run_queue_tick(&h.state).await.unwrap();
+    h.wait_delivered(&d).await;
+    let calls = h.runtime.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].session_key, SID);
+    assert_eq!(
+        calls[0].caller_workspace.as_deref(),
+        project.path().to_str()
+    );
+    assert!(!calls[0].is_new_session);
 }
 
 #[tokio::test]

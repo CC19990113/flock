@@ -2548,8 +2548,8 @@ impl FlockStore {
                 (Some(hub), Some(id), Some(room))
             });
         let sql = format!(
-            "INSERT INTO deliveries ({DELIVERY_COLUMNS}, origin_hub_id, origin_delivery_id, origin_room_id, local_pull)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+            "INSERT INTO deliveries ({DELIVERY_COLUMNS}, origin_hub_id, origin_delivery_id, origin_room_id, local_pull, delivery_workspace)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         );
         conn.execute(
             &sql,
@@ -2579,6 +2579,7 @@ impl FlockStore {
                 origin_delivery_id,
                 origin_room_id,
                 is_pull,
+                Self::delivery_workspace_on_insert(conn, delivery)?,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -3029,13 +3030,22 @@ impl FlockStore {
         let requeued = next.status.is_pending()
             && !expected.status.is_pending()
             && expected.wait_reason.as_deref() != Some(AWAITING_DISPATCH_START);
-        if expected.attempts == 0 || (!requeued && next.attempts == expected.attempts) {
+        let claiming_session = !matches!(expected.session_strategy, SessionStrategy::New { .. })
+            && (expected.status.is_pending()
+                || expected.wait_reason.as_deref() == Some(AWAITING_DISPATCH_START))
+            && (next.status == DeliveryStatus::Delivered
+                || next.wait_reason.as_deref() == Some(LOCAL_PULL_TAKEN));
+        let retire = expected.attempts > 0 && (requeued || next.attempts != expected.attempts);
+        if !claiming_session && !retire {
             return Ok((Self::update_current_on(&conn, expected, next, require_unpaused)?, Vec::new()));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if claiming_session && !Self::delivery_session_matches_on(&tx, expected, next.target_session.as_deref())? {
+            return Ok((None, Vec::new()));
+        }
         let updated = Self::update_current_on(&tx, expected, next, require_unpaused)?;
-        let retired = if updated.is_some() {
+        let retired = if retire && updated.is_some() {
             Self::retire_handoffs_on(&tx, expected)?
         } else {
             Vec::new()
@@ -3056,7 +3066,8 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         for d in reserved {
             if let Some(session) = d.target_session.as_deref()
-                && Self::session_dispatch_active_on(&tx, &d.target_peer, session)?
+                && (Self::session_dispatch_active_on(&tx, &d.target_peer, session)?
+                    || !Self::delivery_session_matches_on(&tx, d, Some(session))?)
             {
                 return Ok(None);
             }

@@ -97,6 +97,203 @@ async fn close(state: Arc<HubState>) {
 }
 
 #[tokio::test]
+async fn t05_auto_does_not_pin_a_previous_projects_pull_reader_after_rebinding() {
+    let root = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let state = open(root.path());
+    seed(&state);
+    let store = &state.store;
+    let inbox = state.hub_inbox();
+    store
+        .set_room_workspace("R", first.path().to_str(), None)
+        .unwrap();
+    register(store, "first", first.path());
+    let old = enqueue_with_strategy(
+        &state,
+        1,
+        SessionStrategy::Existing {
+            session_id: "first".into(),
+            fallback_to_new: false,
+        },
+    )
+    .await;
+    let page = inbox
+        .wait_peer_inbox_for_session("pi", "first", 30)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(page.messages[0].id, old.message_id);
+    store
+        .set_room_workspace("R", next.path().to_str(), None)
+        .unwrap();
+    register(store, "next", next.path());
+    let new = enqueue(&state, 2).await;
+    assert!(
+        inbox
+            .wait_peer_inbox_for_session("pi", "first", 30)
+            .now_or_never()
+            .is_none(),
+        "the previous project claimed the new Auto operation: {new:?}"
+    );
+    let page = inbox
+        .wait_peer_inbox_for_session("pi", "next", 30)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(page.messages[0].id, new.message_id);
+    let taken = store.get_delivery(&new.id).unwrap().unwrap();
+    assert_eq!(taken.target_session.as_deref(), Some("next"));
+    assert_eq!(taken.attempts, 1);
+}
+
+#[tokio::test]
+async fn t05_unresolved_pull_keeps_the_published_project_after_pause_rebind_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let state = open(root.path());
+    seed(&state);
+    state
+        .store
+        .set_room_workspace("R", first.path().to_str(), None)
+        .unwrap();
+    state.store.set_room_paused("R", true).unwrap();
+    let pending = enqueue(&state, 1).await;
+    assert_eq!(pending.target_session, None);
+    state
+        .store
+        .set_room_workspace("R", next.path().to_str(), None)
+        .unwrap();
+    close(state).await;
+    let state = open(root.path());
+    state.store.set_room_paused("R", false).unwrap();
+    register(&state.store, "first", first.path());
+    register(&state.store, "next", next.path());
+    let inbox = state.hub_inbox();
+    let fresh = enqueue(&state, 2).await;
+    let got = inbox
+        .wait_peer_inbox_for_session("pi", "next", 30)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(
+        got.messages.iter().map(|m| &m.id).collect::<Vec<_>>(),
+        [&fresh.message_id]
+    );
+    let got = inbox
+        .wait_peer_inbox_for_session("pi", "first", 30)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(
+        got.messages.iter().map(|m| &m.id).collect::<Vec<_>>(),
+        [&pending.message_id]
+    );
+}
+
+#[tokio::test]
+async fn t05_moved_session_cannot_ack_auto_work_from_its_prior_project() {
+    let root = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let state = open(root.path());
+    seed(&state);
+    let store = &state.store;
+    let inbox = state.hub_inbox();
+    store
+        .set_room_workspace("R", first.path().to_str(), None)
+        .unwrap();
+    register(store, "moving", first.path());
+    let mut reader =
+        Box::pin(inbox.wait_room_messages(store, "R", Some("pi"), Some("moving"), None, 30));
+    assert!(poll!(&mut reader).is_pending());
+    let d = enqueue(&state, 1).await;
+    assert_eq!(d.target_session.as_deref(), Some("moving"));
+    let mut page = reader.now_or_never().unwrap().unwrap();
+    assert_eq!(page.messages.len(), 1);
+    register(store, "moving", next.path());
+    page.acknowledge(&state, "main", Some("moving")).await;
+    assert_eq!(page.formatted(store)[0]["claimed_now"], false);
+    assert!(
+        inbox
+            .wait_peer_inbox_for_session("pi", "moving", 30)
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(store.get_delivery(&d.id).unwrap().unwrap(), d);
+    register(store, "moving", first.path());
+    let got = inbox
+        .wait_peer_inbox_for_session("pi", "moving", 30)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(got.messages[0].id, d.message_id);
+}
+
+#[tokio::test]
+async fn t05_auto_project_rechecked_at_the_persistent_take_and_start() {
+    for pull in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let state = open(root.path());
+        seed(&state);
+        let store = &state.store;
+        if !pull {
+            let mut peer = store.get_peer("pi").unwrap().unwrap();
+            peer.permissions.dispatch_preference = flock_core::DispatchPreference::CliOnly;
+            store.upsert_peer(&peer).unwrap();
+        }
+        store
+            .set_room_workspace("R", first.path().to_str(), None)
+            .unwrap();
+        register(store, "moving", first.path());
+        let d = enqueue(&state, 1).await;
+        assert_eq!(d.target_session.as_deref(), Some("moving"));
+        let claimed = DeliveryRecord {
+            status: DeliveryStatus::Dispatched,
+            attempts: if pull { 1 } else { 0 },
+            wait_reason: Some(
+                if pull {
+                    flock_store::LOCAL_PULL_TAKEN
+                } else {
+                    flock_store::AWAITING_DISPATCH_START
+                }
+                .into(),
+            ),
+            ..d.clone()
+        };
+        if pull {
+            register(store, "moving", next.path());
+            assert!(
+                store
+                    .update_delivery_if_current(&d, &claimed, true)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(store.get_delivery(&d.id).unwrap().unwrap(), d);
+            register(store, "moving", first.path());
+            assert!(
+                store
+                    .update_delivery_if_current(&d, &claimed, true)
+                    .unwrap()
+                    .is_some()
+            );
+        } else {
+            let reservation = store
+                .update_delivery_if_current(&d, &claimed, true)
+                .unwrap()
+                .unwrap();
+            let reserved = std::slice::from_ref(&reservation);
+            register(store, "moving", next.path());
+            assert!(store.start_reserved_deliveries(reserved).unwrap().is_none());
+            assert_eq!(store.get_delivery(&d.id).unwrap().unwrap(), reservation);
+            register(store, "moving", first.path());
+            assert_eq!(
+                store.start_reserved_deliveries(reserved).unwrap().unwrap()[0].attempts,
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn t05_unresolved_auto_pull_and_room_ack_require_the_intended_project() {
     let dir = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();

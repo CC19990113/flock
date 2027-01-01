@@ -65,11 +65,19 @@
       "roomCoordRepro.test.tsx::only invokes the bound native session after an explicit message action"
     ],
     "default": [
+      "tests/room_joint_inbox_restart.rs::t05_auto_does_not_pin_a_previous_projects_pull_reader_after_rebinding",
+      "tests/room_joint_inbox_restart.rs::t05_unresolved_pull_keeps_the_published_project_after_pause_rebind_and_reopen",
+      "tests/room_joint_inbox_restart.rs::t05_moved_session_cannot_ack_auto_work_from_its_prior_project",
+      "tests/room_joint_inbox_restart.rs::t05_auto_project_rechecked_at_the_persistent_take_and_start",
+      "tests/room_joint_return.rs::t05_auto_push_retains_the_published_project_when_the_room_moves",
+      "tests/room_joint_return.rs::t05_rebind_skips_stale_history_but_a_direct_reply_returns_to_its_author",
       "tests/room_joint_return.rs::t05_new_with_cwd_overrides_resumable_parent",
       "tests/room_joint_return.rs::t05_auto_still_resumes_the_exact_parent",
       "tests/room_joint_return.rs::t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance",
+      "tests/room_joint_return.rs::t05_confirmed_existing_session_cannot_move_the_request_to_another_workspace",
       "tests/room_joint_api.rs::t05_human_new_directory_and_incompatible_parent_references",
       "tests/reply_affinity_tests.rs::t05_no_new_permission_does_not_authorize_an_unrelated_adapter_fallback",
+      "tests/reply_affinity_tests.rs::t05_live_adapter_proof_resumes_the_only_allowed_session_before_background_refresh",
       "tests/room_joint_inbox_restart.rs::t05_unresolved_auto_pull_and_room_ack_require_the_intended_project",
       "tests/room_joint_inbox_restart.rs::t05_wrong_peer_reader_neither_blocks_resolution_nor_steals_a_live_offer"
     ]
