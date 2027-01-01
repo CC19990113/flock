@@ -50,7 +50,7 @@ pub struct WebhookRuntime {
 
 impl WebhookRuntime {
     pub fn from_store(store: &FlockStore) -> Self {
-        let initial = store.list_outbound_webhooks().unwrap_or_default();
+        let initial = Self::load_outbound_webhooks(store).unwrap_or_default();
         let has_enabled = initial.iter().any(|w| w.enabled);
         Self {
             outbound_cache: RwLock::new(initial),
@@ -62,12 +62,31 @@ impl WebhookRuntime {
     }
 
     pub fn reload_from_store(&self, store: &FlockStore) {
-        if let Ok(hooks) = store.list_outbound_webhooks() {
+        if let Some(hooks) = Self::load_outbound_webhooks(store) {
             let has_enabled = hooks.iter().any(|w| w.enabled);
             if let Ok(mut guard) = self.outbound_cache.write() {
                 *guard = hooks;
             }
             self.has_enabled_outbound.store(has_enabled, Ordering::Release);
+        }
+    }
+
+    fn load_outbound_webhooks(store: &FlockStore) -> Option<Vec<OutboundWebhook>> {
+        match store.list_outbound_webhooks_tolerant() {
+            Ok((hooks, issues)) => {
+                for issue in issues {
+                    tracing::warn!(
+                        webhook_id = %issue.id,
+                        field = issue.field,
+                        "skipping outbound webhook with invalid stored configuration"
+                    );
+                }
+                Some(hooks)
+            }
+            Err(_) => {
+                tracing::warn!("failed to load outbound webhook cache");
+                None
+            }
         }
     }
 

@@ -11,10 +11,11 @@ use flock_core::{
 };
 use flock_hub::{
     HubState, build_router,
-    webhook::{deliver_outbound, format_signature_header, verify_signature_header},
+    webhook::{WebhookRuntime, deliver_outbound, format_signature_header, verify_signature_header},
 };
 use flock_store::FlockStore;
 use reqwest::Client;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::future::IntoFuture;
 use std::net::SocketAddr;
@@ -362,6 +363,279 @@ async fn outbound_webhook_stops_immediately_on_non_retryable_4xx() {
     assert_eq!(test_json["delivery"]["http_status"], json!(400));
     assert_eq!(test_json["delivery"]["attempts"], json!(1));
     assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    hub_task.abort();
+}
+
+#[tokio::test]
+async fn runtime_startup_skips_corrupt_row_and_keeps_healthy_row() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = FlockStore::open(dir.path()).expect("store");
+    let (mock, _captured, counter) = spawn_receiver(0, StatusCode::OK).await;
+    let healthy = OutboundWebhook {
+        id: "out_startup_healthy".to_string(),
+        name: "Healthy startup row".to_string(),
+        url: mock.url.clone(),
+        enabled: true,
+        events: vec![flock_core::WebhookEventKind::RoomMessageCreated],
+        signing_secret: None,
+        headers: Default::default(),
+        retry_policy: WebhookRetryPolicy::default(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    let corrupt = OutboundWebhook {
+        id: "out_startup_corrupt".to_string(),
+        name: "Corrupt startup row".to_string(),
+        url: mock.url.clone(),
+        enabled: true,
+        events: Vec::new(),
+        signing_secret: None,
+        headers: Default::default(),
+        retry_policy: WebhookRetryPolicy::default(),
+        created_at: 2,
+        updated_at: 2,
+    };
+    store.upsert_outbound_webhook(&healthy).expect("healthy upsert");
+    store.upsert_outbound_webhook(&corrupt).expect("corrupt upsert");
+
+    let conn = Connection::open(dir.path().join("flock.db")).expect("database connection");
+    conn.execute(
+        "UPDATE outbound_webhooks SET events_json = ?1 WHERE id = ?2",
+        params!["[", corrupt.id],
+    )
+    .expect("corrupt events");
+
+    let runtime = Arc::new(WebhookRuntime::from_store(&store));
+    let client = Client::new();
+    runtime.dispatch_ui_event(
+        &store,
+        &client,
+        &WsUiEvent::MessageCreated(ChatMessage {
+            id: "msg_startup".to_string(),
+            room_id: "room_startup".to_string(),
+            from_peer: "peer".to_string(),
+            from_session: None,
+            content: "startup".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: 1,
+            token_usage: None,
+        }),
+    );
+    for _ in 0..40 {
+        if counter.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn runtime_reload_replaces_cache_with_healthy_rows_only() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = FlockStore::open(dir.path()).expect("store");
+    let (old_mock, _old_captured, old_counter) = spawn_receiver(0, StatusCode::OK).await;
+    let (new_mock, _new_captured, new_counter) = spawn_receiver(0, StatusCode::OK).await;
+    let old_hook = OutboundWebhook {
+        id: "out_reload_old".to_string(),
+        name: "Old row".to_string(),
+        url: old_mock.url.clone(),
+        enabled: true,
+        events: vec![flock_core::WebhookEventKind::RoomMessageCreated],
+        signing_secret: None,
+        headers: Default::default(),
+        retry_policy: WebhookRetryPolicy::default(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.upsert_outbound_webhook(&old_hook).expect("old upsert");
+    let runtime = Arc::new(WebhookRuntime::from_store(&store));
+
+    let conn = Connection::open(dir.path().join("flock.db")).expect("database connection");
+    conn.execute(
+        "UPDATE outbound_webhooks SET events_json = ?1 WHERE id = ?2",
+        params!["[", old_hook.id],
+    )
+    .expect("corrupt old row");
+    store
+        .upsert_outbound_webhook(&OutboundWebhook {
+            id: "out_reload_new".to_string(),
+            name: "New row".to_string(),
+            url: new_mock.url.clone(),
+            enabled: true,
+            events: vec![flock_core::WebhookEventKind::RoomMessageCreated],
+            signing_secret: None,
+            headers: Default::default(),
+            retry_policy: WebhookRetryPolicy::default(),
+            created_at: 2,
+            updated_at: 2,
+        })
+        .expect("new upsert");
+
+    runtime.reload_from_store(&store);
+    let client = Client::new();
+    runtime.dispatch_ui_event(
+        &store,
+        &client,
+        &WsUiEvent::MessageCreated(ChatMessage {
+            id: "msg_reload".to_string(),
+            room_id: "room_reload".to_string(),
+            from_peer: "peer".to_string(),
+            from_session: None,
+            content: "reload".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: 1,
+            token_usage: None,
+        }),
+    );
+    for _ in 0..40 {
+        if new_counter.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(new_counter.load(Ordering::SeqCst), 1);
+    assert_eq!(old_counter.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn runtime_empty_events_subscribes_to_all_events() {
+    let store = FlockStore::open_in_memory().expect("store");
+    let (mock, _captured, counter) = spawn_receiver(0, StatusCode::OK).await;
+    store
+        .upsert_outbound_webhook(&OutboundWebhook {
+            id: "out_empty_subscription".to_string(),
+            name: "All events".to_string(),
+            url: mock.url.clone(),
+            enabled: true,
+            events: Vec::new(),
+            signing_secret: None,
+            headers: Default::default(),
+            retry_policy: WebhookRetryPolicy::default(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .expect("upsert");
+
+    let runtime = Arc::new(WebhookRuntime::from_store(&store));
+    runtime.dispatch_ui_event(
+        &store,
+        &Client::new(),
+        &WsUiEvent::MessageCreated(ChatMessage {
+            id: "msg_empty_subscription".to_string(),
+            room_id: "room_empty_subscription".to_string(),
+            from_peer: "peer".to_string(),
+            from_session: None,
+            content: "empty subscription".to_string(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: Vec::new(),
+            created_at: 1,
+            token_usage: None,
+        }),
+    );
+    for _ in 0..40 {
+        if counter.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn inbound_corrupt_action_and_strategy_fail_before_trigger_side_effects() {
+    let (dir, _state, base_url, admin_cred, _peer_cred, hub_task) = start_hub().await;
+    let client = Client::new();
+
+    let created: Value = client
+        .post(format!("{base_url}/api/webhooks/inbound"))
+        .bearer_auth(&admin_cred)
+        .json(&json!({
+            "name": "Corrupt action check",
+            "action": "send_message",
+            "default_peer_id": "chatgpt"
+        }))
+        .send()
+        .await
+        .expect("create inbound")
+        .json()
+        .await
+        .expect("created json");
+    let hook_id = created["webhook"]["id"].as_str().expect("id").to_string();
+    let token = created["token"].as_str().expect("token").to_string();
+    let endpoint = created["webhook"]["endpoint_path"]
+        .as_str()
+        .expect("endpoint")
+        .to_string();
+
+    {
+        let conn = Connection::open(dir.path().join("flock.db")).expect("database connection");
+        conn.execute(
+            "UPDATE inbound_webhooks SET action = ?1 WHERE id = ?2",
+            params!["unknown_action", hook_id],
+        )
+        .expect("corrupt action");
+    }
+    let body = json!({ "content": "must not dispatch" }).to_string();
+    let response = client
+        .post(format!("{base_url}{endpoint}"))
+        .header(WEBHOOK_TOKEN_HEADER, &token)
+        .header("Content-Type", "application/json")
+        .body(body.clone())
+        .send()
+        .await
+        .expect("trigger corrupt action");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let created_strategy: Value = client
+        .post(format!("{base_url}/api/webhooks/inbound"))
+        .bearer_auth(&admin_cred)
+        .json(&json!({
+            "name": "Corrupt strategy check",
+            "action": "send_message",
+            "default_peer_id": "chatgpt"
+        }))
+        .send()
+        .await
+        .expect("create strategy inbound")
+        .json()
+        .await
+        .expect("created strategy json");
+    let strategy_id = created_strategy["webhook"]["id"]
+        .as_str()
+        .expect("strategy id")
+        .to_string();
+    let strategy_token = created_strategy["token"]
+        .as_str()
+        .expect("strategy token")
+        .to_string();
+    let strategy_endpoint = created_strategy["webhook"]["endpoint_path"]
+        .as_str()
+        .expect("strategy endpoint")
+        .to_string();
+    {
+        let conn = Connection::open(dir.path().join("flock.db")).expect("database connection");
+        conn.execute(
+            "UPDATE inbound_webhooks SET default_session_strategy_json = ?1 WHERE id = ?2",
+            params!["{", strategy_id],
+        )
+        .expect("corrupt strategy");
+    }
+    let response = client
+        .post(format!("{base_url}{strategy_endpoint}"))
+        .header(WEBHOOK_TOKEN_HEADER, &strategy_token)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("trigger corrupt strategy");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
     hub_task.abort();
 }
