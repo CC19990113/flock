@@ -29,7 +29,7 @@ use flock_store::FlockStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ use uuid::Uuid;
 const HMAC_BLOCK_SIZE: usize = 64;
 const MAX_RETRY_CAP_SECS: u64 = 30;
 const SIGNATURE_PREFIX: &str = "sha256=";
+const INVALID_STORED_CUSTOM_HEADERS: &str = "invalid stored custom header configuration";
 
 /// Runtime coordinator for outbound event dispatch and transition deduplication.
 pub struct WebhookRuntime {
@@ -312,6 +313,41 @@ fn sanitize_error_summary(raw: &str, secret: Option<&str>) -> String {
     truncate_utf8_bytes(&cleaned, MAX_WEBHOOK_ERROR_BYTES)
 }
 
+fn convert_custom_headers(
+    headers: &BTreeMap<String, String>,
+) -> std::result::Result<Vec<(HeaderName, HeaderValue)>, ()> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| ())?;
+            let header_value = HeaderValue::from_str(value).map_err(|_| ())?;
+            Ok((header_name, header_value))
+        })
+        .collect()
+}
+
+fn validate_outbound_headers(
+    headers: &BTreeMap<String, String>,
+) -> std::result::Result<(), FlockError> {
+    validate_webhook_headers(headers)?;
+    convert_custom_headers(headers).map(|_| ()).map_err(|_| {
+        FlockError::InvalidRequest("custom header name or value is invalid".to_string())
+    })
+}
+
+fn prepare_outbound_headers(
+    headers: &BTreeMap<String, String>,
+) -> std::result::Result<Vec<(HeaderName, HeaderValue)>, ()> {
+    validate_webhook_headers(headers).map_err(|_| ())?;
+    convert_custom_headers(headers)
+}
+
+fn persist_delivery_log(store: &FlockStore, log: &WebhookDeliveryLog) {
+    if let Err(err) = store.insert_webhook_delivery_log(log) {
+        tracing::warn!(webhook_id = %log.webhook_id, error = %err, "failed to persist webhook delivery log");
+    }
+}
+
 fn is_retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || (500..=599).contains(&status)
 }
@@ -344,6 +380,28 @@ pub async fn deliver_outbound(
         .filter(|s| !s.is_empty());
 
     let started = Instant::now();
+    let custom_headers = match prepare_outbound_headers(&webhook.headers) {
+        Ok(headers) => headers,
+        Err(()) => {
+            let log = WebhookDeliveryLog {
+                id: delivery_id,
+                webhook_id: webhook.id.clone(),
+                event: event_name.to_string(),
+                status: WebhookDeliveryStatus::Failed,
+                http_status: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                attempts: 0,
+                error_summary: Some(INVALID_STORED_CUSTOM_HEADERS.to_string()),
+                created_at,
+            };
+            persist_delivery_log(store, &log);
+            tracing::warn!(
+                webhook_id = %webhook.id,
+                "outbound webhook blocked due to invalid stored custom headers"
+            );
+            return log;
+        }
+    };
     let mut attempts: u32 = 0;
     let mut last_http_status: Option<u16> = None;
     let mut last_error: Option<String> = None;
@@ -365,13 +423,8 @@ pub async fn deliver_outbound(
                 format_signature_header(sec, &body_bytes),
             );
         }
-        for (name, value) in &webhook.headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(name.trim().as_bytes()),
-                HeaderValue::from_str(value),
-            ) {
-                req = req.header(hn, hv);
-            }
+        for (name, value) in &custom_headers {
+            req = req.header(name.clone(), value.clone());
         }
 
         match req.body(body_bytes.clone()).send().await {
@@ -427,9 +480,7 @@ pub async fn deliver_outbound(
         created_at,
     };
 
-    if let Err(err) = store.insert_webhook_delivery_log(&log) {
-        tracing::warn!(webhook_id = %webhook.id, error = %err, "failed to persist webhook delivery log");
-    }
+    persist_delivery_log(store, &log);
     tracing::info!(
         webhook_id = %webhook.id,
         delivery_id = %log.id,
@@ -841,7 +892,7 @@ pub async fn create_outbound_webhook(
 ) -> std::result::Result<(StatusCode, Json<OutboundWebhookView>), HubHttpError> {
     let name = validate_webhook_name(&req.name)?;
     let url = validate_webhook_url(&req.url)?;
-    validate_webhook_headers(&req.headers)?;
+    validate_outbound_headers(&req.headers)?;
     let now = now_unix_ms();
     let hook = OutboundWebhook {
         id: format!("wh_out_{}", Uuid::new_v4().simple()),
@@ -885,12 +936,13 @@ pub async fn update_outbound_webhook(
         hook.signing_secret = normalize_optional_trimmed(Some(&secret));
     }
     if let Some(headers) = req.headers {
-        validate_webhook_headers(&headers)?;
+        validate_outbound_headers(&headers)?;
         hook.headers = headers;
     }
     if let Some(policy) = req.retry_policy {
         hook.retry_policy = policy.normalized();
     }
+    validate_outbound_headers(&hook.headers)?;
     hook.updated_at = now_unix_ms();
     state.store.upsert_outbound_webhook(&hook)?;
     state.webhooks.reload_from_store(&state.store);

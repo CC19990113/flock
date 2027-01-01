@@ -221,7 +221,7 @@ async fn outbound_webhook_signs_retries_logs_and_masks_secret() {
             "enabled": true,
             "events": ["room.message.created"],
             "signing_secret": signing_input,
-            "headers": { "X-Custom-Origin": "flock-test" },
+            "headers": { "X-Flock-Demo-Label": "alpha" },
             "retry_policy": {
                 "max_retries": 3,
                 "initial_backoff_ms": 50,
@@ -268,9 +268,9 @@ async fn outbound_webhook_signs_retries_logs_and_masks_secret() {
     assert!(last.headers.get(WEBHOOK_DELIVERY_HEADER).is_some());
     assert_eq!(
         last.headers
-            .get("x-custom-origin")
+            .get("x-flock-demo-label")
             .and_then(|v| v.to_str().ok()),
-        Some("flock-test")
+        Some("alpha")
     );
     let sig = last
         .headers
@@ -320,6 +320,124 @@ async fn outbound_webhook_signs_retries_logs_and_masks_secret() {
     assert_eq!(logs[0]["event"], json!("room.message.created"));
 
     hub_task.abort();
+}
+
+#[tokio::test]
+async fn outbound_webhook_rejects_case_insensitive_duplicate_headers() {
+    let (_dir, _state, base_url, admin_cred, _peer_cred, hub_task) = start_hub().await;
+    let client = Client::new();
+
+    let response = client
+        .post(format!("{base_url}/api/webhooks/outbound"))
+        .bearer_auth(&admin_cred)
+        .json(&json!({
+            "name": "Duplicate header test",
+            "url": format!("{base_url}/receiver"),
+            "headers": {
+                "X-Flock-Demo-Label": "alpha",
+                "x-flock-demo-label": "beta"
+            }
+        }))
+        .send()
+        .await
+        .expect("create duplicate header webhook");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.expect("duplicate header response");
+    assert!(!body.contains("alpha"));
+    assert!(!body.contains("beta"));
+
+    let listed: Vec<Value> = client
+        .get(format!("{base_url}/api/webhooks/outbound"))
+        .bearer_auth(&admin_cred)
+        .send()
+        .await
+        .expect("list outbound webhooks")
+        .json()
+        .await
+        .expect("list outbound webhooks json");
+    assert!(listed.is_empty());
+
+    hub_task.abort();
+}
+
+#[tokio::test]
+async fn outbound_webhook_rejects_invalid_header_value() {
+    let (_dir, _state, base_url, admin_cred, _peer_cred, hub_task) = start_hub().await;
+    let client = Client::new();
+    let invalid_value = format!("alpha{}omega", '\u{000b}');
+
+    let response = client
+        .post(format!("{base_url}/api/webhooks/outbound"))
+        .bearer_auth(&admin_cred)
+        .json(&json!({
+            "name": "Invalid header value test",
+            "url": format!("{base_url}/receiver"),
+            "headers": { "X-Flock-Demo-Label": invalid_value }
+        }))
+        .send()
+        .await
+        .expect("create invalid header webhook");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.expect("invalid header response");
+    assert!(!body.contains("alpha"));
+    assert!(!body.contains("omega"));
+
+    hub_task.abort();
+}
+
+#[tokio::test]
+async fn outbound_webhook_invalid_stored_header_fails_closed_without_leaking_value() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = FlockStore::open(dir.path()).expect("store");
+    let (mock, _captured, counter) = spawn_receiver(0, StatusCode::OK).await;
+    let hook = OutboundWebhook {
+        id: "out_invalid_stored_header".to_string(),
+        name: "Invalid stored header".to_string(),
+        url: mock.url.clone(),
+        enabled: true,
+        events: Vec::new(),
+        signing_secret: None,
+        headers: std::collections::BTreeMap::from([(
+            "X-Flock-Demo-Label".to_string(),
+            "alpha".to_string(),
+        )]),
+        retry_policy: WebhookRetryPolicy::default(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.upsert_outbound_webhook(&hook).expect("valid upsert");
+
+    let invalid_value = format!("alpha{}omega", '\u{000b}');
+    let conn = Connection::open(dir.path().join("flock.db")).expect("database connection");
+    conn.execute(
+        "UPDATE outbound_webhooks SET headers_json = ?1 WHERE id = ?2",
+        params![
+            serde_json::to_string(&json!({ "X-Flock-Demo-Label": invalid_value }))
+                .expect("headers json"),
+            hook.id
+        ],
+    )
+    .expect("corrupt stored headers");
+
+    let stored = store
+        .get_outbound_webhook("out_invalid_stored_header")
+        .expect("load stored webhook")
+        .expect("stored webhook");
+    let client = Client::builder().no_proxy().build().expect("client");
+    let delivery = deliver_outbound(&store, &client, &stored, WEBHOOK_TEST_EVENT, json!({})).await;
+
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    assert_eq!(delivery.status, WebhookDeliveryStatus::Failed);
+    assert_eq!(delivery.attempts, 0);
+    assert_eq!(delivery.http_status, None);
+    assert_eq!(
+        delivery.error_summary.as_deref(),
+        Some("invalid stored custom header configuration")
+    );
+    let summary = delivery.error_summary.as_deref().unwrap();
+    assert!(!summary.contains("alpha"));
+    assert!(!summary.contains("omega"));
+    assert!(!summary.contains(&mock.url));
 }
 
 #[tokio::test]
