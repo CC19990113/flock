@@ -13,6 +13,7 @@ import { getScopeId } from "../../../src/runtime/scope";
 import type { Room, RoomSummary } from "../../../src/types";
 import { message, room as emptyRoom } from "../shared/data";
 import { keyboardHost } from "../shared/keyboardHost";
+import { roomTimelineHost } from "../shared/roomTimelineHost";
 
 // Use the controller's real models without bootstrapping unrelated page views
 // (which would initialize React DOM's input plugin before keyboardHost).
@@ -310,24 +311,8 @@ describe("RoomSummaryPanel", () => {
 
 describe("summary source navigation in TimelineV2", () => {
   it.each(["loaded", "outside", "missing"])("leaves the board and only jumps to a mounted row (%s)", async source => {
-    const ui = await keyboardHost();
-    const create = ui.doc.createElement;
-    ui.doc.createElement = tag => {
-      const node = create(tag);
-      Object.assign(node.style, { removeProperty: vi.fn() });
-      Object.assign(node, { getBoundingClientRect: () => ({ top: 200, height: 20 }) });
-      return node;
-    };
-    const select = ui.container.querySelector.bind(ui.container);
-    // The small Host selector parser splits JSON row keys at commas/brackets.
-    ui.container.querySelector = selector => selector.startsWith('[data-row-key="')
-      ? ui.container.all().find(node => node.getAttribute("data-row-key") === selector.slice(15, -2)) ?? null
-      : select(selector);
-    const scrollTo = vi.fn();
-    Object.assign(ui.container, {
-      scrollTo, scrollTop: 0, clientHeight: 100, scrollHeight: 500, getBoundingClientRect: () => ({ top: 0 }),
-    });
-    vi.stubGlobal("CSS", { escape: (key: string) => key });
+    const ui = await roomTimelineHost();
+    const { scrollTo } = ui;
     const read = vi.spyOn(api, "listRoomMessages").mockResolvedValue(source === "outside" ? [message] : []);
     route = { tab: "rooms", roomId: room.id };
     const store = createRoomStore();
@@ -344,7 +329,8 @@ describe("summary source navigation in TimelineV2", () => {
     await ui.click(en.jumpToSource);
     await render();
     expect(Boolean(ui.container.querySelector("[data-board]"))).toBe(false);
-    if (source !== "loaded") expect(read).toHaveBeenCalledWith(room.id, 500);
+    if (source === "loaded") expect(read).not.toHaveBeenCalled();
+    else expect(read).toHaveBeenCalledExactlyOnceWith(room.id, 500, { signal: expect.any(AbortSignal) });
     const target = ui.container.querySelector('[data-highlighted="true"]');
     expect(Boolean(target)).toBe(source !== "missing");
     const positions = scrollTo.mock.calls.map(([options]) => options.top);

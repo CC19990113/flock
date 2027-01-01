@@ -34,6 +34,7 @@ const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
 const tokenUsage = (value: unknown) => value == null || record(value);
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
+  optionalString(v.channel_id) && optionalString(v.source_message_id) &&
   optionalString(v.from_session) && optionalString(v.reply_to) && list(v.attachments, strings("name")) &&
   tokenUsage(v.token_usage);
 const delivery = strings("id", "message_id", "room_id", "from_peer", "target_peer", "status");
@@ -49,6 +50,12 @@ const roomApproval = (v: unknown) =>
   optionalString(v.scope) &&
   Number.isFinite(v.created_at);
 
+const roomChannel = (v: unknown) =>
+  strings("room_id", "channel_id", "canonical_key_json", "display_label", "created_by")(v) &&
+  typeof v.channel_id === "string" && v.channel_id.trim() !== "" &&
+  (v.channel_id !== "main" || v.canonical_key_json === "[]") &&
+  Number.isSafeInteger(v.created_at) && count(v.message_count) &&
+  (v.last_at == null || Number.isSafeInteger(v.last_at));
 const runStatus = (v: unknown) =>
   v === "succeeded" || v === "partial" || v === "failed" || v === "skipped_paused";
 const trigger = (v: unknown) => record(v) && (
@@ -83,7 +90,7 @@ export function decodeList<T>(value: unknown, key: string, valid: Guard = identi
 }
 
 export const rows = {
-  peer, room, worktree, session, message, delivery, goal, schedule, scheduleRun, node,
+  peer, room, roomChannel, worktree, session, message, delivery, goal, schedule, scheduleRun, node,
   approval: roomApproval,
   invite: strings("invite_id"),
   source: strings("source"),

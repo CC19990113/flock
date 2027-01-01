@@ -49,6 +49,7 @@ import {
   type ResolveApprovalHandler,
   type RoomApproval,
 } from "../../approvals";
+import { MAIN_CHANNEL_ID, messageChannelId } from "../../channels/model";
 import { useRoomItems, type RoomStore } from "../../stream/view";
 import { resolveHit } from "../model";
 import { groupDeliveries, type DeliveryActions } from "../view/DeliveryGroup";
@@ -68,6 +69,11 @@ export interface TimelineV2Props {
   room: Room;
   rooms?: Room[];
   messages: ChatMessage[];
+  channelId?: string;
+  channelMessageCount?: number;
+  onHistoryExpanded?: (messages: ChatMessage[]) => void;
+  onRevealMessageChannel?: (message: ChatMessage) => void;
+  onJumpToMessage?: (messageId: string) => void;
   messageRead?: ReadStatus;
   deliveries: DeliveryRecord[];
   peers: PeerStatusSummary[];
@@ -97,6 +103,11 @@ export function TimelineV2({
   room,
   rooms,
   messages,
+  channelId,
+  channelMessageCount = 0,
+  onHistoryExpanded,
+  onRevealMessageChannel,
+  onJumpToMessage,
   messageRead,
   deliveries,
   peers,
@@ -124,7 +135,8 @@ export function TimelineV2({
 
   const [expanded, setExpanded] = useState<ChatMessage[] | null>(null);
   const [failedRead, setFailedRead] = useState<{
-    target?: string;
+    roomId: string;
+    channelId?: string;
     error: Error;
   } | null>(null);
   const [localHighlight, setLocalHighlight] = useState<string | null>(null);
@@ -154,24 +166,37 @@ export function TimelineV2({
     hit?.message.room_id === roomId && hit.message.id === routeTarget
       ? hit
       : null;
-  const failure =
-    failedRead && failedRead.target === routeTarget ? failedRead.error : null;
-
   const history = useMemo(
     () => (expanded ? [...expanded, ...messages] : messages),
     [expanded, messages],
   );
-  const items = useRoomItems(store, roomId, history);
+  const roomItems = useRoomItems(store, roomId, history);
 
   const messagesById = useMemo(() => {
     const byId = new Map<string, ChatMessage>();
-    for (const item of items) {
+    for (const item of roomItems) {
       if (item.kind === "message" && item.message.room_id === roomId) {
         byId.set(item.message.id, item.message);
       }
     }
     return byId;
-  }, [items, roomId]);
+  }, [roomItems, roomId]);
+
+  // Filter after merging expanded history and pending WS rows. A live stream follows its request.
+  const items = useMemo(() => channelId === undefined ? roomItems : roomItems.filter(item => {
+    const message = item.kind === "message" ? item.message : messagesById.get(item.stream.message_id ?? "");
+    return messageChannelId(message) === channelId;
+  }), [roomItems, messagesById, channelId]);
+
+  const targetMessage = routeTarget ? messagesById.get(routeTarget) ?? match?.message : undefined;
+  const revealedRoute = useRef<{ route: RouteTarget; channel: string } | null>(null);
+  useLayoutEffect(() => {
+    if (!targetMessage || !onRevealMessageChannel) return;
+    const channel = messageChannelId(targetMessage);
+    if (revealedRoute.current?.route === route && revealedRoute.current.channel === channel) return;
+    revealedRoute.current = { route, channel };
+    if (channel !== channelId) onRevealMessageChannel(targetMessage);
+  }, [route, targetMessage, channelId, onRevealMessageChannel]);
 
   const itemKeyByMessageId = useMemo(() => {
     const byId = new Map<string, string>();
@@ -215,6 +240,14 @@ export function TimelineV2({
       (item) => item.kind === "message" && item.message.id === routeTarget,
     );
   const selectedKey = selected ? selected.key : undefined;
+  // Count distinct messages, including pending WS handoffs but not live streams.
+  const incompleteChannel = channelId !== undefined && channelId !== MAIN_CHANNEL_ID &&
+    itemKeyByMessageId.size < channelMessageCount;
+  // Tabs, search hits and summary sources all need the same 500-row window.
+  // A WS update can complete the channel count while the source is still missing;
+  // keep that read (or its retry state) until the tab changes or the need ends.
+  const failure = failedRead?.roomId === roomId && failedRead.channelId === channelId
+    ? failedRead.error : null;
   const resolution =
     match &&
     resolveHit(match, {
@@ -224,39 +257,36 @@ export function TimelineV2({
       error: failure,
     });
   const loading = messageRead?.status === "loading";
-  const needHistory =
-    !expanded &&
-    !selected &&
-    !loading &&
-    Boolean(roomId) &&
-    (routeTarget
-      ? !resolution ||
-        resolution.kind === "expand" ||
-        resolution.kind === "error"
-      : Boolean(scroll.saved?.expanded));
+  const needLocationHistory = routeTarget
+    ? !messagesById.has(routeTarget) &&
+      (!resolution || resolution.kind === "expand" || resolution.kind === "error")
+    : Boolean(scroll.saved?.expanded);
+  // The API caps the room window at 500. Any successful expansion, even an
+  // unchanged or empty result, exhausts it for this room's mounted timeline.
+  const needHistory = expanded === null && !loading && Boolean(roomId) &&
+    (incompleteChannel || needLocationHistory);
+  const channelOutsideHistory = expanded !== null && incompleteChannel && items.length === 0;
 
   useEffect(() => {
     if (!needHistory || failure || !canInteract) return;
-    let active = true;
+    const controller = new AbortController();
     void api
-      .listRoomMessages(roomId, 500)
+      .listRoomMessages(roomId, 500, { signal: controller.signal })
       .then((rows) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         store.reconcile(roomId, rows);
         setExpanded(rows);
+        onHistoryExpanded?.(rows);
       })
       .catch((cause) => {
-        if (active) {
-          setFailedRead({
-            target: routeTarget,
-            error: cause instanceof Error ? cause : new Error(String(cause)),
-          });
-        }
+        if (controller.signal.aborted) return;
+        setFailedRead({
+          roomId, channelId,
+          error: cause instanceof Error ? cause : new Error(String(cause)),
+        });
       });
-    return () => {
-      active = false;
-    };
-  }, [roomId, store, needHistory, failure, canInteract, routeTarget]);
+    return () => controller.abort();
+  }, [roomId, channelId, store, needHistory, failure, canInteract, onHistoryExpanded]);
 
   const locatedRef = useRef<RouteTarget | null>(null);
   useLayoutEffect(() => {
@@ -334,14 +364,17 @@ export function TimelineV2({
   const handleJumpToMessage = useCallback(
     (messageId: string) => {
       const key = itemKeyByMessageId.get(messageId);
-      if (!key) return;
+      if (!key) {
+        onJumpToMessage?.(messageId);
+        return;
+      }
       stopStickRef.current?.();
       jump(key, Boolean(expanded));
       setLocalHighlight(key);
       clearTimeout(highlightTimer.current);
       highlightTimer.current = setTimeout(() => setLocalHighlight(null), 2200);
     },
-    [itemKeyByMessageId, jump, expanded],
+    [itemKeyByMessageId, jump, expanded, onJumpToMessage],
   );
 
   const handleFollow = useCallback(() => {
@@ -381,7 +414,12 @@ export function TimelineV2({
   const readError = messageRead?.status === "error" ? messageRead.error : null;
   const error = (needHistory && failure) || readError;
   const standalone =
-    !selected && resolution?.kind === "standalone" ? resolution.hit : null;
+    !selected && resolution?.kind === "standalone" &&
+    (channelId === undefined || messageChannelId(resolution.hit.message) === channelId) ? resolution.hit : null;
+  function visibleSource(message: ChatMessage) {
+    const id = message.source_message_id?.trim() || message.reply_to?.trim();
+    return id && itemKeyByMessageId.has(id) ? messagesById.get(id) : undefined;
+  }
   const allRooms = rooms ?? [room];
 
   const hasNonHumanItems = useMemo(
@@ -410,9 +448,17 @@ export function TimelineV2({
     [approvals, roomId],
   );
 
+  const showEmptyState = !routeTarget && !loading && !error && !needHistory && !channelOutsideHistory;
   const hasBanner = Boolean(
-    routeTarget || error || (loading && items.length === 0) || needHistory,
+    routeTarget || error || needHistory || channelOutsideHistory ||
+    (loading && (items.length === 0 || incompleteChannel)),
   );
+  function historyStatus() {
+    if (loading || needHistory) return canInteract ? labels.loading : labels.offline;
+    if (routeTarget && !selected && expanded) return labels.missing;
+    if (channelOutsideHistory) return labels.channelOutsideHistory;
+    return selected ? labels.located : labels.refreshing;
+  }
 
   const viewSwitcher = (
     <div
@@ -511,17 +557,7 @@ export function TimelineV2({
                   {(loading || needHistory) && canInteract && (
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                   )}
-                  <span className="truncate">
-                    {loading || needHistory
-                      ? canInteract
-                        ? labels.loading
-                        : labels.offline
-                      : routeTarget && !selected && expanded
-                        ? labels.missing
-                        : selected
-                          ? labels.located
-                          : labels.refreshing}
-                  </span>
+                  <span className="truncate">{historyStatus()}</span>
                 </span>
               )}
               {routeTarget && onClearHit && (
@@ -549,6 +585,7 @@ export function TimelineV2({
             labels={labels}
             t={t}
             viewSwitcher={viewSwitcher}
+            showEmptyState={showEmptyState}
             onSelectNode={handleSelectFlowNode}
             approvalsNode={
               hasRoomApprovals ? (
@@ -597,8 +634,7 @@ export function TimelineV2({
                       ? getDateBucketKey(prevTs)
                       : null;
                   const showDivider = dateKey !== null && dateKey !== prevDateKey;
-                  const replyToId =
-                    item.kind === "message" ? item.message.reply_to?.trim() : "";
+                  const replyTarget = item.kind === "message" ? visibleSource(item.message) : undefined;
 
                   return (
                     <Fragment key={item.key}>
@@ -623,9 +659,7 @@ export function TimelineV2({
                           item.key === selectedKey || item.key === localHighlight
                         }
                         expandSignal={expandSignal}
-                        replyTarget={
-                          replyToId ? messagesById.get(replyToId) : undefined
-                        }
+                        replyTarget={replyTarget}
                         deliveries={
                           item.kind === "message"
                             ? groups.get(item.message.id)
@@ -633,7 +667,7 @@ export function TimelineV2({
                         }
                         actions={actions}
                         onReply={canInteract ? onReply : undefined}
-                        onJumpToMessage={handleJumpToMessage}
+                        onJumpToMessage={onJumpToMessage || replyTarget ? handleJumpToMessage : undefined}
                         onHeightChange={restore}
                       />
                     </Fragment>
@@ -657,9 +691,7 @@ export function TimelineV2({
                 {/* Empty state */}
                 {items.length === 0 &&
                   !hasRoomApprovals &&
-                  !loading &&
-                  !error &&
-                  !needHistory && (
+                  showEmptyState && (
                     <div className="mx-auto flex h-full min-h-[260px] max-w-[800px] flex-col items-center justify-center gap-2 text-center">
                       <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-[#4f5ee8]/15 to-[#a855f7]/15 text-primary">
                         <Sparkles className="h-5 w-5" aria-hidden="true" />
@@ -763,11 +795,8 @@ export function TimelineV2({
               sessions={sessions}
               peerAvatars={peerAvatars}
               defaultExpanded
-              replyTarget={
-                standalone.message.reply_to?.trim()
-                  ? messagesById.get(standalone.message.reply_to.trim())
-                  : undefined
-              }
+              replyTarget={visibleSource(standalone.message)}
+              onJumpToMessage={onJumpToMessage}
               deliveries={groups.get(standalone.message.id)}
               actions={actions}
               onReply={
