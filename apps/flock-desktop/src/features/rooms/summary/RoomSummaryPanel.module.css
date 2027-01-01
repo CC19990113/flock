@@ -1,0 +1,343 @@
+.wrapper {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  max-height: 45%;
+  min-height: 0;
+  padding: 0.5rem 1rem 0;
+  background: color-mix(in srgb, var(--background) 94%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  width: min(100%, 800px);
+  margin: 0 auto;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+  border-radius: 0.8rem;
+  background: color-mix(in srgb, var(--card) 96%, transparent);
+  box-shadow: 0 5px 18px color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+
+.header {
+  display: flex;
+  flex-shrink: 0;
+  min-height: 2.6rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0.65rem 0.45rem 0.8rem;
+}
+
+.heading,
+.actions,
+.formActions,
+.metadata {
+  display: flex;
+  align-items: center;
+}
+
+.heading {
+  min-width: 0;
+  gap: 0.45rem;
+}
+
+.icon {
+  width: 1rem;
+  height: 1rem;
+  flex: 0 0 auto;
+  color: var(--primary);
+}
+
+.title {
+  margin: 0;
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: 0.78rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.revision {
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 70%, transparent);
+  color: var(--muted-foreground);
+  font-size: 0.65rem;
+  line-height: 1.25rem;
+  padding: 0 0.42rem;
+}
+
+.actions {
+  flex: 0 0 auto;
+  gap: 0.15rem;
+}
+
+.staleBadge {
+  max-width: 16rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--warning-soft-foreground);
+  font-size: 0.62rem;
+  line-height: 1.25rem;
+  padding: 0 0.45rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.iconButton,
+.primaryButton,
+.secondaryButton {
+  display: inline-flex;
+  cursor: pointer;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  border: 0;
+  font: inherit;
+  transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.iconButton {
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 0.45rem;
+  background: transparent;
+  color: var(--muted-foreground);
+}
+
+.iconButton:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--muted) 75%, transparent);
+  color: var(--foreground);
+}
+
+.dangerButton:hover:not(:disabled) {
+  color: var(--destructive);
+}
+
+.iconButton svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
+.body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  border-top: 1px solid color-mix(in srgb, var(--border) 58%, transparent);
+  padding: 0.75rem 0.9rem 0.85rem;
+}
+
+.content,
+.section p {
+  margin: 0;
+  color: var(--foreground);
+  font-size: 0.77rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.section {
+  margin-top: 0.75rem;
+}
+
+.section h3,
+.field > label {
+  display: block;
+  margin: 0 0 0.3rem;
+  color: var(--muted-foreground);
+  font-size: 0.67rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+}
+
+.section ul {
+  list-style: disc;
+  margin: 0;
+  padding-left: 1.05rem;
+  color: var(--foreground);
+  font-size: 0.75rem;
+  line-height: 1.55;
+}
+
+.section li::marker {
+  color: var(--primary);
+}
+
+.metadata {
+  flex-wrap: wrap;
+  gap: 0.35rem 0.7rem;
+  margin-top: 0.8rem;
+  color: var(--muted-foreground);
+  font-size: 0.65rem;
+}
+
+.empty {
+  display: flex;
+  min-height: 2.7rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
+
+.empty p {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 0.76rem;
+}
+
+.editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.fieldGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.65rem;
+}
+
+.field input,
+.field textarea {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  resize: vertical;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  border-radius: 0.55rem;
+  outline: none;
+  background: color-mix(in srgb, var(--background) 90%, var(--muted));
+  color: var(--foreground);
+  font: inherit;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  padding: 0.5rem 0.55rem;
+}
+
+.field input:focus,
+.field textarea:focus {
+  border-color: color-mix(in srgb, var(--primary) 65%, var(--border));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 16%, transparent);
+}
+
+.field input:disabled,
+.field textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.formActions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.45rem;
+}
+
+.clearButton {
+  display: inline-flex;
+  cursor: pointer;
+  align-items: center;
+  gap: 0.35rem;
+  border: 0;
+  background: transparent;
+  color: var(--destructive);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.clearButton svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.formSpacer {
+  flex: 1;
+}
+
+.sourceButton {
+  cursor: pointer;
+  border: 0;
+  border-bottom: 1px dashed currentColor;
+  background: transparent;
+  color: var(--primary);
+  font: inherit;
+  font-size: inherit;
+}
+
+.primaryButton,
+.secondaryButton {
+  min-height: 1.85rem;
+  border-radius: 0.48rem;
+  padding: 0 0.65rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.primaryButton {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.primaryButton:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.secondaryButton {
+  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+  background: transparent;
+  color: var(--muted-foreground);
+}
+
+.secondaryButton:hover:not(:disabled) {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.primaryButton svg,
+.secondaryButton svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.card button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.offlineHint {
+  margin: 0 0 0.55rem;
+  color: var(--muted-foreground);
+  font-size: 0.68rem;
+}
+
+.error {
+  margin: 0.55rem 0 0;
+  color: var(--destructive);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.spin {
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (max-width: 700px) {
+  .wrapper {
+    padding-inline: 0.65rem;
+  }
+}

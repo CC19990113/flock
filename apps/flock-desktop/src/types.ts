@@ -224,6 +224,30 @@ export interface RoomTokenUsageSummary {
   by_peer: Record<string, TokenUsage>;
 }
 
+export interface RoomSummary {
+  content: string;
+  conclusion?: string | null;
+  completed: string[];
+  open_issues: string[];
+  next_steps: string[];
+  updated_by: string;
+  updated_at: number;
+  source_message_id?: string | null;
+  rev: number;
+  idempotency_key?: string | null;
+}
+
+export interface RoomSummaryWriteRequest {
+  content: string;
+  conclusion?: string | null;
+  completed?: string[];
+  open_issues?: string[];
+  next_steps?: string[];
+  source_message_id?: string | null;
+  base_rev?: number;
+  idempotency_key?: string | null;
+}
+
 export interface Room {
   id: string;
   title: string;
@@ -237,6 +261,22 @@ export interface Room {
   worktree_id?: string;
   peer_sessions?: Record<string, string>;
   peer_models?: Record<string, string>;
+  summary?: RoomSummary | null;
+  /** Can outlive the summary itself after a clear. */
+  summary_rev?: number;
+  authority_hub_id?: string | null;
+  authority_epoch?: number;
+}
+
+export interface RoomChannel {
+  room_id: string;
+  channel_id: string;
+  canonical_key_json: string;
+  display_label: string;
+  created_by: string;
+  created_at: number;
+  message_count: number;
+  last_at?: number | null;
 }
 
 export interface CreateRoomRequest {
@@ -363,6 +403,8 @@ export interface SessionFilter {
 export interface ChatMessage {
   id: string;
   room_id: string;
+  channel_id?: string;
+  source_message_id?: string;
   from_peer: string;
   from_session?: string | null;
   content: string;

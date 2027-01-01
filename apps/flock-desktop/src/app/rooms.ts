@@ -5,6 +5,23 @@ import type { Room } from "../types";
 
 export type RoomChanges = Map<string, "activity" | "replace">;
 
+// A cleared room can still carry a revision. An unversioned null cannot
+// supersede a known summary, and a new authority can restart the sequence.
+export function compareRoomSummary(a: Room, b: Room): number {
+  return (a.authority_epoch ?? 0) - (b.authority_epoch ?? 0) ||
+    (a.summary?.rev ?? a.summary_rev ?? -1) - (b.summary?.rev ?? b.summary_rev ?? -1);
+}
+
+export function withRoomSummary(room: Room, source: Room): Room {
+  return {
+    ...room,
+    summary: source.summary,
+    summary_rev: source.summary_rev,
+    authority_epoch: source.authority_epoch,
+    authority_hub_id: source.authority_hub_id,
+  };
+}
+
 // A message can precede the first list and create a placeholder. It updates
 // the clock only, whereas a full room event (including deletion) wins outright.
 export function mergeRoomList(list: Room[], live: Room[], changes: RoomChanges): Room[] {
