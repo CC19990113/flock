@@ -32,7 +32,8 @@ use flock_sessiongraph::{
     IndexRequest, SessionGraphError, SessionGraphQuery, WorkRecordRequest,
     WorkStepKind as SgWorkStepKind,
 };
-use flock_store::CommandLogFilter;
+use flock_store::{CommandLogFilter, RoomSummaryDraft};
+use rmcp::schemars;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -414,6 +415,151 @@ pub async fn create_room(
     }
     state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
     Ok(Json(room))
+}
+
+pub(crate) fn lookup_room(state: &HubState, id: &str) -> flock_core::Result<Room> {
+    state
+        .store
+        .get_room(id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))
+}
+
+pub async fn get_room(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> ApiResult<Room> {
+    peer_from_headers(&headers)?;
+    Ok(Json(lookup_room(&state, &id)?))
+}
+
+// Shared by HTTP and MCP. Author, timestamps and revision are never input fields.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct RoomSummaryRequest {
+    /// Required for set. Use clear to remove the summary.
+    content: Option<String>,
+    conclusion: Option<String>,
+    completed: Option<Vec<String>>,
+    open_issues: Option<Vec<String>>,
+    next_steps: Option<Vec<String>>,
+    source_message_id: Option<String>,
+    /// Expected room.summary_rev, including after a clear.
+    base_rev: Option<u64>,
+    expected_authority_epoch: Option<u64>,
+    /// Retry the latest set or clear of the same kind without incrementing its revision again.
+    idempotency_key: Option<String>,
+}
+
+pub(crate) fn write_room_summary(
+    state: &HubState,
+    id: &str,
+    role: AuthRole,
+    peer: Option<&str>,
+    req: RoomSummaryRequest,
+    clear: bool,
+) -> flock_core::Result<Room> {
+    let mut req = req;
+    req.idempotency_key = req
+        .idempotency_key
+        .take()
+        .filter(|key| !key.trim().is_empty());
+    req.source_message_id = req.source_message_id.take().and_then(|source| {
+        let trimmed = source.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    let author = match role {
+        AuthRole::Admin => match peer {
+            None => "human".to_owned(),
+            Some(raw) if flock_core::normalize_peer_alias(raw).as_deref() == Some("human") => {
+                "human".to_owned()
+            }
+            Some(raw) => registered_message_peer(state, raw)?,
+        },
+        AuthRole::Peer => {
+            let Some(raw) = peer else {
+                return Err(FlockError::PermissionDenied(
+                    "a local peer identity or admin credentials are required".into(),
+                ));
+            };
+            registered_message_peer(state, raw)?
+        }
+        AuthRole::Federation => {
+            return Err(FlockError::PermissionDenied(
+                "federation credentials cannot write room summaries".into(),
+            ));
+        }
+    };
+    let draft = if clear {
+        if req.source_message_id.is_some() {
+            return Err(FlockError::InvalidRequest(
+                "source_message_id is only valid when setting a summary".into(),
+            ));
+        }
+        None
+    } else {
+        let content = req
+            .content
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| FlockError::InvalidRequest("summary content is required".into()))?;
+        Some(RoomSummaryDraft {
+            content,
+            conclusion: req.conclusion,
+            completed: req.completed.unwrap_or_default(),
+            open_issues: req.open_issues.unwrap_or_default(),
+            next_steps: req.next_steps.unwrap_or_default(),
+            source_message_id: req.source_message_id,
+        })
+    };
+    let (room, changed) = state.store.write_room_summary_guarded(
+        id,
+        &author,
+        draft,
+        req.base_rev,
+        req.idempotency_key,
+        flock_store::SummaryGuards { expected_authority_epoch: req.expected_authority_epoch, ..Default::default() },
+    )?;
+    if changed {
+        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+    }
+    Ok(room)
+}
+
+pub async fn put_room_summary(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    headers: HeaderMap,
+    Json(req): Json<RoomSummaryRequest>,
+) -> ApiResult<Room> {
+    Ok(Json(write_room_summary(
+        &state, &id, role, peer_from_headers(&headers)?, req, false,
+    )?))
+}
+
+pub async fn clear_room_summary(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    headers: HeaderMap,
+    Query(query): Query<RoomSummaryRequest>,
+    body: axum::body::Bytes,
+) -> ApiResult<Room> {
+    let peer = peer_from_headers(&headers)?;
+    // A bodyless DELETE can carry its precondition in the query string.
+    let req = if body.is_empty() {
+        query
+    } else {
+        if query.base_rev.is_some() || query.expected_authority_epoch.is_some() || query.idempotency_key.is_some() {
+            return Err(FlockError::InvalidRequest(
+                "supply summary preconditions in the query or body, not both".into(),
+            )
+            .into());
+        }
+        serde_json::from_slice(&body).map_err(FlockError::from)?
+    };
+    Ok(Json(write_room_summary(
+        &state, &id, role, peer, req, true,
+    )?))
 }
 
 pub async fn update_room(
@@ -968,6 +1114,7 @@ pub async fn post_message(
     headers: HeaderMap,
     Json(mut req): Json<SendMessageRequest>,
 ) -> ApiResult<SendMessageResponse> {
+    let peer = peer_from_headers(&headers)?;
     match role {
         AuthRole::Federation => {
             return Err(FlockError::PermissionDenied(
@@ -976,7 +1123,7 @@ pub async fn post_message(
             .into());
         }
         AuthRole::Peer => {
-            let raw = peer_from_headers(&headers).ok_or_else(|| {
+            let raw = peer.ok_or_else(|| {
                 FlockError::PermissionDenied("a valid x-flock-peer header is required".into())
             })?;
             let caller = registered_message_peer(&state, raw)?;
@@ -996,7 +1143,7 @@ pub async fn post_message(
                 .as_deref()
                 .map(str::trim)
                 .is_none_or(str::is_empty);
-            if missing_from_peer && let Some(raw) = peer_from_headers(&headers) {
+            if missing_from_peer && let Some(raw) = peer {
                 if flock_core::normalize_peer_alias(raw).as_deref() == Some("human") {
                     req.from_peer = Some("human".to_string());
                 } else {
@@ -1583,21 +1730,31 @@ pub async fn harnesses_doctor(State(state): State<Arc<HubState>>) -> ApiResult<D
 // Unified MCP Gateway & Skill Library Routes
 // ============================================================================
 
-fn peer_from_headers(headers: &HeaderMap) -> Option<&str> {
+/// Only an absent header permits identity fallback. A supplied but ambiguous identity
+/// must fail closed for both HTTP and MCP, even with admin credentials.
+pub(crate) fn peer_from_headers(headers: &HeaderMap) -> flock_core::Result<Option<&str>> {
     let mut values = headers.get_all("x-flock-peer").iter();
-    let peer = values.next()?.to_str().ok()?.trim();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    let peer = first
+        .to_str()
+        .map_err(|_| FlockError::PermissionDenied("invalid x-flock-peer header bytes".into()))?
+        .trim();
     // A proxy may combine duplicate fields into a comma-separated list.
     if values.next().is_some()
         || peer.trim_start_matches('@').is_empty()
         || peer.bytes().any(|b| b == b',' || b.is_ascii_whitespace())
     {
-        return None;
+        return Err(FlockError::PermissionDenied(
+            "x-flock-peer must be one non-empty peer id".into(),
+        ));
     }
-    Some(peer)
+    Ok(Some(peer))
 }
 
 fn mcp_caller_peer(role: AuthRole, headers: &HeaderMap) -> flock_core::Result<Option<&str>> {
-    let peer = peer_from_headers(headers);
+    let peer = peer_from_headers(headers)?;
     if role != AuthRole::Admin && peer.is_none() {
         return Err(FlockError::PermissionDenied(
             "a valid x-flock-peer header is required".into(),

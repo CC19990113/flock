@@ -358,6 +358,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
     let cors = auth::build_cors_layer();
 
     let peer_router = Router::new()
+        .route(
+            "/api/v1/rooms/{id}/summary",
+            put(routes::put_room_summary).delete(routes::clear_room_summary),
+        )
         .route("/api/v1/schedules", get(schedules::list_schedules))
         .route("/api/v1/schedules/{id}", get(schedules::get_schedule))
         .route(
@@ -661,6 +665,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms",
             get(routes::list_rooms).post(routes::create_room),
         )
+        .route("/api/v1/rooms/{id}", get(routes::get_room))
         .route("/api/v1/worktrees", get(worktrees::list_worktrees_route))
         .route("/api/v1/worktrees/{id}", get(worktrees::get_worktree_route))
         .route(
@@ -981,14 +986,12 @@ async fn log_tagged_tool_requests(
 
     let started = Instant::now();
     let timestamp_ms = now_unix_ms();
-    let peer_raw = req
-        .headers()
-        .get("x-flock-peer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("dsh")
-        .to_string();
+    // A malformed caller must not be attributed to the default peer or trigger a
+    // command-log write and broadcast, even when the downstream route rejects it.
+    let peer_raw = match routes::peer_from_headers(req.headers()) {
+        Ok(peer) => peer.unwrap_or("dsh").to_owned(),
+        Err(err) => return error::HubHttpError(err).into_response(),
+    };
 
     const MAX_LOG_REQ_BYTES: usize = 8 * 1024 * 1024;
     const MAX_LOG_RESP_BYTES: usize = 16 * 1024 * 1024;

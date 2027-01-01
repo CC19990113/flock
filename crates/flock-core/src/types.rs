@@ -1078,7 +1078,10 @@ pub struct Room {
     pub peer_models: std::collections::HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<RoomSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Remains observable after a clear so the next writer can use base_rev.
+    #[serde(default)]
+    pub summary_rev: u64,
+    #[serde(default)]
     pub authority_hub_id: Option<String>,
     #[serde(default)]
     pub authority_epoch: u64,

@@ -38,7 +38,7 @@ fn store_with_db() -> (tempfile::TempDir, FlockStore, Connection) {
 
 fn assert_conflict(error: FlockError, field: &str) {
     assert!(
-        matches!(&error, FlockError::InvalidRequest(msg) if msg.contains("conflict") && msg.contains(field)),
+        matches!(&error, FlockError::Conflict(msg) if msg.contains("conflict") && msg.contains(field)),
         "expected a {field} conflict, got {error}"
     );
 }
@@ -69,12 +69,12 @@ fn summary_revisions_advance_on_set_update_and_clear() {
         "summary_rev",
     );
     assert_conflict(
-        store.clear_room_summary("r", Some(1)).unwrap_err(),
+        store.clear_room_summary("r", Some(1), None).unwrap_err(),
         "summary_rev",
     );
     assert_eq!(store.get_room("r").unwrap().unwrap(), second);
 
-    let empty = store.clear_room_summary("r", Some(2)).unwrap();
+    let empty = store.clear_room_summary("r", Some(2), None).unwrap();
     assert_eq!(empty.summary, None);
     assert_eq!(store.get_room("r").unwrap().unwrap(), empty);
     for stale in [0, 2] {
@@ -85,7 +85,7 @@ fn summary_revisions_advance_on_set_update_and_clear() {
             "summary_rev",
         );
     }
-    store.clear_room_summary("r", Some(3)).unwrap();
+    store.clear_room_summary("r", Some(3), None).unwrap();
     let restored = store
         .set_room_summary("r", summary("new"), Some(4), None)
         .unwrap();
@@ -150,7 +150,7 @@ fn blank_keys_are_absent_and_clears_forget_the_previous_key() {
     store
         .set_room_summary("r", request.clone(), None, None)
         .unwrap();
-    store.clear_room_summary("r", None).unwrap();
+    store.clear_room_summary("r", None, None).unwrap();
     let room = store.set_room_summary("r", request, None, None).unwrap();
     assert_eq!(room.summary.unwrap().rev, 8);
 }
@@ -183,7 +183,7 @@ fn authority_is_normalized_and_room_updates_preserve_summary_state() {
     assert_eq!(store.ensure_room(Some(id), None).unwrap(), renamed);
     assert_eq!(store.list_rooms().unwrap(), vec![renamed]);
 
-    let cleared = store.clear_room_summary(id, Some(1)).unwrap();
+    let cleared = store.clear_room_summary(id, Some(1), None).unwrap();
     assert_eq!(cleared.authority_hub_id.as_deref(), Some("hub-a"));
     assert_eq!(cleared.authority_epoch, 1);
     let blank = store.set_room_authority(id, Some(" \t"), false).unwrap();
@@ -201,7 +201,7 @@ fn missing_rooms_return_not_found_before_any_preconditions() {
     let store = FlockStore::open_in_memory().unwrap();
     for result in [
         store.set_room_summary("missing", summary("first"), Some(1), Some(1)),
-        store.clear_room_summary("missing", Some(1)),
+        store.clear_room_summary("missing", Some(1), None),
         store.set_room_authority("missing", None, true),
     ] {
         assert!(matches!(result, Err(FlockError::NotFound(_))));
@@ -239,7 +239,7 @@ fn legacy_rooms_migrate_idempotently_and_keep_the_revision_after_reopening() {
 
     let reopened = FlockStore::open(dir.path()).unwrap();
     assert_eq!(reopened.get_room("r").unwrap().unwrap(), assigned);
-    reopened.clear_room_summary("r", Some(1)).unwrap();
+    reopened.clear_room_summary("r", Some(1), None).unwrap();
     drop(reopened);
     let state: (Option<String>, u64) = Connection::open(&db)
         .unwrap()
@@ -268,7 +268,8 @@ fn legacy_room_and_minimal_summary_json_have_compatible_defaults() {
     assert_eq!(room.authority_epoch, 0);
     let encoded = serde_json::to_value(room).unwrap();
     assert!(encoded.get("summary").is_none());
-    assert!(encoded.get("authority_hub_id").is_none());
+    assert_eq!(encoded.get("authority_hub_id"), Some(&serde_json::Value::Null));
+    assert_eq!(encoded["summary_rev"], 0);
     assert_eq!(encoded["authority_epoch"], 0);
 
     let minimal: RoomSummary = serde_json::from_value(json!({
@@ -319,7 +320,7 @@ fn corrupt_summary_is_reported_not_silently_replaced() {
         store
             .set_room_summary("r", summary("replacement"), None, None)
             .unwrap_err(),
-        store.clear_room_summary("r", None).unwrap_err(),
+        store.clear_room_summary("r", None, None).unwrap_err(),
     ] {
         assert!(
             matches!(&error, FlockError::Storage(msg) if msg.contains("invalid summary_json for room 'r'")),
@@ -345,7 +346,7 @@ fn exhausted_sqlite_counters_do_not_wrap_or_partially_change_the_room() {
     let before = store.get_room("r").unwrap().unwrap();
     for result in [
         store.set_room_summary("r", summary("overflow"), None, None),
-        store.clear_room_summary("r", None),
+        store.clear_room_summary("r", None, None),
         store.set_room_authority("r", Some("hub"), true),
     ] {
         assert!(matches!(result, Err(FlockError::Storage(_))));

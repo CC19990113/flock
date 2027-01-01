@@ -16,6 +16,7 @@ pub use command_log::*;
 pub use diagnostics::*;
 pub use diagnostic_sink::*;
 pub use flock_core::RoomSummary;
+pub use room_summary::{RoomSummaryDraft, SummaryGuards};
 pub use projection::ProjectionLockLease;
 pub use webhooks::WEBHOOKS_SCHEMA_VERSION;
 
@@ -31,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json, summary_json, authority_hub_id, authority_epoch";
+const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json, summary_json, authority_hub_id, authority_epoch, summary_rev";
 const MESSAGE_COLUMNS: &str = "id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at, token_usage_json";
 const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason, model";
@@ -205,6 +206,7 @@ impl FlockStore {
                 peer_models_json TEXT NOT NULL DEFAULT '{}',
                 summary_json TEXT,
                 summary_rev INTEGER NOT NULL DEFAULT 0,
+                summary_clear_idempotency_key TEXT,
                 authority_hub_id TEXT,
                 authority_epoch INTEGER NOT NULL DEFAULT 0
             );
@@ -515,6 +517,7 @@ impl FlockStore {
         )?;
         Self::ensure_column_exists(&conn, "rooms", "summary_json", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "summary_rev", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column_exists(&conn, "rooms", "summary_clear_idempotency_key", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "authority_hub_id", "TEXT")?;
         Self::ensure_column_exists(
             &conn,
@@ -1359,6 +1362,7 @@ impl FlockStore {
             summary: None,
             authority_hub_id: None,
             authority_epoch: 0,
+            summary_rev: 0,
         })
     }
 
@@ -1420,6 +1424,7 @@ impl FlockStore {
             summary: None,
             authority_hub_id: None,
             authority_epoch: 0,
+            summary_rev: 0,
         })
     }
 
@@ -3429,6 +3434,7 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         summary,
         authority_hub_id: row.get(12)?,
         authority_epoch: row.get(13)?,
+        summary_rev: row.get(14)?,
     })
 }
 
