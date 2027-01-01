@@ -74,6 +74,7 @@ interface WebhooksViewProps {
 }
 
 type ActiveTab = "outbound" | "inbound";
+type SigningSecretAction = "keep" | "replace" | "clear";
 
 interface OutboundFormState {
   id?: string;
@@ -82,6 +83,7 @@ interface OutboundFormState {
   enabled: boolean;
   events: WebhookEventKind[];
   signing_secret: string;
+  signing_secret_action: SigningSecretAction;
   headersText: string;
   max_retries: number;
   initial_backoff_ms: number;
@@ -94,6 +96,7 @@ interface InboundFormState {
   enabled: boolean;
   action: InboundWebhookAction;
   signing_secret: string;
+  signing_secret_action: SigningSecretAction;
   default_peer_id: string;
   default_room_id: string;
   default_cwd: string;
@@ -107,6 +110,7 @@ const EMPTY_OUTBOUND: OutboundFormState = {
   enabled: true,
   events: ["room.message.created", "goal.attention_required", "delivery.failed"],
   signing_secret: "",
+  signing_secret_action: "replace",
   headersText: "",
   max_retries: 3,
   initial_backoff_ms: 500,
@@ -118,6 +122,7 @@ const EMPTY_INBOUND: InboundFormState = {
   enabled: true,
   action: "send_message",
   signing_secret: "",
+  signing_secret_action: "replace",
   default_peer_id: "",
   default_room_id: "",
   default_cwd: "",
@@ -127,14 +132,45 @@ const EMPTY_INBOUND: InboundFormState = {
 
 export function parseHeadersText(raw: string): Record<string, string> {
   const headers: Record<string, string> = {};
+  const normalizedNames = new Set<string>();
+  const reservedNames = new Set([
+    "host",
+    "content-length",
+    "content-type",
+    "user-agent",
+    "x-flock-signature-256",
+    "x-flock-event",
+    "x-flock-delivery",
+  ]);
+  const maxHeaders = 32;
   for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const val = trimmed.slice(eq + 1).trim();
-    if (key) headers[key] = val;
+    if (!line.trim()) continue;
+    const eq = line.indexOf("=");
+    if (eq < 0) throw new Error("custom header line must contain an equals sign");
+    const key = line.slice(0, eq);
+    const val = line.slice(eq + 1).trim();
+    if (!key) throw new Error("custom header name cannot be empty");
+    if (key.trim() !== key) {
+      throw new Error("custom header name cannot have surrounding whitespace");
+    }
+    if (!/^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/.test(key)) {
+      throw new Error(`invalid custom header name '${key}'`);
+    }
+    if (/[\r\n\0]/.test(val)) {
+      throw new Error(`custom header '${key}' value contains forbidden control characters`);
+    }
+    const normalized = key.toLowerCase();
+    if (normalizedNames.has(normalized)) {
+      throw new Error(`duplicate custom header name '${key}'`);
+    }
+    if (reservedNames.has(normalized)) {
+      throw new Error(`custom header '${key}' cannot override reserved header`);
+    }
+    normalizedNames.add(normalized);
+    headers[key] = val;
+    if (normalizedNames.size > maxHeaders) {
+      throw new Error("too many custom headers (max 32)");
+    }
   }
   return headers;
 }
@@ -143,6 +179,32 @@ export function formatHeadersText(headers: Record<string, string>): string {
   return Object.entries(headers)
     .map(([k, v]) => `${k}=${v}`)
     .join("\n");
+}
+
+export function buildSigningSecretPatch(
+  id: string | undefined,
+  action: SigningSecretAction,
+  rawValue: string
+): { signing_secret?: string } {
+  if (!id) {
+    const value = rawValue.trim();
+    return value ? { signing_secret: value } : {};
+  }
+  if (action === "keep") return {};
+  if (action === "clear") return { signing_secret: "" };
+  const value = rawValue.trim();
+  if (!value) {
+    throw new Error("signing material replacement cannot be empty");
+  }
+  return { signing_secret: value };
+}
+
+export async function copyTextToClipboard(
+  value: string,
+  clipboard: { writeText: (text: string) => Promise<void> } | null | undefined
+): Promise<void> {
+  if (!clipboard?.writeText) throw new Error("Clipboard API is unavailable");
+  await clipboard.writeText(value);
 }
 
 export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
@@ -176,6 +238,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     token: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   const baseUrl = useMemo(() => getHttpUrl().replace(/\/+$/, ""), []);
 
@@ -212,12 +275,16 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
   }, [loadAll, online, deliveryFilter]);
 
   const copyText = async (key: string, value: string) => {
+    setCopyError(null);
+    setCopiedKey(null);
     try {
-      await navigator.clipboard?.writeText(value);
+      const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+      await copyTextToClipboard(value, clipboard);
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
-    } catch {
-      // clipboard unavailable in headless contexts
+    } catch (err) {
+      const reason = err instanceof Error ? `: ${err.message}` : "";
+      setCopyError(`Copying to clipboard failed${reason}`);
     }
   };
 
@@ -227,15 +294,19 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     setSaving(true);
     setFormError(null);
     try {
+      const headers = parseHeadersText(outboundForm.headersText);
+      const signingSecretPatch = buildSigningSecretPatch(
+        outboundForm.id,
+        outboundForm.signing_secret_action,
+        outboundForm.signing_secret
+      );
       const payload = {
         name: outboundForm.name.trim(),
         url: outboundForm.url.trim(),
         enabled: outboundForm.enabled,
         events: outboundForm.events,
-        ...(outboundForm.signing_secret.trim()
-          ? { signing_secret: outboundForm.signing_secret.trim() }
-          : {}),
-        headers: parseHeadersText(outboundForm.headersText),
+        ...signingSecretPatch,
+        headers,
         retry_policy: {
           max_retries: Number(outboundForm.max_retries) || 0,
           initial_backoff_ms: Number(outboundForm.initial_backoff_ms) || 500,
@@ -301,13 +372,16 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     setSaving(true);
     setFormError(null);
     try {
+      const signingSecretPatch = buildSigningSecretPatch(
+        inboundForm.id,
+        inboundForm.signing_secret_action,
+        inboundForm.signing_secret
+      );
       const payload = {
         name: inboundForm.name.trim(),
         enabled: inboundForm.enabled,
         action: inboundForm.action,
-        ...(inboundForm.signing_secret.trim()
-          ? { signing_secret: inboundForm.signing_secret.trim() }
-          : {}),
+        ...signingSecretPatch,
         default_peer_id: inboundForm.default_peer_id.trim(),
         default_room_id: inboundForm.default_room_id.trim(),
         default_cwd: inboundForm.default_cwd.trim(),
@@ -450,6 +524,16 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
             >
               <X className="size-3.5" aria-hidden="true" />
             </Button>
+          </div>
+        )}
+
+        {copyError && (
+          <div
+            role="alert"
+            className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/8 px-4 py-3 text-sm text-destructive"
+          >
+            <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words">{copyError}</span>
           </div>
         )}
 
@@ -641,6 +725,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                               enabled: hook.enabled,
                               events: [...hook.events],
                               signing_secret: "",
+                              signing_secret_action: "keep",
                               headersText: formatHeadersText(hook.headers),
                               max_retries: hook.retry_policy.max_retries,
                               initial_backoff_ms: hook.retry_policy.initial_backoff_ms,
@@ -846,6 +931,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                                 enabled: hook.enabled,
                                 action: hook.action,
                                 signing_secret: "",
+                                signing_secret_action: "keep",
                                 default_peer_id: hook.default_peer_id ?? "",
                                 default_room_id: hook.default_room_id ?? "",
                                 default_cwd: hook.default_cwd ?? "",
@@ -919,17 +1005,48 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                   </label>
                 </div>
 
-                <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+                <div className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
                   <span>{w.secretLabel}</span>
-                  <Input
-                    type="password"
-                    value={outboundForm.signing_secret}
-                    onChange={(e) =>
-                      setOutboundForm({ ...outboundForm, signing_secret: e.target.value })
-                    }
-                    placeholder={outboundForm.id ? w.secretKeepHint : ""}
-                  />
-                </label>
+                  {outboundForm.id && (
+                    <div
+                      role="group"
+                      aria-label={w.secretLabel}
+                      className="flex flex-wrap gap-1.5"
+                    >
+                      {(["keep", "replace", "clear"] as const).map((action) => (
+                        <button
+                          key={action}
+                          type="button"
+                          aria-pressed={outboundForm.signing_secret_action === action}
+                          onClick={() =>
+                            setOutboundForm({
+                              ...outboundForm,
+                              signing_secret_action: action,
+                            })
+                          }
+                          className={cn(
+                            "cursor-pointer rounded-full border px-2.5 py-1 text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                            outboundForm.signing_secret_action === action
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border bg-background text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          {action === "keep" ? "Keep" : action === "replace" ? "Replace" : "Clear"}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {(!outboundForm.id || outboundForm.signing_secret_action === "replace") && (
+                    <Input
+                      type="password"
+                      value={outboundForm.signing_secret}
+                      onChange={(e) =>
+                        setOutboundForm({ ...outboundForm, signing_secret: e.target.value })
+                      }
+                      placeholder={outboundForm.id ? w.secretKeepHint : ""}
+                    />
+                  )}
+                </div>
 
                 <div className="flex flex-col gap-2 text-xs">
                   <span className="font-medium text-foreground">
@@ -1114,17 +1231,48 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                     </Select>
                   </div>
 
-                  <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground sm:col-span-2">
+                  <div className="flex flex-col gap-1.5 text-xs font-medium text-foreground sm:col-span-2">
                     <span>{w.secretLabel}</span>
-                    <Input
-                      type="password"
-                      value={inboundForm.signing_secret}
-                      onChange={(e) =>
-                        setInboundForm({ ...inboundForm, signing_secret: e.target.value })
-                      }
-                      placeholder={inboundForm.id ? w.secretKeepHint : ""}
-                    />
-                  </label>
+                    {inboundForm.id && (
+                      <div
+                        role="group"
+                        aria-label={w.secretLabel}
+                        className="flex flex-wrap gap-1.5"
+                      >
+                        {(["keep", "replace", "clear"] as const).map((action) => (
+                          <button
+                            key={action}
+                            type="button"
+                            aria-pressed={inboundForm.signing_secret_action === action}
+                            onClick={() =>
+                              setInboundForm({
+                                ...inboundForm,
+                                signing_secret_action: action,
+                              })
+                            }
+                            className={cn(
+                              "cursor-pointer rounded-full border px-2.5 py-1 text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                              inboundForm.signing_secret_action === action
+                                ? "border-primary bg-primary text-primary-foreground"
+                                : "border-border bg-background text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            {action === "keep" ? "Keep" : action === "replace" ? "Replace" : "Clear"}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {(!inboundForm.id || inboundForm.signing_secret_action === "replace") && (
+                      <Input
+                        type="password"
+                        value={inboundForm.signing_secret}
+                        onChange={(e) =>
+                          setInboundForm({ ...inboundForm, signing_secret: e.target.value })
+                        }
+                        placeholder={inboundForm.id ? w.secretKeepHint : ""}
+                      />
+                    )}
+                  </div>
 
                   <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
                     <span>{w.defaultPeerLabel}</span>
