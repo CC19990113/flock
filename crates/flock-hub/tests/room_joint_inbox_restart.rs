@@ -36,6 +36,14 @@ fn seed(state: &HubState) {
 }
 
 async fn enqueue(state: &Arc<HubState>, i: usize) -> DeliveryRecord {
+    enqueue_with_strategy(state, i, SessionStrategy::Auto).await
+}
+
+async fn enqueue_with_strategy(
+    state: &Arc<HubState>,
+    i: usize,
+    session_strategy: SessionStrategy,
+) -> DeliveryRecord {
     let sent = validate_and_enqueue(
         state,
         SendMessageRequest {
@@ -48,7 +56,7 @@ async fn enqueue(state: &Arc<HubState>, i: usize) -> DeliveryRecord {
             attachments: None,
             targets: vec![TargetRoute {
                 peer_id: "pi".into(),
-                session_strategy: SessionStrategy::Auto,
+                session_strategy,
                 model: None,
             }],
         },
@@ -195,6 +203,239 @@ async fn t05_wrong_peer_reader_neither_blocks_resolution_nor_steals_a_live_offer
             assert!(row.delivered_at.is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn t09_room_ack_cannot_reclaim_started_or_uncertain_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = open(dir.path());
+    seed(&state);
+    let store = &state.store;
+    let mut peer = store.get_peer("pi").unwrap().unwrap();
+    peer.permissions.dispatch_preference = flock_core::DispatchPreference::CliOnly;
+    store.upsert_peer(&peer).unwrap();
+    let anchor = enqueue(&state, 0).await;
+    let mut rows = vec![];
+    for i in 1..=3 {
+        let queued = enqueue_with_strategy(
+            &state,
+            i,
+            SessionStrategy::Existing {
+                session_id: "C2".into(),
+                fallback_to_new: false,
+            },
+        )
+        .await;
+        let reservation = DeliveryRecord {
+            status: DeliveryStatus::Dispatched,
+            wait_reason: Some(flock_store::AWAITING_DISPATCH_START.into()),
+            ..queued.clone()
+        };
+        let reserved = store
+            .update_delivery_if_current(&queued, &reservation, true)
+            .unwrap()
+            .unwrap();
+        if i < 3 {
+            store
+                .start_reserved_deliveries(&[reserved])
+                .unwrap()
+                .unwrap();
+            if i == 1 {
+                store.recover_deliveries_on_boot().unwrap();
+            }
+        }
+        rows.push(store.get_delivery(&queued.id).unwrap().unwrap());
+    }
+    assert_eq!(
+        rows[0].wait_reason.as_deref(),
+        Some(flock_store::DISPATCH_RESULT_UNKNOWN)
+    );
+    assert_eq!(rows[1].attempts, 1);
+    assert_eq!(rows[2].attempts, 0);
+    let mut page = state
+        .hub_inbox()
+        .wait_room_messages(
+            store,
+            "R",
+            Some("pi"),
+            Some("C2"),
+            Some(&anchor.message_id),
+            30,
+        )
+        .await
+        .unwrap();
+    page.acknowledge(&state, "main", Some("C2")).await;
+    let actions: Vec<_> = page
+        .formatted(store)
+        .into_iter()
+        .map(|m| m["action_required"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        [false, false, true],
+        "only a reservation has not started yet"
+    );
+    for row in &rows[..2] {
+        assert_eq!(&store.get_delivery(&row.id).unwrap().unwrap(), row);
+    }
+    let taken = store.get_delivery(&rows[2].id).unwrap().unwrap();
+    assert_eq!(taken.status, DeliveryStatus::Delivered);
+    assert_eq!(taken.attempts, 0);
+}
+
+#[tokio::test]
+async fn t07_room_wait_from_tail_does_not_starve_older_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = open(dir.path());
+    seed(&state);
+    let inbox = state.hub_inbox();
+    let strategy = SessionStrategy::Existing {
+        session_id: "C2".into(),
+        fallback_to_new: false,
+    };
+    let old = enqueue_with_strategy(&state, 1, strategy.clone()).await;
+    let mut room =
+        Box::pin(inbox.wait_room_messages(&state.store, "R", Some("pi"), Some("C2"), None, 60));
+    assert!(poll!(&mut room).is_pending());
+    let new = enqueue_with_strategy(&state, 2, strategy).await;
+
+    // Poll the competing Pull first. The room reader can only see the second post.
+    let page = inbox
+        .wait_peer_inbox_for_session("pi", "C2", 60)
+        .now_or_never()
+        .expect("a waiter starting at the tail blocked an older unread Pull");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, old.message_id);
+    let mut room_page = room.now_or_never().unwrap().unwrap();
+    assert_eq!(room_page.messages.len(), 1);
+    assert_eq!(room_page.messages[0].id, new.message_id);
+    room_page.acknowledge(&state, "main", Some("C2")).await;
+    let taken = state.store.get_delivery(&old.id).unwrap().unwrap();
+    assert_eq!(
+        taken.wait_reason.as_deref(),
+        Some(flock_store::LOCAL_PULL_TAKEN)
+    );
+    assert_eq!(taken.attempts, 1);
+    let seen = state.store.get_delivery(&new.id).unwrap().unwrap();
+    assert_eq!(seen.status, DeliveryStatus::Delivered);
+}
+
+#[tokio::test]
+async fn t08_same_timestamp_resume_releases_old_pull_and_dropped_reader_wakes_new_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = open(dir.path());
+    seed(&state);
+    let store = &state.store;
+    let inbox = state.hub_inbox();
+    let old = enqueue(&state, 1).await;
+    assert!(old.target_session.is_none());
+    let anchor = ChatMessage {
+        id: "cursor".into(),
+        ..store.get_message(&old.message_id).unwrap().unwrap()
+    };
+    store.insert_message(&anchor).unwrap();
+    let new_message = ChatMessage {
+        id: "after".into(),
+        reply_to: Some(anchor.id.clone()),
+        ..anchor.clone()
+    };
+    let new = DeliveryRecord {
+        id: "bound".into(),
+        message_id: new_message.id.clone(),
+        target_session: Some("C2".into()),
+        session_strategy: SessionStrategy::Existing {
+            session_id: "C2".into(),
+            fallback_to_new: false,
+        },
+        ..old.clone()
+    };
+    store.set_room_paused("R", true).unwrap();
+    store
+        .insert_message_and_deliveries(&new_message, &[new.clone()])
+        .unwrap();
+    store.set_global_paused(true).unwrap();
+    // Both readers have the same identity, but only one can see the new reply.
+    let mut eligible = Box::pin(inbox.wait_room_messages(
+        store,
+        "R",
+        Some("pi"),
+        Some("C2"),
+        Some(&anchor.id),
+        60,
+    ));
+    let mut tail = Box::pin(inbox.wait_room_messages(store, "R", Some("pi"), Some("C2"), None, 60));
+    assert!(poll!(&mut eligible).is_pending());
+    assert!(poll!(&mut tail).is_pending());
+    let mut pull = Box::pin(inbox.wait_peer_inbox_for_session("pi", "C2", 60));
+    assert!(poll!(&mut pull).is_pending());
+    store.set_room_paused("R", false).unwrap();
+    run_queue_tick(&state).await.unwrap();
+    assert!(poll!(&mut pull).is_pending());
+    store.set_global_paused(false).unwrap();
+    run_queue_tick(&state).await.unwrap();
+    let page = pull
+        .now_or_never()
+        .expect("old Pull stayed blocked after resume");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, old.message_id);
+    let mut next = Box::pin(inbox.wait_peer_inbox_for_session("pi", "C2", 60));
+    assert!(poll!(&mut next).is_pending());
+    drop(eligible);
+    let page = next
+        .now_or_never()
+        .expect("disconnected reader failed to wake Pull");
+    assert_eq!(page.messages, [new_message]);
+    assert!(poll!(&mut tail).is_pending());
+    for item in [old, new] {
+        let row = store.get_delivery(&item.id).unwrap().unwrap();
+        assert_eq!(row.attempts, 1);
+        assert_eq!(row.target_session.as_deref(), Some("C2"));
+        assert_eq!(
+            row.wait_reason.as_deref(),
+            Some(flock_store::LOCAL_PULL_TAKEN)
+        );
+    }
+}
+
+#[tokio::test]
+async fn t03_tail_or_foreign_waiter_does_not_block_older_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = open(dir.path());
+    seed(&state);
+    let store = &state.store;
+    let mut peer = store.get_peer("pi").unwrap().unwrap();
+    peer.permissions.dispatch_preference = flock_core::DispatchPreference::CliOnly;
+    store.upsert_peer(&peer).unwrap();
+    let inbox = state.hub_inbox();
+    let foreign = HubState::new(FlockStore::open_in_memory().unwrap());
+    seed(&foreign);
+    let mut other =
+        Box::pin(inbox.wait_room_messages(&foreign.store, "R", Some("pi"), Some("C2"), None, 60));
+    assert!(poll!(&mut other).is_pending());
+    let d = enqueue_with_strategy(
+        &state,
+        1,
+        SessionStrategy::Existing {
+            session_id: "C2".into(),
+            fallback_to_new: false,
+        },
+    )
+    .await;
+    let mut waiting = Box::pin(inbox.wait_room_messages(
+        store,
+        "R",
+        Some("pi"),
+        Some("C2"),
+        Some(&d.message_id),
+        60,
+    ));
+    assert!(poll!(&mut waiting).is_pending());
+    run_queue_tick(&state).await.unwrap();
+    // No runtime is installed. The worker must still reach its idle check.
+    let row = store.get_delivery(&d.id).unwrap().unwrap();
+    assert_eq!(row.status, DeliveryStatus::WaitingIdle);
+    assert_eq!(row.attempts, 0);
+    assert!(row.delivered_at.is_none());
 }
 
 #[tokio::test]

@@ -1005,7 +1005,8 @@ async fn registered_ab_waiter_never_absorbs_or_acks_main_or_bc() {
     assert_eq!(h.status(&main), DeliveryStatus::Queued);
     assert_eq!(h.status(&bc), DeliveryStatus::Queued);
     assert_eq!(h.status(&anchor), DeliveryStatus::Queued);
-    // A second AB wait holds only AB; the same peer and session may still dispatch the other streams.
+    // A second AB wait holds only newer AB work. The old anchor is behind
+    // its cursor and must reach the adapter along with main and BC.
     let mut held = Box::pin(inbox.wait_room_messages_in_channel(
         &h.state.store,
         ROOM,
@@ -1016,12 +1017,34 @@ async fn registered_ab_waiter_never_absorbs_or_acks_main_or_bc() {
         30,
     ));
     assert!(futures_util::poll!(&mut held).is_pending());
+    let next_ab = h.send("next AB", pair()).await.unwrap();
     run_queue_tick(&h.state).await.unwrap();
+    h.delivered(&anchor).await;
     h.delivered(&main).await;
     h.delivered(&bc).await;
-    assert_eq!(h.status(&anchor), DeliveryStatus::Queued);
-    assert!(futures_util::poll!(&mut held).is_pending());
-    drop(held);
+    assert_eq!(h.status(&next_ab), DeliveryStatus::Queued);
+    {
+        let calls = h.recorder.calls.lock().unwrap();
+        let inputs: Vec<_> = calls
+            .iter()
+            .flat_map(|r| r.messages.iter().map(|m| &m.id))
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                &anchor.response.message_id,
+                &main.response.message_id,
+                &bc.response.message_id
+            ]
+        );
+    }
+    let mut page = timeout(LIMIT, held).await.unwrap().unwrap();
+    assert_eq!(page.messages, [h.message(&next_ab)]);
+    page.acknowledge(&h.state, &ab.channel_id, Some(SHARED))
+        .await;
+    assert_eq!(h.status(&next_ab), DeliveryStatus::Delivered);
+    run_queue_tick(&h.state).await.unwrap();
+    assert_eq!(h.recorder.calls.lock().unwrap().len(), 3);
     assert!(!inbox.has_channel_peer_waiter(ROOM, &ab.channel_id, "beta", None));
 }
 

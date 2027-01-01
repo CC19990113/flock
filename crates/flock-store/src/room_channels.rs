@@ -675,6 +675,29 @@ impl FlockStore {
         self.channel_page(room_id, channel_id, after, limit, false)
     }
 
+    /// A registered reader can only receive messages strictly after its cursor.
+    /// Use the same ordering and scope as channel_page, including timestamp ties.
+    pub fn channel_message_follows(
+        &self,
+        room_id: &str,
+        channel_id: &str,
+        message_id: &str,
+        anchor_id: &str,
+    ) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM messages m JOIN messages a
+                  ON m.room_id = a.room_id AND m.channel_id = a.channel_id
+                WHERE m.room_id = ?1 AND m.channel_id = ?2 AND m.id = ?3 AND a.id = ?4
+                  AND (m.created_at, m.rowid) > (a.created_at, a.rowid)
+             )",
+            params![room_id, channel_id, message_id, anchor_id],
+            |row| row.get(0),
+        )
+        .map_err(storage)
+    }
+
     /// Read the anchor in the same scope as the page. Timestamp ties follow
     /// insertion order, including across reconnects and both page directions.
     pub(super) fn channel_page(
