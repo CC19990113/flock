@@ -98,9 +98,13 @@ impl HandoffSource {
             conn.query_row(
                 "SELECT d.id,d.attempts FROM room_message_requests a
                  JOIN room_returns rr ON rr.message_id=a.message_id
+                 JOIN room_message_requests q ON q.message_id=a.source_message_id AND q.room_id=a.room_id
+                    AND q.root_request_id=a.root_request_id AND q.return_peer=rr.return_peer
+                    AND q.return_session=rr.return_session
                  JOIN deliveries d ON d.message_id=a.message_id AND d.room_id=a.room_id
-                 WHERE a.room_id=?1 AND a.return_message_id=?2 AND a.parent_turn_id=?3
-                    AND a.purpose IN ('answer','final') AND d.target_peer=?4 AND d.target_session=?5
+                    AND d.target_peer=rr.return_peer AND d.target_session=rr.return_session
+                 WHERE a.room_id=?1 AND q.return_message_id=?2 AND q.parent_turn_id=?3
+                    AND a.purpose IN ('answer','final','handoff') AND d.target_peer=?4 AND d.target_session=?5
                     AND d.attempts>0 AND d.status IN (?6,?7) AND d.created_at<=?8
                  ORDER BY d.updated_at DESC, d.rowid DESC LIMIT 1",
                 params![

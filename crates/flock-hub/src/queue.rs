@@ -3659,7 +3659,7 @@ async fn send_runtime_request(
 
 struct HandoffTarget {
     peer: PeerProfile,
-    route: Option<(SessionStrategy, Option<String>)>,
+    route: Option<DeliveryRecord>,
 }
 
 // The target may have been removed, disabled or rebound while queued.
@@ -3671,7 +3671,10 @@ pub(crate) fn handoff_still_local(state: &HubState, delivery: &DeliveryRecord) -
     let Some(room) = state.store.get_room(&delivery.room_id)? else {
         return Ok(false);
     };
-    if room.archived || !state.store.is_room_ai_handoff_enabled(&room.id)? {
+    if room.archived
+        || (!state.store.is_room_ai_handoff_enabled(&room.id)?
+            && !state.store.is_explicit_tool_return(delivery)?)
+    {
         return Ok(false);
     }
     let Some(peer) = state.store.get_peer(&delivery.target_peer)? else {
@@ -3760,7 +3763,10 @@ async fn local_handoff_route(
 }
 
 async fn plan_handoff(state: &Arc<HubState>, reply: &ChatMessage) -> Result<Vec<HandoffTarget>> {
-    if reply.reply_to.is_none() || !state.store.is_room_ai_handoff_enabled(&reply.room_id)? {
+    let Some(parent) = reply.reply_to.as_deref() else {
+        return Ok(Vec::new());
+    };
+    if !state.store.is_room_ai_handoff_enabled(&reply.room_id)? {
         return Ok(Vec::new());
     }
     let mentions = extract_mentions(&reply.content, BodyPhase::Final);
@@ -3789,20 +3795,36 @@ async fn plan_handoff(state: &Arc<HubState>, reply: &ChatMessage) -> Result<Vec<
             mapped_remote_ids: &HashSet::new(),
         },
     );
+    let origin = state.store.room_request(&reply.room_id, parent)?;
     let mut targets = Vec::new();
     for candidate in candidates {
         let Some(peer) = peers.iter().find(|p| p.id == candidate.peer_id) else {
             continue;
         };
-        let route = if channel.includes_member(state, &peer.id)? {
+        let route = if !channel.includes_member(state, &peer.id)? {
+            None
+        } else if origin
+            .as_ref()
+            .is_some_and(|r| r.return_peer == peer.id && r.parent_turn_id.is_some())
+        {
+            // A mention of the requester must resume the exact asking window.
+            // Keep the normal handoff budget and stop checks for this mention.
+            direct_return_route(state, reply).await?
+        } else {
             local_handoff_route(state, &room, reply, peer)
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "could not resolve local handoff route");
                     None
                 })
-        } else {
-            None
+                .map(|(session_strategy, session)| {
+                    let target = TargetRoute {
+                        peer_id: peer.id.clone(),
+                        session_strategy,
+                        model: None,
+                    };
+                    new_delivery(reply, target, session, now_unix_ms(), LOCAL_HANDOFF_PREFIX)
+                })
         };
         targets.push(HandoffTarget {
             peer: peer.clone(),
@@ -3863,7 +3885,7 @@ fn publish_handoff(
             || target
                 .route
                 .as_ref()
-                .and_then(|(_, sid)| sid.as_deref())
+                .and_then(|d| d.target_session.as_deref())
                 .is_some_and(|sid| !auto_candidate_is_available(state, &room.id, &peer.id, sid))
         {
             target.route = None;
@@ -3892,7 +3914,15 @@ fn publish_handoff(
                 if !sent.insert(key(&target.peer.id)) {
                     continue;
                 }
-                let (Some(sender), Some((strategy, session)), Some(root_at)) =
+                if snapshot.stopped || snapshot.paused {
+                    blocked = Some(if snapshot.stopped {
+                        "request stopped"
+                    } else {
+                        "paused"
+                    });
+                    continue;
+                }
+                let (Some(sender), Some(delivery), Some(root_at)) =
                     (&sender, target.route, snapshot.root_at)
                 else {
                     blocked = Some("unavailable member or request");
@@ -3913,27 +3943,7 @@ fn publish_handoff(
                     blocked = Some("budget exhausted");
                     continue;
                 }
-                if snapshot.stopped || snapshot.paused {
-                    blocked = Some(if snapshot.stopped {
-                        "request stopped"
-                    } else {
-                        "paused"
-                    });
-                    continue;
-                }
-                let route = TargetRoute {
-                    peer_id: target.peer.id,
-                    session_strategy: strategy,
-                    model: None,
-                };
-                // A durable discriminator for stopping only automatic descendants.
-                deliveries.push(new_delivery(
-                    reply,
-                    route,
-                    session,
-                    now,
-                    LOCAL_HANDOFF_PREFIX,
-                ));
+                deliveries.push(delivery);
             }
             (
                 deliveries,

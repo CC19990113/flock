@@ -72,6 +72,40 @@ impl ReturnRoute {
 }
 
 impl FlockStore {
+    /// Direct responses to explicit tools may resume their original session
+    /// even in rooms that never opted into automatic mentions. Recheck the
+    /// persisted return, including the source attempt, before local dispatch.
+    pub fn is_explicit_tool_return(&self, delivery: &DeliveryRecord) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM room_returns rr
+                JOIN deliveries source ON source.id=rr.source_delivery_id
+                    AND source.attempts=rr.source_attempt
+                JOIN room_message_requests q ON q.message_id=source.message_id
+                    AND q.room_id=source.room_id
+                JOIN room_handoff_sources h ON h.message_id=q.message_id AND h.native=0
+                JOIN room_message_requests answer ON answer.message_id=rr.message_id
+                    AND answer.room_id=q.room_id AND answer.source_message_id=q.message_id
+                JOIN messages m ON m.id=answer.message_id AND m.from_peer=source.target_peer
+                    AND m.from_session=source.target_session
+                WHERE rr.message_id=?1 AND q.room_id=?2 AND rr.native_fallback=1
+                    AND rr.return_peer=?3 AND rr.return_session=?4 AND source.target_peer=?5
+                    AND q.parent_turn_id IS NOT NULL AND q.request_id=q.message_id
+                    AND q.purpose IN ('question','handoff') AND answer.purpose IN ('answer','final')
+            )",
+            params![
+                delivery.message_id,
+                delivery.room_id,
+                delivery.target_peer,
+                delivery.target_session,
+                delivery.from_peer
+            ],
+            |r| r.get(0),
+        )
+        .map_err(storage)
+    }
+
     pub(super) fn record_return_on(
         conn: &Connection,
         msg: &ChatMessage,
@@ -84,13 +118,18 @@ impl FlockStore {
         if !deliveries.iter().any(|d| route.matches(d)) {
             return Ok(());
         }
-        // Never turn a progress update, question or a handoff into a final
-        // merely because it has a delivery back to the original sender.
+        // A native reply can also ask a new member for help. Its request
+        // remains a handoff, while the original destination gets a separate
+        // return entry. Explicit questions and progress are never answers.
         conn.execute(
             "INSERT INTO room_returns(message_id,source_delivery_id,source_attempt,return_peer,return_session,native_fallback)
              SELECT ?1,?2,?3,?4,?5,?6 FROM room_message_requests
-             WHERE message_id=?1 AND turn_id=?2 AND purpose IN ('answer','final')",
-            params![msg.id,route.delivery_id,route.attempt,route.peer,route.session,native],
+             WHERE message_id=?1 AND (
+                 (turn_id=?2 AND purpose IN ('answer','final')) OR
+                 (?7 AND parent_turn_id=?2 AND purpose='handoff' AND request_id=message_id)
+             )",
+            params![msg.id,route.delivery_id,route.attempt,route.peer,route.session,native,
+                native && deliveries.len() > 1 && route.peer != "human"],
         ).map_err(storage)?;
         Ok(())
     }
@@ -129,6 +168,37 @@ impl FlockStore {
         Ok(())
     }
 
+    /// A turn is identified by its source delivery. A confirmed return on
+    /// a mixed handoff owns the same final slot as a standalone final.
+    pub(super) fn ensure_unique_final_on(
+        conn: &Connection,
+        room: &str,
+        turn: &str,
+        message: &str,
+    ) -> Result<()> {
+        let taken = conn
+            .query_row(
+                "SELECT EXISTS(
+                SELECT 1 FROM room_message_requests
+                WHERE room_id=?1 AND turn_id=?2 AND message_id<>?3 AND purpose='final'
+                UNION ALL
+                SELECT 1 FROM room_returns rr
+                JOIN room_message_requests r ON r.message_id=rr.message_id
+                WHERE r.room_id=?1 AND rr.source_delivery_id=?2 AND r.message_id<>?3
+                   AND r.purpose='handoff' AND rr.native_fallback=0
+             )",
+                params![room, turn, message],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(storage)?;
+        if taken {
+            return Err(FlockError::Conflict(
+                "turn has already published its final answer".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn matching_return_on(
         conn: &Connection,
         msg: &ChatMessage,
@@ -155,8 +225,9 @@ impl FlockStore {
                           JOIN room_message_requests r ON r.message_id=rr.message_id
                           WHERE rr.source_delivery_id=?8 AND rr.source_attempt=?9
                             AND rr.return_peer=?10 AND rr.return_session IS ?11
-                            AND r.purpose IN ('answer','final')
-                            AND (messages.content=?7 OR (?6 IS NOT NULL AND r.purpose='final')))
+                            AND r.purpose IN ('answer','final','handoff')
+                            AND (messages.content=?7 OR (?6 IS NOT NULL AND
+                                (r.purpose='final' OR (r.purpose='handoff' AND rr.native_fallback=0)))))
              ORDER BY EXISTS(SELECT 1 FROM room_message_requests r
                              WHERE r.message_id=messages.id AND r.purpose='final') DESC,
                       rowid LIMIT 1"
@@ -186,6 +257,21 @@ impl FlockStore {
         };
         let mut changed = false;
         if !msg.attachments.is_empty()
+            && msg.attachments != saved.attachments
+            && conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deliveries WHERE message_id=?1
+                     AND (target_peer<>?2 OR target_session IS NOT ?3))",
+                    params![saved.id, route.peer, route.session],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(storage)?
+        {
+            return Err(FlockError::Conflict(
+                "cannot amend attachments on a reply already shared with other targets".into(),
+            ));
+        }
+        if !msg.attachments.is_empty()
             && !saved.attachments.is_empty()
             && saved.attachments != msg.attachments
         {
@@ -200,32 +286,28 @@ impl FlockStore {
             saved.attachments = msg.attachments.clone();
             changed = true;
         }
-        if purpose == Some("final")
-            && conn
-                .query_row(
-                    "SELECT purpose='answer' FROM room_message_requests WHERE message_id=?1",
-                    [&saved.id],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(storage)?
-        {
-            // The automatic result won the race. Upgrade that exact answer
-            // without adding a second visible message or dispatch.
-            let promoted = conn.execute(
-                "UPDATE room_message_requests AS current SET purpose='final'
-                 WHERE current.message_id=?1 AND current.purpose IN ('answer','final')
-                   AND NOT EXISTS(SELECT 1 FROM room_message_requests r
-                                  WHERE r.request_id=current.request_id AND r.turn_id=current.turn_id
-                                    AND r.purpose='final' AND r.message_id<>current.message_id)",
+        // For a mixed native post, the child request must keep its own
+        // purpose and return destination. Confirm only the return entry.
+        if purpose == Some("final") {
+            Self::ensure_unique_final_on(conn, &msg.room_id, &route.delivery_id, &saved.id)?;
+            let mixed = conn.execute(
+                "UPDATE room_returns SET native_fallback=0
+                 WHERE message_id=?1 AND native_fallback=1 AND EXISTS(
+                    SELECT 1 FROM room_message_requests r WHERE r.message_id=?1 AND r.purpose='handoff'
+                 )",
                 [&saved.id],
             ).map_err(storage)?;
-            if promoted == 0 {
-                return Err(FlockError::Conflict(
-                    "turn has already published its final answer".into(),
-                ));
+            let promoted = conn
+                .execute(
+                    "UPDATE room_message_requests SET purpose='final'
+                 WHERE message_id=?1 AND purpose='answer'",
+                    [&saved.id],
+                )
+                .map_err(storage)?;
+            if mixed > 0 || promoted > 0 {
+                Self::supersede_transcripts_on(conn, &saved, refreshed)?;
             }
-            Self::supersede_transcripts_on(conn, &saved, refreshed)?;
-            changed = true;
+            changed |= promoted > 0;
         }
         if let Some(usage) = &msg.token_usage {
             changed |= Self::fill_return_usage_on(conn, &mut saved, usage)?;
@@ -286,7 +368,7 @@ impl FlockStore {
                 JOIN room_message_requests r ON r.message_id=rr.message_id
                 JOIN deliveries d ON d.id=rr.source_delivery_id AND d.attempts=rr.source_attempt
                 WHERE d.room_id=?1 AND d.message_id=?2 AND d.target_peer=?3 AND d.target_session=?4
-                  AND r.purpose IN ('answer','final')
+                  AND r.purpose IN ('answer','final','handoff')
                ) LIMIT 2"
         );
         let mut candidates = tx

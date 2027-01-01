@@ -207,7 +207,23 @@ impl FlockStore {
         };
         let conn = self.lock_conn()?;
         conn.query_row(
-            "SELECT r.return_message_id FROM room_message_requests r
+            "WITH replies AS (
+                 SELECT r.message_id, r.room_id, r.root_request_id, r.return_message_id,
+                        r.parent_turn_id, r.return_peer, r.return_session, r.turn_id, r.source_message_id
+                 FROM room_message_requests r
+                 WHERE r.room_id=?1 AND r.message_id=?2 AND r.request_id<>r.message_id
+                   AND r.request_id<>r.root_request_id AND r.purpose IN ('answer','final')
+                 UNION ALL
+                 SELECT r.message_id, r.room_id, r.root_request_id, q.return_message_id,
+                        q.parent_turn_id, rr.return_peer, rr.return_session, rr.source_delivery_id, r.source_message_id
+                 FROM room_message_requests r
+                 JOIN room_returns rr ON rr.message_id=r.message_id AND rr.source_delivery_id=r.parent_turn_id
+                 JOIN room_message_requests q ON q.message_id=r.source_message_id AND q.room_id=r.room_id
+                    AND q.root_request_id=r.root_request_id AND q.return_peer=rr.return_peer
+                    AND q.return_session=rr.return_session
+                 WHERE r.room_id=?1 AND r.message_id=?2 AND r.purpose='handoff'
+             )
+             SELECT r.return_message_id FROM replies r
              JOIN room_message_requests p ON p.message_id=r.return_message_id
                  AND p.room_id=r.room_id AND p.root_request_id=r.root_request_id
              JOIN deliveries original ON original.id=r.parent_turn_id
@@ -219,9 +235,7 @@ impl FlockStore {
              JOIN deliveries child ON child.id=r.turn_id AND child.room_id=r.room_id
                  AND child.message_id=r.source_message_id AND child.target_peer=m.from_peer
                  AND child.target_session=m.from_session
-             WHERE r.room_id=?1 AND r.message_id=?2 AND r.return_peer=?3 AND r.return_session=?4
-               AND r.request_id<>r.message_id AND r.request_id<>r.root_request_id
-               AND r.purpose IN ('answer','final')",
+             WHERE r.return_peer=?3 AND r.return_session=?4",
             params![room_id, message_id, actor, session],
             |row| row.get(0),
         ).optional().map_err(storage)
@@ -427,13 +441,8 @@ pub(crate) fn record_request_on(
         _ if r.request_id == msg.id => "question",
         _ => "answer",
     });
-    if is_final && conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM room_message_requests
-             WHERE room_id=?1 AND turn_id=?2 AND request_id=?3 AND purpose='final')",
-        params![msg.room_id, r.turn_id, r.request_id],
-        |row| row.get::<_,bool>(0),
-    ).map_err(storage)? {
-        return Err(FlockError::Conflict("turn has already published its final answer".into()));
+    if is_final && let Some(turn_id) = r.turn_id.as_deref() {
+        FlockStore::ensure_unique_final_on(conn, &msg.room_id, turn_id, &msg.id)?;
     }
     conn.execute(
         "INSERT INTO room_message_requests (

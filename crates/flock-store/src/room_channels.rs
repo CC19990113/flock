@@ -435,7 +435,13 @@ impl FlockStore {
                 refreshed,
             )?
         {
-            let rows = Self::deliveries_for_message_on(&tx, &saved.id)?;
+            let mut rows = Self::deliveries_for_message_on(&tx, &saved.id)?;
+            // A mixed native reply can also ask another member for help.
+            // A retry of its return only owns the confirmed destination.
+            rows.retain(|row| {
+                row.target_peer == back.target_peer
+                    && (back.target_peer == "human" || row.target_session == back.target_session)
+            });
             if let Some((sender, op_id, fingerprint)) = op {
                 Self::record_op_on(&tx, sender, op_id, fingerprint, &saved)?;
             }

@@ -1930,12 +1930,37 @@ impl FlockStore {
         };
         let enabled = Self::room_ai_handoff_enabled_on(&tx, &reply.room_id)?;
         let source = room_handoffs::HandoffSource::resolve(&tx, reply, &Default::default())?;
+        let same_result = Self::matching_return_on(
+            &tx,
+            reply,
+            &channel_id,
+            Some(started_at),
+            return_delivery,
+            None,
+            refreshed,
+        )?;
         let (mut deliveries, notice) = if enabled {
-            let previous: Vec<_> = match &source {
-                Some(source) => source.previous(&tx, reply, false)?
-                    .into_iter().map(|(peer, _)| peer).collect(),
+            let mut previous: Vec<_> = match &source {
+                Some(source) => source
+                    .previous(&tx, reply, false)?
+                    .into_iter()
+                    .map(|(peer, _)| peer)
+                    .collect(),
                 None => Vec::new(),
             };
+            // Explicit returns are not handoff requests. Count the verified
+            // destination before budgeting any mentions in the transcript,
+            // even if that window already finished its continuation.
+            if let Some(saved) = &same_result {
+                previous.push(
+                    tx.query_row(
+                        "SELECT return_peer FROM room_returns WHERE message_id=?1",
+                        [&saved.id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| FlockError::Storage(e.to_string()))?,
+                );
+            }
             let snapshot = Self::handoff_snapshot(&tx, reply, &previous)?;
             decide(&snapshot)
         } else {
@@ -1952,9 +1977,6 @@ impl FlockStore {
         if stopped || stale_round {
             deliveries.clear();
         }
-        let same_result = Self::matching_return_on(
-            &tx, reply, &channel_id, Some(started_at), return_delivery, None, refreshed,
-        )?;
         if let Some(back) = return_delivery
             && same_result.is_none()
             && (!(stopped || stale_round) || back.target_peer == "human")

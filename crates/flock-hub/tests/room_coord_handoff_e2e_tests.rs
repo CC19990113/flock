@@ -15,13 +15,18 @@ use serde_json::Value;
 use std::sync::Arc;
 
 async fn serve(state: Arc<HubState>) -> String {
+    serve_task(state).await.0
+}
+
+async fn serve_task(state: Arc<HubState>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        let service = build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let task = tokio::spawn(async move {
+        let service =
+            build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
         axum::serve(listener, service).await.unwrap();
     });
-    base
+    (base, task)
 }
 
 async fn get(url: &str) -> Value {
@@ -160,11 +165,15 @@ struct RoomTest {
     base: String,
     room: String,
     turns: mpsc::UnboundedReceiver<Turn>,
+    server: tokio::task::JoinHandle<()>,
 }
 
 impl RoomTest {
     async fn new() -> Self {
-        let store = FlockStore::open_in_memory().unwrap();
+        Self::with_store(FlockStore::open_in_memory().unwrap()).await
+    }
+
+    async fn with_store(store: FlockStore) -> Self {
         let members = ["alpha", "beta", "gamma", "offline", "cloud"].map(String::from);
         for id in &members {
             store.upsert_peer(&PeerProfile {
@@ -188,12 +197,30 @@ impl RoomTest {
             }).unwrap();
         }
         let room = store.create_room(None, &members, None, None).unwrap().id;
+        Self::launch(store, room).await
+    }
+
+    async fn launch(store: FlockStore, room: String) -> Self {
         let mut state = HubState::new(store);
         let (tx, turns) = mpsc::unbounded_channel();
-        Arc::get_mut(&mut state).unwrap().runtime_adapters
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .runtime_adapters
             .insert(HarnessKind::Pi, Arc::new(LocalAdapter(tx)));
-        let base = serve(state.clone()).await;
-        Self { state, base, room, turns }
+        let (base, server) = serve_task(state.clone()).await;
+        Self {
+            state,
+            base,
+            room,
+            turns,
+            server,
+        }
+    }
+
+    async fn shutdown(self) -> String {
+        self.server.abort();
+        let _ = self.server.await;
+        self.room
     }
 
     async fn send(&self, from: &str, target: &str, content: &str, parent: Option<&str>) -> DeliveryRecord {
@@ -378,6 +405,114 @@ async fn t16_resumed_coordinator_can_start_another_review_on_the_same_root() {
 }
 
 impl RoomTest {
+    async fn review_turn(
+        &mut self,
+        enabled: bool,
+    ) -> (DeliveryRecord, DeliveryRecord, oneshot::Sender<String>) {
+        if enabled {
+            set_enabled(&self.base, &self.room, true).await;
+        }
+        for peer in ["alpha", "beta"] {
+            self.state
+                .store
+                .upsert_session(
+                    &serde_json::from_value(serde_json::json!({
+                        "peer_id":peer, "session_id":format!("session-{peer}"),
+                        "updated_at":flock_core::now_unix_secs()
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let root = self.send("human", "alpha", "check", None).await;
+        let tx = self.start(&root).await;
+        let ask = self
+            .review_tool("alpha", "beta", &root.message_id, "review", "handoff")
+            .await;
+        self.finish(&root, tx, "").await;
+        let turn = self.start(&ask).await;
+        (root, ask, turn)
+    }
+
+    async fn review_tool(
+        &self,
+        from: &str,
+        to: &str,
+        parent: &str,
+        text: &str,
+        purpose: &str,
+    ) -> DeliveryRecord {
+        let response = self
+            .post_review(from, to, parent, text, purpose, None)
+            .await;
+        let status = response.status();
+        let saved: Value = response.json().await.unwrap();
+        assert!(status.is_success(), "{status} {saved}");
+        assert_eq!(saved["deliveries"].as_array().unwrap().len(), 1, "{saved}");
+        serde_json::from_value(saved["deliveries"][0].clone()).unwrap()
+    }
+
+    async fn post_review(
+        &self,
+        from: &str,
+        to: &str,
+        parent: &str,
+        text: &str,
+        purpose: &str,
+        attachment: Option<&str>,
+    ) -> reqwest::Response {
+        let url = format!("{}/rooms/{}/messages", self.base, self.room);
+        let body = serde_json::json!({
+            "from_peer":from, "from_session":format!("session-{from}"), "reply_to":parent,
+            "attachments":attachment.map(|text| serde_json::json!([{"name":"review.txt", "text":text}])),
+            "purpose":purpose, "content":text, "targets":[{"peer_id":to,
+                "session_strategy":{"kind":"existing","session_id":format!("session-{to}")}}]
+        });
+        Client::new().post(&url).json(&body).send().await.unwrap()
+    }
+
+    async fn complete_review(&mut self, root: &DeliveryRecord, resumed: &DeliveryRecord) {
+        assert_eq!(resumed.target_peer, "alpha");
+        assert_eq!(resumed.target_session.as_deref(), Some("session-alpha"));
+        run_queue_tick(&self.state).await.unwrap();
+        let current = self.state.store.get_delivery(&resumed.id).unwrap().unwrap();
+        assert_ne!(current.status, DeliveryStatus::Cancelled, "{current:?}");
+        let tx = self.start(resumed).await;
+        self.finish(resumed, tx, "final for human").await;
+        let msg = self.messages().pop().unwrap();
+        assert_eq!(msg.reply_to.as_ref(), Some(&root.message_id));
+        assert_eq!(self.deliveries(&msg)[0].target_peer, "human");
+        assert!(
+            self.state
+                .store
+                .list_pending_deliveries()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    async fn start_mixed(
+        &mut self,
+        result: &ChatMessage,
+    ) -> std::collections::HashMap<String, oneshot::Sender<String>> {
+        let mut turns = std::collections::HashMap::new();
+        timeout(Duration::from_secs(5), async {
+            while turns.len() < 2 {
+                run_queue_tick(&self.state).await.unwrap();
+                tokio::select! {
+                    Some((req, tx)) = self.turns.recv() => {
+                        assert_eq!(req.messages[0].id, result.id);
+                        assert!(turns.insert(req.peer.id, tx).is_none());
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        turns
+    }
+
     async fn stop(&self, root: &DeliveryRecord) {
         let url = format!("{}/requests/{}/stop", self.base, root.message_id);
         let result: Value = Client::new().post(url).send().await.unwrap()
@@ -393,6 +528,414 @@ impl RoomTest {
         assert!(!notice.content.contains('@'));
         assert!(self.deliveries(notice).is_empty());
         assert!(self.deliveries(&messages[messages.len() - 2]).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn t17_review_return_with_explicit_tool_and_native_mention_in_both_orders() {
+    for native_first in [true, false] {
+        let mut hub = RoomTest::new().await;
+        let (root, ask, tx) = hub.review_turn(true).await;
+        hub.state
+            .store
+            .upsert_session(
+                &serde_json::from_value(serde_json::json!({
+                    "peer_id":"alpha", "session_id":"newer-unrelated-window",
+                    "updated_at":flock_core::now_unix_secs() + 10
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let text = "@alpha verified";
+        let saved = if native_first {
+            hub.finish(&ask, tx, text).await;
+            let reply = hub.messages().pop().unwrap();
+            assert_eq!(
+                hub.deliveries(&reply)[0].session_strategy,
+                SessionStrategy::Existing {
+                    session_id: "session-alpha".into(),
+                    fallback_to_new: false,
+                }
+            );
+            hub.review_tool("beta", "alpha", &ask.message_id, text, "final")
+                .await
+        } else {
+            let d = hub
+                .review_tool("beta", "alpha", &ask.message_id, text, "final")
+                .await;
+            hub.finish(&ask, tx, text).await;
+            d
+        };
+        let pending = hub.state.store.list_pending_deliveries().unwrap();
+        assert_eq!(pending.len(), 1, "native_first={native_first} {pending:?}");
+        assert_eq!(pending[0].id, saved.id);
+        assert_eq!(
+            hub.messages().iter().filter(|m| m.content == text).count(),
+            1
+        );
+        assert!(!hub.messages().iter().any(|m| m.from_peer == "system"));
+        hub.complete_review(&root, &pending[0]).await;
+    }
+}
+
+#[tokio::test]
+async fn t17_review_return_does_not_restart_already_finished_coordinator() {
+    let mut hub = RoomTest::new().await;
+    let (root, ask, tx) = hub.review_turn(true).await;
+    let text = "@alpha verified";
+    let saved = hub
+        .review_tool("beta", "alpha", &ask.message_id, text, "final")
+        .await;
+    // The tool has already resumed the original coordinator and it has
+    // finished before the reviewer's CLI exits. No in-flight budget guard
+    // can hide a second launch when its transcript arrives.
+    let resumed = hub.start(&saved).await;
+    hub.finish(&saved, resumed, "done").await;
+    let answer = hub.messages().pop().unwrap();
+    assert_eq!(answer.reply_to.as_ref(), Some(&root.message_id));
+    assert_eq!(hub.deliveries(&answer)[0].target_peer, "human");
+    hub.finish(&ask, tx, text).await;
+    let pending = hub.state.store.list_pending_deliveries().unwrap();
+    assert!(pending.is_empty(), "{pending:?}");
+    assert_eq!(
+        hub.messages().iter().filter(|m| m.content == text).count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn t17_review_return_preserves_other_new_mentions() {
+    for completed in [false, true] {
+        let mut hub = RoomTest::new().await;
+        let (_, ask, tx) = hub.review_turn(true).await;
+        let text = "@alpha verified, @gamma please check";
+        let saved = hub
+            .review_tool("beta", "alpha", &ask.message_id, text, "final")
+            .await;
+        if completed {
+            let resumed = hub.start(&saved).await;
+            hub.finish(&saved, resumed, "done").await;
+        }
+        hub.finish(&ask, tx, text).await;
+        let pending = hub.state.store.list_pending_deliveries().unwrap();
+        assert_eq!(pending.len(), if completed { 1 } else { 2 }, "{pending:?}");
+        assert_eq!(pending.iter().any(|d| d.id == saved.id), !completed);
+        assert_eq!(
+            pending.iter().filter(|d| d.target_peer == "gamma").count(),
+            1
+        );
+        assert!(!hub.messages().iter().any(|m| m.from_peer == "system"));
+    }
+}
+
+#[tokio::test]
+async fn t17_review_return_native_first_with_another_mention() {
+    let mut hub = RoomTest::new().await;
+    let (root, ask, tx) = hub.review_turn(true).await;
+    let text = "@gamma please check, @alpha verified";
+    hub.finish(&ask, tx, text).await;
+    let result = hub.messages().pop().unwrap();
+    let rows = hub.deliveries(&result);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let alpha = rows.iter().find(|d| d.target_peer == "alpha").unwrap();
+    let gamma = rows.iter().find(|d| d.target_peer == "gamma").unwrap();
+    let saved = hub
+        .review_tool("beta", "alpha", &ask.message_id, text, "final")
+        .await;
+    assert_eq!(saved.id, alpha.id);
+    assert_eq!(
+        hub.messages().iter().filter(|m| m.content == text).count(),
+        1
+    );
+    assert_eq!(hub.state.store.list_pending_deliveries().unwrap().len(), 2);
+    let mut dispatches = hub.start_mixed(&result).await;
+    hub.finish(alpha, dispatches.remove("alpha").unwrap(), "for the human")
+        .await;
+    let answer = hub.messages().pop().unwrap();
+    assert_eq!(answer.reply_to.as_ref(), Some(&root.message_id));
+    assert_eq!(hub.deliveries(&answer)[0].target_peer, "human");
+    hub.finish(
+        gamma,
+        dispatches.remove("gamma").unwrap(),
+        "for the reviewer",
+    )
+    .await;
+    let detail = hub.messages().pop().unwrap();
+    assert_eq!(detail.reply_to.as_ref(), Some(&result.id));
+    let back = hub.deliveries(&detail).pop().unwrap();
+    assert_eq!(back.target_peer, "beta");
+    assert_eq!(back.target_session.as_deref(), Some("session-beta"));
+    hub.stop(&root).await;
+    assert_eq!(
+        hub.state
+            .store
+            .get_delivery(&back.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        DeliveryStatus::Cancelled
+    );
+    assert!(
+        hub.state
+            .store
+            .list_pending_deliveries()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn t17_review_return_mixed_resumes_a_new_turn_for_later_mentions() {
+    let mut hub = RoomTest::new().await;
+    let (root, ask, tx) = hub.review_turn(true).await;
+    hub.finish(&ask, tx, "@alpha verified, @gamma please check")
+        .await;
+    let result = hub.messages().pop().unwrap();
+    let rows = hub.deliveries(&result);
+    let alpha = rows.iter().find(|d| d.target_peer == "alpha").unwrap();
+    let gamma = rows.iter().find(|d| d.target_peer == "gamma").unwrap();
+    let mut turns = hub.start_mixed(&result).await;
+    hub.finish(
+        alpha,
+        turns.remove("alpha").unwrap(),
+        "@beta one more check",
+    )
+    .await;
+    let next = hub.messages().pop().unwrap();
+    assert_eq!(next.reply_to.as_ref(), Some(&root.message_id));
+    let work = hub.deliveries(&next);
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].target_peer, "beta");
+    assert_ne!(work[0].id, ask.id);
+    hub.finish(gamma, turns.remove("gamma").unwrap(), "").await;
+    hub.stop(&root).await;
+    assert!(
+        hub.state
+            .store
+            .list_pending_deliveries()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn t17_review_return_mixed_and_standalone_cannot_both_be_confirmed() {
+    for confirm_mixed in [true, false] {
+        let mut hub = RoomTest::new().await;
+        let (_, ask, tx) = hub.review_turn(true).await;
+        let mixed = "@alpha verified, @gamma please check";
+        let distinct = "other conclusion";
+        hub.finish(&ask, tx, mixed).await;
+        let (first, other) = if confirm_mixed {
+            (mixed, distinct)
+        } else {
+            (distinct, mixed)
+        };
+        let accepted = hub
+            .review_tool("beta", "alpha", &ask.message_id, first, "final")
+            .await;
+        let before = hub.messages();
+        let pending = hub.state.store.list_pending_deliveries().unwrap();
+        let rejected = hub
+            .post_review("beta", "alpha", &ask.message_id, other, "final", None)
+            .await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let replay = hub
+            .review_tool("beta", "alpha", &ask.message_id, first, "final")
+            .await;
+        assert_eq!(replay.id, accepted.id);
+        assert_eq!(hub.messages(), before);
+        assert_eq!(hub.state.store.list_pending_deliveries().unwrap(), pending);
+    }
+}
+
+#[tokio::test]
+async fn t17_review_return_keeps_single_target_attachment_in_both_orders() {
+    for native_first in [false, true] {
+        let mut hub = RoomTest::new().await;
+        let (root, ask, tx) = hub.review_turn(true).await;
+        let text = "@alpha verified";
+        let send = || {
+            hub.post_review(
+                "beta",
+                "alpha",
+                &ask.message_id,
+                text,
+                "final",
+                Some("proof"),
+            )
+        };
+        let response = if native_first {
+            hub.finish(&ask, tx, text).await;
+            send().await
+        } else {
+            let response = send().await;
+            hub.finish(&ask, tx, text).await;
+            response
+        };
+        let saved: Value = response.error_for_status().unwrap().json().await.unwrap();
+        let retry: Value = send()
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved["message_id"], retry["message_id"]);
+        let messages = hub.messages();
+        let rows: Vec<_> = messages.iter().filter(|m| m.content == text).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].attachments.len(), 1);
+        assert_eq!(rows[0].attachments[0].text.as_deref(), Some("proof"));
+        let pending = hub.state.store.list_pending_deliveries().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(saved["deliveries"][0]["id"], pending[0].id);
+        hub.complete_review(&root, &pending[0]).await;
+    }
+}
+
+#[tokio::test]
+async fn t17_review_return_mixed_reopens_without_replaying_or_sharing_late_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = RoomTest::with_store(FlockStore::open(dir.path()).unwrap()).await;
+    let (root, ask, tx) = hub.review_turn(true).await;
+    let text = "@alpha verified, @gamma please check";
+    hub.finish(&ask, tx, text).await;
+    let result = hub.messages().pop().unwrap();
+    let rows = hub.deliveries(&result);
+    assert_eq!(rows.len(), 2);
+    let alpha = rows.iter().find(|d| d.target_peer == "alpha").unwrap();
+    let mut room = hub.shutdown().await;
+    for _ in 0..2 {
+        let store = FlockStore::open(dir.path()).unwrap();
+        store.recover_deliveries_on_boot().unwrap();
+        let hub = RoomTest::launch(store, room).await;
+        let rejected = hub
+            .post_review(
+                "beta",
+                "alpha",
+                &ask.message_id,
+                text,
+                "final",
+                Some("private"),
+            )
+            .await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            hub.state.store.get_message(&result.id).unwrap().unwrap(),
+            result
+        );
+        let saved = hub
+            .review_tool("beta", "alpha", &ask.message_id, text, "final")
+            .await;
+        assert_eq!(saved.id, alpha.id);
+        assert_eq!(hub.state.store.list_pending_deliveries().unwrap().len(), 2);
+        assert_eq!(
+            hub.state
+                .store
+                .continuation_parent(&hub.room, &result.id, "alpha", Some("session-alpha"),)
+                .unwrap()
+                .as_deref(),
+            Some(root.message_id.as_str())
+        );
+        for (peer, sid) in [("alpha", "other-window"), ("gamma", "session-gamma")] {
+            assert_eq!(
+                hub.state
+                    .store
+                    .continuation_parent(&hub.room, &result.id, peer, Some(sid))
+                    .unwrap(),
+                None
+            );
+        }
+        room = hub.shutdown().await;
+    }
+    let hub = RoomTest::launch(FlockStore::open(dir.path()).unwrap(), room).await;
+    hub.stop(&root).await;
+    hub.shutdown().await;
+    let store = FlockStore::open(dir.path()).unwrap();
+    store.recover_deliveries_on_boot().unwrap();
+    assert!(store.list_pending_deliveries().unwrap().is_empty());
+    for row in rows {
+        assert_eq!(
+            store.get_delivery(&row.id).unwrap().unwrap().status,
+            DeliveryStatus::Cancelled
+        );
+    }
+}
+
+#[tokio::test]
+async fn t17_review_return_mention_still_checks_stop_and_budget() {
+    for stop in [false, true] {
+        let mut hub = RoomTest::new().await;
+        let (root, ask, tx) = hub.review_turn(true).await;
+        if stop {
+            hub.stop(&root).await;
+        } else {
+            let mut alpha = hub.state.store.get_peer("alpha").unwrap().unwrap();
+            alpha.permissions.max_autonomous_hops = 0;
+            hub.state.store.upsert_peer(&alpha).unwrap();
+        }
+        hub.finish(&ask, tx, "@alpha verified").await;
+        hub.assert_blocked(if stop { "stopped" } else { "budget" });
+        assert!(
+            hub.state
+                .store
+                .list_pending_deliveries()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn t17_review_return_for_explicit_request_with_automatic_mentions_off() {
+    let mut hub = RoomTest::new().await;
+    let (root, ask, tx) = hub.review_turn(false).await;
+    hub.finish(&ask, tx, "verified, @gamma").await;
+    let pending = hub.state.store.list_pending_deliveries().unwrap();
+    assert_eq!(pending.len(), 1);
+    hub.complete_review(&root, &pending[0]).await;
+}
+
+#[tokio::test]
+async fn t17_review_return_remains_local_and_stoppable_with_automatic_mentions_off() {
+    for stop in [false, true] {
+        let mut hub = RoomTest::new().await;
+        let (root, ask, tx) = hub.review_turn(false).await;
+        hub.finish(&ask, tx, "review result").await;
+        let back = hub
+            .state
+            .store
+            .list_pending_deliveries()
+            .unwrap()
+            .pop()
+            .unwrap();
+        if stop {
+            hub.stop(&root).await;
+        } else {
+            let mut peer = hub.state.store.get_peer("alpha").unwrap().unwrap();
+            peer.endpoint = PeerEndpoint::CloudPull {
+                node_id: None,
+                token_id: None,
+            };
+            hub.state.store.upsert_peer(&peer).unwrap();
+            hub.state
+                .store
+                .set_room_cloud_opt_in_peers(&hub.room, &["alpha".into()])
+                .unwrap();
+            assert!(
+                hub.state
+                    .store
+                    .claim_cloud_inbox_deliveries("alpha", 10, 60_000, flock_core::now_unix_ms(),)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        run_queue_tick(&hub.state).await.unwrap();
+        let row = hub.state.store.get_delivery(&back.id).unwrap().unwrap();
+        assert_eq!(row.status, DeliveryStatus::Cancelled, "{row:?}");
+        assert_eq!(row.attempts, 0);
+        assert!(hub.turns.try_recv().is_err());
     }
 }
 
