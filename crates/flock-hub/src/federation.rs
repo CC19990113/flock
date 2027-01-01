@@ -6915,6 +6915,14 @@ async fn handle_inbound_dispatch(
         } else {
             None
         };
+        // An explicit checkout is a dispatch constraint. Erasing it here could
+        // resume an unrelated parent session or start work in a scratch folder.
+        if explicit_cwd.is_some() && mapped.is_none() {
+            return Err(FlockError::InvalidRequest(format!(
+                "no unambiguous local workspace for explicit New on '{}'",
+                target_peer.id
+            )));
+        }
         if let SessionStrategy::New { cwd, .. } = &mut strategy {
             *cwd = mapped.clone();
         }
@@ -11631,6 +11639,8 @@ mod tests {
             } else {
                 json!({"kind":"new", "cwd":foreign})
             };
+            let before = state.store.list_rooms().unwrap().len();
+            let deliveries = state.store.list_deliveries(None, 10).unwrap().len();
             let value = handle_federation_rpc(
                 &state,
                 true,
@@ -11647,8 +11657,15 @@ mod tests {
                     "origin_workspace": foreign, "session_strategy": strategy,
                 }),
             )
-            .await
-            .unwrap();
+            .await;
+            if expected.is_none() {
+                assert!(matches!(value, Err(FlockError::InvalidRequest(reason))
+                    if reason.contains("workspace")));
+                assert_eq!(state.store.list_rooms().unwrap().len(), before);
+                assert_eq!(state.store.list_deliveries(None, 10).unwrap().len(), deliveries);
+                continue;
+            }
+            let value = value.unwrap();
             let room_id = value["remote_room_id"].as_str().unwrap();
             let stored = state.store.get_room(room_id).unwrap().unwrap();
             assert_eq!(stored.default_cwd.as_deref(), expected);

@@ -770,6 +770,35 @@ async fn malformed_or_excessive_snapshots_fail_before_room_creation_and_legacy_s
 }
 
 #[tokio::test]
+async fn explicit_unmapped_checkout_rejects_before_publication_and_allows_corrected_retry() {
+    let state = hub();
+    let mut req = request("origin", "live", "delivery");
+    req["initial_history"] = json!(history());
+    req["session_strategy"] = json!({"kind":"new", "cwd":"/another-host/unmapped-project"});
+    req["workspace_git_remote"] = json!("https://example.invalid/another/project.git");
+    let result = dispatch(&state, "origin", req.clone()).await;
+    assert!(
+        matches!(&result, Err(flock_core::FlockError::InvalidRequest(reason)) if reason.contains("workspace")),
+        "{result:?}"
+    );
+    assert!(state.store.list_rooms().unwrap().is_empty());
+    assert!(state.store.list_deliveries(None, 10).unwrap().is_empty());
+
+    let checkout = tempfile::tempdir().unwrap();
+    req["session_strategy"]["cwd"] = json!(checkout.path());
+    req["workspace_git_remote"] = Value::Null;
+    let first = dispatch(&state, "origin", req.clone()).await.unwrap();
+    assert_eq!(
+        first["deliveries"][0]["session_strategy"]["cwd"],
+        json!(checkout.path())
+    );
+    let replay = dispatch(&state, "origin", req).await.unwrap();
+    assert_eq!(first["remote_message_id"], replay["remote_message_id"]);
+    assert_eq!(state.store.list_rooms().unwrap().len(), 1);
+    assert_eq!(state.store.list_deliveries(None, 10).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn missing_channel_and_boundary_capabilities_fail_closed_before_queueing() {
     let state = hub();
     for (field, value, capability) in [
