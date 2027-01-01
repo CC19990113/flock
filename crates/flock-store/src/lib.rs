@@ -7,6 +7,7 @@ pub mod github;
 mod goals;
 mod projection;
 mod room_approvals;
+mod room_summary;
 mod schedules;
 mod webhooks;
 mod worktrees;
@@ -15,6 +16,7 @@ pub use command_log::*;
 pub use diagnostics::*;
 pub use diagnostic_sink::*;
 pub use projection::ProjectionLockLease;
+pub use room_summary::RoomSummaryDraft;
 pub use webhooks::WEBHOOKS_SCHEMA_VERSION;
 
 use flock_core::{
@@ -29,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json";
+const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json, summary_json, summary_rev";
 const MESSAGE_COLUMNS: &str = "id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at, token_usage_json";
 const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason, model";
@@ -200,7 +202,9 @@ impl FlockStore {
                 members_json TEXT NOT NULL DEFAULT '[]',
                 default_cwd TEXT,
                 worktree_id TEXT,
-                peer_models_json TEXT NOT NULL DEFAULT '{}'
+                peer_models_json TEXT NOT NULL DEFAULT '{}',
+                summary_json TEXT,
+                summary_rev INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -495,6 +499,8 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "rooms", "members_json", "TEXT NOT NULL DEFAULT '[]'")?;
         Self::ensure_column_exists(&conn, "rooms", "default_cwd", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "worktree_id", "TEXT")?;
+        Self::ensure_column_exists(&conn, "rooms", "summary_json", "TEXT")?;
+        Self::ensure_column_exists(&conn, "rooms", "summary_rev", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column_exists(
             &conn,
             "rooms",
@@ -1339,6 +1345,8 @@ impl FlockStore {
             members: Vec::new(),
             default_cwd: None,
             worktree_id: None,
+            summary: None,
+            summary_rev: 0,
             peer_sessions: std::collections::HashMap::new(),
             peer_models: std::collections::HashMap::new(),
         })
@@ -1397,6 +1405,8 @@ impl FlockStore {
             members,
             default_cwd,
             worktree_id,
+            summary: None,
+            summary_rev: 0,
             peer_sessions: std::collections::HashMap::new(),
             peer_models: std::collections::HashMap::new(),
         })
@@ -3387,6 +3397,18 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         worktree_id: row.get(9)?,
         peer_sessions: std::collections::HashMap::new(),
         peer_models,
+        summary: row
+            .get::<_, Option<String>>(11)?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    11,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?,
+        summary_rev: row.get(12)?,
     })
 }
 

@@ -2340,6 +2340,8 @@ mod tests {
             created_at: now,
             updated_at: now,
             goal_id: Some(goal_id.to_string()),
+            summary: None,
+            summary_rev: 0,
             cloud_opt_in_peers: Vec::new(),
             members: Vec::new(),
             default_cwd: None,

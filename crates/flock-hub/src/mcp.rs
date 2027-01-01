@@ -207,19 +207,17 @@ fn caller_peer_from_ctx(state: &HubState, ctx: &RequestContext<RoleServer>) -> O
         if hdr_values.next().is_some() {
             return None;
         }
-        if let Ok(raw) = first.to_str() {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                if trimmed.trim_start_matches('@').is_empty()
-                    || trimmed
-                        .bytes()
-                        .any(|b| b == b',' || b.is_ascii_whitespace())
-                {
-                    return None;
-                }
-                return Some(resolve_peer_token(state, trimmed));
-            }
+        let raw = first.to_str().ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.trim_start_matches('@').is_empty()
+            || trimmed
+                .bytes()
+                .any(|b| b == b',' || b.is_ascii_whitespace())
+        {
+            return None;
         }
+        return Some(resolve_peer_token(state, trimmed));
     }
     if let Some(query) = parts.uri.query() {
         for pair in query.split('&') {
@@ -394,6 +392,11 @@ fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
         flock_core::FlockError::NotFound(msg) => {
             ErrorData::invalid_params(msg, Some(json!({ "code": "not_found" })))
         }
+        flock_core::FlockError::Conflict(msg) => ErrorData::new(
+            ErrorCode(-32010),
+            format!("conflict: {msg}"),
+            Some(json!({ "code": "conflict", "http_status": 409 })),
+        ),
         flock_core::FlockError::ModuleRequired {
             module,
             message,
@@ -1082,6 +1085,22 @@ pub struct RoomHistoryParams {
     /// Maximum number of recent messages to return (default 50).
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomSummaryOperation {
+    Get,
+    Set,
+    Clear,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RoomSummaryParams {
+    pub operation: RoomSummaryOperation,
+    pub room_id: String,
+    #[serde(flatten)]
+    pub fields: crate::routes::RoomSummaryRequest,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2342,6 +2361,44 @@ impl FlockMcpServer {
     }
 
     #[tool(
+        description = "Get, set or clear a room summary. Returns the Room with summary and summary_rev. Set requires content. Writes require a room member or human and accept base_rev for conflict detection."
+    )]
+    pub async fn flock_room_summary(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<RoomSummaryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let role = auth_role_from_ctx(&ctx);
+        let room = match params.operation {
+            RoomSummaryOperation::Get => {
+                if role == AuthRole::Federation {
+                    return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                        "federation credentials cannot access local room summaries".into(),
+                    )));
+                }
+                crate::routes::lookup_room(&self.state, &params.room_id)
+            }
+            RoomSummaryOperation::Set | RoomSummaryOperation::Clear => {
+                let peer = if role == AuthRole::Admin {
+                    caller_peer_from_ctx(&self.state, &ctx).or_else(|| Some("human".to_owned()))
+                } else {
+                    caller_peer_from_ctx(&self.state, &ctx)
+                };
+                crate::routes::write_room_summary(
+                    &self.state,
+                    &params.room_id,
+                    role,
+                    peer.as_deref(),
+                    params.fields,
+                    params.operation == RoomSummaryOperation::Clear,
+                )
+            }
+        }
+        .map_err(map_flock_err)?;
+        json_result(json!(room))
+    }
+
+    #[tool(
         description = "Report current session run state (idle, busy, waiting_approval, offline) to Flock."
     )]
     pub async fn flock_report_status(
@@ -3453,7 +3510,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
     })
 }
 
-const MCP_INSTRUCTIONS: &str = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context', workspace='<full path or configured Vault partition>'). Search published local rules with flock_memory(action='index', mode='vault', query='...', workspace='<path or partition>'). Use mode='combined' with an exact absolute workspace for separate history evidence. Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools.";
+const MCP_INSTRUCTIONS: &str = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_room_summary, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context', workspace='<full path or configured Vault partition>'). Search published local rules with flock_memory(action='index', mode='vault', query='...', workspace='<path or partition>'). Use mode='combined' with an exact absolute workspace for separate history evidence. Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools.";
 
 #[tool_handler]
 impl rmcp::ServerHandler for FlockMcpServer {

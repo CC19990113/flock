@@ -494,6 +494,9 @@ fn merge_ws_and_http_fallback_error(ws_err: FlockError, http_err: FlockError) ->
         FlockError::NotFound(msg) => {
             FlockError::NotFound(format!("{msg} (WS RPC failed: {ws_err})"))
         }
+        FlockError::Conflict(msg) => {
+            FlockError::Conflict(format!("{msg} (WS RPC failed: {ws_err})"))
+        }
         FlockError::InvalidRequest(msg) => {
             FlockError::InvalidRequest(format!("{msg} (WS RPC failed: {ws_err})"))
         }

@@ -358,6 +358,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
     let cors = auth::build_cors_layer();
 
     let peer_router = Router::new()
+        .route(
+            "/api/v1/rooms/{id}/summary",
+            put(routes::put_room_summary).delete(routes::clear_room_summary),
+        )
         .route("/api/v1/schedules", get(schedules::list_schedules))
         .route("/api/v1/schedules/{id}", get(schedules::get_schedule))
         .route(
@@ -661,6 +665,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms",
             get(routes::list_rooms).post(routes::create_room),
         )
+        .route("/api/v1/rooms/{id}", get(routes::get_room))
         .route("/api/v1/worktrees", get(worktrees::list_worktrees_route))
         .route("/api/v1/worktrees/{id}", get(worktrees::get_worktree_route))
         .route(
