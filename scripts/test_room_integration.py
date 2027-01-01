@@ -59,9 +59,13 @@ REQUIRED = {
     "runtime": ["runtime_create_session_inject_prompt_and_echo_safe_turn_completed"],
     "worker": ["test_dsh_plugin_create_session_rejects_streaming_session_in_another_room"],
     "default-lib": ["t02_confirmed_route_changed_while_waiting_to_publish_is_rejected",
+                    "t11_room_usage_and_purpose_changes_do_not_repeat_the_creation_webhook",
                     "dispatch_maps_foreign_workspace_by_git_remote"],
     "default": ["t07_201_unread_in_order_across_restarts_without_replaying_taken_items",
                 "t05_no_new_permission_does_not_authorize_an_unrelated_adapter_fallback",
+                "t05_unresolved_auto_pull_and_room_ack_require_the_intended_project",
+                "t05_wrong_peer_reader_neither_blocks_resolution_nor_steals_a_live_offer",
+                "t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usage_once",
                 "t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance",
                 "t13_realtime_history_supplement_stop_and_independent_quote",
                 "t19_request_goal_replay_partial_retry_review_and_result_survive_reopen",
@@ -71,6 +75,8 @@ REQUIRED = {
 REQUIRED["bundled-lib"] = REQUIRED["default-lib"]
 REQUIRED["bundled"] = REQUIRED["default"] + [
     "rc04_new_cli_session_routes_before_exit_without_ui",
+    "antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send",
+    "t11_explicit_reply_and_repeated_dsh_completion_publish_once",
     "t11_dsh_opposite_completion_order_keeps_channels_usage_and_notifications_separate",
     "test_dsh_bundled_create_session_rejects_another_rooms_session",
 ]
@@ -127,15 +133,21 @@ def check_results(name, command, text, folder):
                     raise ValueError(f"missing upgrade result for {snapshot} reopen {attempt}")
         return {"reopens": 6}
     if command[0] == "cargo":
-        totals = [tuple(map(int, match)) for match in RESULT.findall(text)]
+        totals = []
+        selected = {command[i + 1] for i, arg in enumerate(command) if arg == "--test"}
+        # Some targets spawn another copy of their test binary. Count the
+        # final harness result once per Cargo target, never the nested one.
+        for section in re.split(r"(?m)^[ \t]*Running (?=(?:tests[\\/]|unittests ))", text)[1:]:
+            target = section.split(" (", 1)[0].replace("\\", "/")
+            results = RESULT.findall(section)
+            if not results:
+                raise ValueError(f"missing test report for {target}")
+            row = tuple(map(int, results[-1]))
+            totals.append(row)
+            if target.startswith("tests/") and row[0]:
+                selected.discard(Path(target).stem)
         if not totals or not any(row[0] for row in totals):
             raise ValueError("no Rust tests passed")
-        selected = {command[i + 1] for i, arg in enumerate(command) if arg == "--test"}
-        for section in re.split(r"(?m)^\s*Running ", text)[1:]:
-            target = section.split(" (", 1)[0].replace("\\", "/")
-            result = RESULT.search(section)
-            if target.startswith("tests/") and result and int(result[1]):
-                selected.discard(Path(target).stem)
         if selected:
             raise ValueError(f"missing test results or zero passed: {sorted(selected)}")
         for case in REQUIRED.get(name, []):
@@ -143,7 +155,8 @@ def check_results(name, command, text, folder):
                 raise ValueError(f"missing passing test {case}")
         if name == "demo":
             check_demo(text, folder)
-        return dict(zip(("passed", "failed", "ignored"), map(sum, zip(*totals))))
+        counts = dict(zip(("passed", "failed", "ignored"), map(sum, zip(*totals))))
+        return {**counts, "targets": len(totals)}
     if name == "vitest":
         for file in UI_FILES:
             if not re.search(re.escape(file) + r" \([1-9]\d* tests?", text):
