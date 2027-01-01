@@ -7,6 +7,7 @@
 //! concurrency, Auto-Dream consolidation, startup context building, and
 //! SessionGraph SQLite maintenance routes.
 
+pub mod refiner;
 pub mod semantic;
 pub mod server;
 pub mod vault;
