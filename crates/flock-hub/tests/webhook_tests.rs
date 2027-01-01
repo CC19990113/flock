@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     body::Bytes,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header::RETRY_AFTER},
     routing::post,
 };
 use flock_core::{
@@ -23,6 +23,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -136,6 +137,74 @@ async fn deliver_to_loopback(addr: SocketAddr, max_retries: u32) -> WebhookDeliv
     let logs = store.list_webhook_delivery_logs(Some(&hook.id), 2).unwrap();
     assert!(logs.as_slice() == std::slice::from_ref(&delivery));
     delivery
+}
+
+async fn deliver_with_retry_responses(
+    responses: [(StatusCode, Option<&'static str>); 3],
+) -> (WebhookDeliveryLog, [Duration; 2]) {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&arrivals);
+    let app = Router::new().route(
+        "/",
+        post(move || {
+            let received = Arc::clone(&received);
+            async move {
+                let mut times = received.lock().await;
+                let (status, retry_after) = responses[times.len()];
+                times.push(Instant::now());
+                let mut headers = HeaderMap::new();
+                if let Some(value) = retry_after {
+                    headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
+                }
+                (status, headers, ())
+            }
+        }),
+    );
+    let task = tokio::spawn(axum::serve(listener, app).into_future());
+    let delivery = deliver_to_loopback(addr, 2).await;
+    task.abort();
+
+    let times = arrivals.lock().await;
+    assert_eq!(times.len(), 3);
+    (delivery, [times[1] - times[0], times[2] - times[1]])
+}
+
+#[tokio::test]
+async fn outbound_webhook_honors_retry_after_on_429_and_503() {
+    let (delivery, delays) = deliver_with_retry_responses([
+        (StatusCode::TOO_MANY_REQUESTS, Some("1")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+        (StatusCode::OK, None),
+    ])
+    .await;
+
+    assert_eq!(delivery.status, WebhookDeliveryStatus::Delivered);
+    assert_eq!(delivery.attempts, 3);
+    assert_eq!(delivery.http_status, Some(200));
+    assert!(delivery.error_summary.is_none());
+    for delay in delays {
+        assert!(delay >= Duration::from_secs(1), "retry after {delay:?}");
+    }
+}
+
+#[tokio::test]
+async fn outbound_webhook_falls_back_to_backoff_and_exhausts_retries() {
+    let (delivery, delays) = deliver_with_retry_responses([
+        (StatusCode::SERVICE_UNAVAILABLE, Some("later")),
+        (StatusCode::REQUEST_TIMEOUT, Some("0")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("1")),
+    ])
+    .await;
+
+    assert_eq!(delivery.status, WebhookDeliveryStatus::Failed);
+    assert_eq!(delivery.attempts, 3);
+    assert_eq!(delivery.http_status, Some(503));
+    assert!(delays[0] >= Duration::from_millis(50));
+    assert!(delays[1] >= Duration::from_millis(100));
 }
 
 #[tokio::test]
@@ -255,29 +324,23 @@ async fn outbound_webhook_signs_retries_logs_and_masks_secret() {
     assert_eq!(test_json["delivery"]["http_status"], json!(200));
     assert_eq!(counter.load(Ordering::SeqCst), 3);
 
-    // Verify HMAC signature, headers, and custom header on the mock receiver.
+    // Retries must preserve the delivery identity and the exact signed bytes.
+    let delivery_id = test_json["delivery"]["id"].as_str().expect("delivery id");
+    assert!(!delivery_id.is_empty());
     let calls = captured.lock().await;
     assert_eq!(calls.len(), 3);
-    let last = &calls[2];
-    assert_eq!(
-        last.headers
-            .get(WEBHOOK_EVENT_HEADER)
-            .and_then(|v| v.to_str().ok()),
-        Some("webhook.test")
-    );
-    assert!(last.headers.get(WEBHOOK_DELIVERY_HEADER).is_some());
-    assert_eq!(
-        last.headers
-            .get("x-flock-demo-label")
-            .and_then(|v| v.to_str().ok()),
-        Some("alpha")
-    );
-    let sig = last
-        .headers
-        .get(WEBHOOK_SIGNATURE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .expect("signature header");
-    assert!(verify_signature_header(&signing_input, &last.body, sig));
+    for call in calls.iter() {
+        let header = |name| call.headers.get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(header(WEBHOOK_EVENT_HEADER), Some("webhook.test"));
+        assert_eq!(header("x-flock-demo-label"), Some("alpha"));
+        assert_eq!(header(WEBHOOK_DELIVERY_HEADER), Some(delivery_id));
+        assert!(call.body == calls[0].body);
+        let envelope: Value = serde_json::from_slice(&call.body).expect("webhook envelope");
+        assert_eq!(envelope["id"].as_str(), Some(delivery_id));
+        let verified = header(WEBHOOK_SIGNATURE_HEADER)
+            .is_some_and(|value| verify_signature_header(&signing_input, &call.body, value));
+        assert!(verified);
+    }
     drop(calls);
 
     // Trigger via broadcast_ui event hook (non-blocking async dispatch).

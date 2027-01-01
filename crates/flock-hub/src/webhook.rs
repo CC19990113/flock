@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
+        header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT},
     },
     response::{IntoResponse, Response},
 };
@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 const HMAC_BLOCK_SIZE: usize = 64;
 const MAX_RETRY_CAP_SECS: u64 = 30;
+const MAX_RETRY_DELAY_MS: u64 = MAX_RETRY_CAP_SECS * 1000;
 const SIGNATURE_PREFIX: &str = "sha256=";
 const INVALID_STORED_CUSTOM_HEADERS: &str = "invalid stored custom header configuration";
 
@@ -352,6 +353,19 @@ fn is_retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || (500..=599).contains(&status)
 }
 
+fn retry_after_ms(status: u16, headers: &HeaderMap) -> Option<u64> {
+    if !matches!(status, 429 | 503) {
+        return None;
+    }
+    let mut values = headers.get_all(RETRY_AFTER).into_iter();
+    let seconds = values.next()?.to_str().ok()?.trim_matches([' ', '\t']);
+    if values.next().is_some() || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis = seconds.parse::<u64>().ok()?.checked_mul(1000)?;
+    Some(millis.min(MAX_RETRY_DELAY_MS))
+}
+
 // ---------------------------------------------------------------------------
 // Outbound HTTP delivery engine
 // ---------------------------------------------------------------------------
@@ -427,7 +441,7 @@ pub async fn deliver_outbound(
             req = req.header(name.clone(), value.clone());
         }
 
-        match req.body(body_bytes.clone()).send().await {
+        let retry_after = match req.body(body_bytes.clone()).send().await {
             Ok(resp) => {
                 let status_code = resp.status().as_u16();
                 last_http_status = Some(status_code);
@@ -440,6 +454,7 @@ pub async fn deliver_outbound(
                 if !is_retryable_status(status_code) {
                     break;
                 }
+                retry_after_ms(status_code, resp.headers())
             }
             Err(err) => {
                 last_http_status = None;
@@ -455,11 +470,12 @@ pub async fn deliver_outbound(
                 } else {
                     "request failed".to_string()
                 });
+                None
             }
-        }
+        };
 
         if attempt_idx < policy.max_retries {
-            let delay_ms = policy.backoff_delay_ms(attempt_idx);
+            let delay_ms = retry_after.unwrap_or_else(|| policy.backoff_delay_ms(attempt_idx));
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     }
@@ -1141,6 +1157,62 @@ pub async fn rotate_inbound_webhook_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_accepts_seconds_and_caps_at_thirty_seconds() {
+        let mut headers = HeaderMap::new();
+        for (value, expected_ms) in [
+            ("0", 0),
+            ("1", 1000),
+            (" \t002\t ", 2000),
+            ("30", 30_000),
+            ("31", 30_000),
+        ] {
+            headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
+            for status in [429, 503] {
+                assert_eq!(retry_after_ms(status, &headers), Some(expected_ms));
+            }
+        }
+    }
+
+    #[test]
+    fn retry_after_ignores_other_statuses_and_missing_or_repeated_headers() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_after_ms(429, &headers), None);
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        for status in [408, 500, 502, 504] {
+            assert_eq!(retry_after_ms(status, &headers), None);
+        }
+        headers.append(RETRY_AFTER, HeaderValue::from_static("2"));
+        for status in [429, 503] {
+            assert_eq!(retry_after_ms(status, &headers), None);
+        }
+    }
+
+    #[test]
+    fn retry_after_rejects_invalid_seconds_and_overflow() {
+        let mut headers = HeaderMap::new();
+        for value in [
+            "",
+            "  ",
+            "-1",
+            "+1",
+            "1.5",
+            "1 2",
+            "1, 2",
+            "later",
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "18446744073709551616", // seconds overflow
+            "18446744073709552",    // milliseconds overflow
+        ] {
+            headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
+            for status in [429, 503] {
+                assert_eq!(retry_after_ms(status, &headers), None, "input {value:?}");
+            }
+        }
+        headers.insert(RETRY_AFTER, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(retry_after_ms(503, &headers), None);
+    }
 
     #[tokio::test]
     async fn inbound_goal_uses_configured_workspace_and_waits_for_approval() {
