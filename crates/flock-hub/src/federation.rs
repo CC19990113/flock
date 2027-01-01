@@ -4347,7 +4347,7 @@ impl FederationManager {
             let ev = FederationPushEvent::StreamDelta {
                 origin_room_id: link.remote_room_id.clone(),
                 remote_peer_id: delta.peer_id.clone(),
-                delta: delta.clone(),
+                delta: outbound_stream_delta(state, &link, delta),
             };
             let _ = self
                 .push_event_to_node(state, &link.remote_hub_id, None, None, ev)
@@ -6632,6 +6632,22 @@ fn link_ack(state: &HubState, hub: &str, msg: &ChatMessage, response: &Value) ->
 }
 
 // New senders translate before sending. Older senders may still use their own IDs.
+fn outbound_stream_delta(
+    state: &HubState, link: &FederationRoomLink, delta: &flock_core::StreamDeltaPayload,
+) -> flock_core::StreamDeltaPayload {
+    let mut translated = delta.clone();
+    if let Some(id) = delta.message_id.as_deref()
+        && let Ok(Some(remote_id)) = state.store.federation_remote_message_id(
+            &link.remote_hub_id, id, &link.local_room_id,
+        )
+    {
+        // The dispatch receiver persists this mapping before the adapter starts,
+        // so the very first frame uses the origin ID even before its ACK returns.
+        translated.message_id = Some(remote_id);
+    }
+    translated
+}
+
 fn inbound_parent(
     state: &HubState,
     hub: &str,
@@ -6728,6 +6744,48 @@ async fn handle_inbound_dispatch(
         find_caller_room_by_remote(state, &hub_key, &origin_node_id, &req.origin_room_id, caller)
     };
 
+    let from_peer_label = resolve_sender_display_for_remote_origin(
+        state,
+        &origin_node_id,
+        &req.origin_peer_id,
+        caller.verified_node_id,
+        caller.token_id,
+    )
+    .await;
+
+    // An authenticated inbound agent may reuse its mapped room, but cannot expand it.
+    // Check before room links, workspace, attachments or messages can be changed.
+    if !req.origin_peer_id.eq_ignore_ascii_case("human")
+        && let Some(id) = existing_room_id.as_deref()
+        && let Some(room) = state.store.get_room(id)?
+    {
+        let members = room
+            .members
+            .iter()
+            .map(|member| {
+                state.store.resolve_peer(member).map(|peer| {
+                    peer.map(|peer| peer.id).unwrap_or_else(|| member.clone())
+                })
+            })
+            .collect::<Result<HashSet<String>>>()?;
+        let from_peer = state
+            .store
+            .resolve_peer(&from_peer_label)?
+            .map(|peer| peer.id)
+            .unwrap_or_else(|| from_peer_label.clone());
+        if !members.contains(&from_peer) {
+            return Err(FlockError::PermissionDenied(format!(
+                "peer '{from_peer}' is not a member of this room"
+            )));
+        }
+        if !members.contains(&target_peer.id) {
+            return Err(FlockError::PermissionDenied(format!(
+                "target peer '{}' is not a member of this room; ask the user to add it first",
+                target_peer.id
+            )));
+        }
+    }
+
     if existing_room_id.is_none()
         && matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. })
         && caller_cloud_peer.is_none()
@@ -6813,15 +6871,6 @@ async fn handle_inbound_dispatch(
             Vec::new(),
         ));
     }
-
-    let from_peer_label = resolve_sender_display_for_remote_origin(
-        state,
-        &origin_node_id,
-        &req.origin_peer_id,
-        caller.verified_node_id,
-        caller.token_id,
-    )
-    .await;
 
     let mut strategy = req.session_strategy;
     if matches!(target_peer.endpoint, PeerEndpoint::Local) {
@@ -8236,6 +8285,46 @@ mod push_tests {
             assert_eq!(matches!(ui.try_recv(), Ok(WsUiEvent::StreamDelta(_))), expected);
         }
     }
+
+    #[tokio::test]
+    async fn stream_ids_are_stable_before_ack_and_translate_legacy_frames() {
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let room = state.store.ensure_room(None, None).unwrap();
+        let link = FederationRoomLink {
+            local_room_id: room.id.clone(), remote_hub_id: "hub".into(), remote_room_id: "remote-room".into(),
+            remote_peer_id: "worker".into(), local_peer_id: "local".into(),
+            origin_token_id: None, verified_node_id: Some("node".into()), updated_at: now_unix_ms(),
+        };
+        state.store.upsert_federation_room_link(&link).unwrap();
+        for id in ["local-1", "local-2"] {
+            state.store.insert_message(&ChatMessage {
+                id: id.into(), room_id: room.id.clone(), from_peer: "human".into(), from_session: None,
+                content: "Work".into(), reply_to: None, hop_count: 0, attachments: vec![], created_at: 1, token_usage: None,
+            }).unwrap();
+            state.store.link_federation_message("hub", &format!("remote-{id}"), id, &room.id).unwrap();
+        }
+        let mut events = state.ui_tx.subscribe();
+        for id in ["local-1", "local-2"] {
+            let delta: flock_core::StreamDeltaPayload = serde_json::from_value(json!({
+                "peer_id": "worker", "session_id": "same-session", "room_id": room.id,
+                "message_id": id, "delta": "Progress",
+            })).unwrap();
+            // This needs only the receive-side mapping, never a dispatch ACK.
+            assert_eq!(outbound_stream_delta(&state, &link, &delta).message_id, Some(format!("remote-{id}")));
+            for incoming in [id.to_string(), format!("remote-{id}")] {
+                let mut delta = delta.clone(); delta.message_id = Some(incoming);
+                receive_push(&state, Some("hub"), Some("node"), None, FederationPushEvent::StreamDelta {
+                    origin_room_id: room.id.clone(), remote_peer_id: "worker".into(), delta,
+                }).await.unwrap();
+                assert!(matches!(events.try_recv(), Ok(WsUiEvent::StreamDelta(mapped)) if mapped.message_id.as_deref() == Some(id) && mapped.room_id.as_deref() == Some(&room.id)));
+            }
+        }
+        let unknown = serde_json::from_value(json!({"peer_id":"worker", "session_id":"same-session", "message_id":"unknown-before-ack", "delta":"early"})).unwrap();
+        receive_push(&state, Some("hub"), Some("node"), None, FederationPushEvent::StreamDelta {
+            origin_room_id: room.id.clone(), remote_peer_id: "worker".into(), delta: unknown,
+        }).await.unwrap();
+        assert!(events.try_recv().is_err());
+    }
 }
 
 fn source_owns_room(
@@ -8635,6 +8724,17 @@ async fn receive_push(
                 Some(&remote_peer_id),
             )
             .await;
+            if let Some(id) = delta.message_id.as_deref() {
+                let hub_key = hub_opt.as_ref().map(|hub| hub.id.as_str())
+                    .or(source_hub_id).or(source_node_id);
+                let Some(hub_key) = hub_key else { return Ok(None); };
+                let Some(local_id) = inbound_parent(state, hub_key, &origin_room_id, Some(id))? else {
+                    // Legacy first frames may precede the dispatch ACK. Dropping an
+                    // uncorrelated frame prevents creating a second, unfinishable card.
+                    return Ok(None);
+                };
+                delta.message_id = Some(local_id);
+            }
             delta.room_id = Some(origin_room_id);
             delta.peer_id = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
             state.broadcast_ui(WsUiEvent::StreamDelta(delta));
@@ -11376,6 +11476,39 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(100, 80, 1, 5)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn inbound_dispatch_cannot_expand_an_existing_room() {
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let caller = || FederationCallerContext { verified_node_id: Some("member-origin"), ..Default::default() };
+        let request = |target: &str| json!({
+            "origin_node_id": "member-origin", "origin_room_id": "origin-room",
+            "origin_peer_id": "reviewer", "target_peer_id": target,
+            "content": "Discuss", "session_strategy": { "kind": "auto" },
+        });
+        let first = handle_federation_rpc(&state, true, caller(), "dispatch_message", request("chatgpt")).await.unwrap();
+        let room_id = first["remote_room_id"].as_str().unwrap();
+        let before = state.store.get_room(room_id).unwrap().unwrap();
+        let messages = state.store.list_room_messages(room_id, 20).unwrap();
+        let links = state.store.find_room_links_by_local(room_id).unwrap();
+        let deliveries = state.store.list_deliveries(None, 20).unwrap();
+        let mut events = state.ui_tx.subscribe();
+        let rejected = handle_federation_rpc(&state, true, caller(), "dispatch_message", request("claude")).await.unwrap_err();
+        assert!(matches!(rejected, FlockError::PermissionDenied(ref detail) if detail.contains("not a member")));
+        let mut outsider = request("chatgpt");
+        outsider["origin_peer_id"] = json!("outsider");
+        outsider["origin_room_title"] = json!("must not change");
+        let rejected = handle_federation_rpc(&state, true, caller(), "dispatch_message", outsider).await.unwrap_err();
+        assert!(matches!(rejected, FlockError::PermissionDenied(ref detail) if detail.contains("not a member")));
+        assert_eq!(state.store.get_room(room_id).unwrap().unwrap(), before);
+        assert_eq!(state.store.list_room_messages(room_id, 20).unwrap(), messages);
+        assert_eq!(state.store.find_room_links_by_local(room_id).unwrap(), links);
+        assert_eq!(state.store.list_deliveries(None, 20).unwrap(), deliveries);
+        assert!(events.try_recv().is_err());
+        let mut follow_up = request("chatgpt");
+        follow_up["content"] = json!("Continue the existing discussion");
+        handle_federation_rpc(&state, true, caller(), "dispatch_message", follow_up).await.unwrap();
     }
 
     #[tokio::test]

@@ -400,6 +400,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms/{id}",
             patch(routes::update_room).delete(routes::delete_room),
         )
+        .route("/api/v1/rooms/{id}/summary", put(routes::publish_room_summary))
         .route("/api/v1/rooms/{id}/goals", post(routes::create_room_goal))
         .route(
             "/api/v1/approvals/{id}/resolve",
@@ -674,6 +675,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(routes::get_message_work_record),
         )
         .route("/api/v1/messages", post(routes::post_message))
+        .route("/api/v1/rooms/{id}/messages/{message_id}", get(routes::get_room_message))
         .route("/api/v1/messages/search", get(routes::search_messages))
         .route("/api/v1/approvals", get(routes::list_approvals))
         .route(

@@ -99,6 +99,7 @@ export interface RoomsWorkspaceProps {
   renderSearchBar?: (ctx: RoomsWorkspaceSlotContext) => ReactNode;
   /** Optional render slot for the main timeline/messages stream + inline approvals. */
   renderTimeline?: (ctx: RoomsWorkspaceSlotContext) => ReactNode;
+  renderSummary?: (ctx: RoomsWorkspaceSlotContext) => ReactNode;
   /** Optional render slot for the floating composer island at bottom. */
   renderComposer?: (ctx: RoomsWorkspaceSlotContext) => ReactNode;
   /** Fallback children rendered inside the main pane when `renderTimeline` is omitted. */
@@ -142,6 +143,7 @@ export function RoomsWorkspace({
   highlightedRoomId = null,
   renderSearchBar,
   renderTimeline,
+  renderSummary,
   renderComposer,
   children,
   className,
@@ -516,6 +518,7 @@ export function RoomsWorkspace({
               </div>
             )}
 
+            {renderSummary?.(slotContext)}
             {/* Stream / Timeline region */}
             <div className="min-h-0 flex-1 overflow-hidden">
               {renderTimeline ? renderTimeline(slotContext) : children}

@@ -1328,6 +1328,18 @@ export function useDesktopController(scopeId: number) {
     await refreshAll();
   };
 
+  const handlePublishRoomSummary = async (id: string, body: Parameters<typeof api.publishRoomSummary>[1]) => {
+    const before = roomsRef.current.find(r => r.id === id);
+    const result = await api.publishRoomSummary(id, body);
+    if (scopeId !== getScopeId()) return;
+    if (!rows.room(result) || result.id !== id) throw new Error("Room summary was not confirmed");
+    if (before && roomsRef.current.includes(before)) {
+      refreshInFlightRef.current?.rooms.set(id, "replace");
+      setRooms(prev => prev.map(room => room.id === id ? result : room));
+    }
+    await refreshAll();
+  };
+
   const handleDeleteRoom = async (id: string) => {
     const before = roomsRef.current.find(r => r.id === id);
     const result = await api.deleteRoom(id);
@@ -1449,7 +1461,7 @@ export function useDesktopController(scopeId: number) {
     peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
     roomRead: { ...roomRead, retry: refreshAll }, messageReads,
-    handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
+    handleUpdateRoom, handlePublishRoomSummary, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
     handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
     goals, selectedGoalId, handleCreateGoal, handleCreateRoomGoal, handleControlGoal, handleDeleteGoal,

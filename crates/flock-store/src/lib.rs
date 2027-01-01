@@ -7,6 +7,7 @@ pub mod github;
 mod goals;
 mod projection;
 mod room_approvals;
+mod room_summary;
 mod schedules;
 mod webhooks;
 mod worktrees;
@@ -29,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json";
+const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json, summary_json";
 const MESSAGE_COLUMNS: &str = "id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at, token_usage_json";
 const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason, model";
@@ -493,6 +494,7 @@ impl FlockStore {
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
         Self::ensure_column_exists(&conn, "rooms", "members_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        Self::ensure_column_exists(&conn, "rooms", "summary_json", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "default_cwd", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "worktree_id", "TEXT")?;
         Self::ensure_column_exists(
@@ -1329,6 +1331,7 @@ impl FlockStore {
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(Room {
+            summary: None,
             id,
             title: room_title,
             archived: false,
@@ -1387,6 +1390,7 @@ impl FlockStore {
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(Room {
+            summary: None,
             id,
             title: room_title,
             archived: false,
@@ -3375,6 +3379,8 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
     let peer_models: std::collections::HashMap<String, String> =
         serde_json::from_str(&peer_models_raw).unwrap_or_default();
     Ok(Room {
+        summary: row.get::<_, Option<String>>(11)?.map(|raw| serde_json::from_str(&raw)
+            .map_err(|err| rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(err)))).transpose()?,
         id: row.get(0)?,
         title: row.get(1)?,
         archived: archived_int != 0,

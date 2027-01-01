@@ -568,6 +568,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
+  publishRoomSummary: (id: string, body: { content: string; source_message_id?: string | null; expected_revision?: string }) =>
+    request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}/summary`, {
+      method: "PUT", body: JSON.stringify(body),
+    }),
   deleteRoom: (id: string) =>
     request<{ deleted: boolean; id: string }>(
       `/api/v1/rooms/${encodeURIComponent(id)}`,
@@ -587,6 +591,11 @@ export const api = {
       throw new Error("Room messages belong to a different room");
     }
     return messages;
+  },
+  getRoomMessage: async (roomId: string, messageId: string): Promise<ChatMessage> => {
+    const message = await request<ChatMessage>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}`);
+    if (!rows.message(message) || message.room_id !== roomId || message.id !== messageId) throw new Error("Invalid source message");
+    return message;
   },
   getMessageWorkRecord: (roomId: string, messageId: string, opts?: { signal?: AbortSignal }) =>
     request<MessageWorkRecordResponse>(

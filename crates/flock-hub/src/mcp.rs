@@ -310,6 +310,9 @@ fn resolve_mcp_send_caller(
             .flatten()
     });
 
+    if resolved.as_deref().is_some_and(|peer| matches!(peer, "flock-goal" | "goal-system")) {
+        return Err(map_flock_err(flock_core::FlockError::PermissionDenied("MCP callers cannot claim the internal goal identity".into())));
+    }
     resolved.ok_or_else(|| {
         ErrorData::invalid_params(
             "missing peer identity: connect to /mcp?peer=<peer_id>, provide x-flock-peer header, or pass from_peer (MCP never defaults to human)",
@@ -1082,6 +1085,20 @@ pub struct RoomHistoryParams {
     /// Maximum number of recent messages to return (default 50).
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoomSummaryParams {
+    pub room_id: String,
+    /// Explicit shared result: conclusion, completed work, unresolved disagreements, next steps. Empty clears it.
+    pub content: String,
+    /// Optional evidence message in this room.
+    #[serde(default)]
+    pub source_message_id: Option<String>,
+    /// Revision from flock_room_history room.summary; omit only if never published. Refresh on conflict.
+    #[serde(default)]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2316,7 +2333,29 @@ impl FlockMcpServer {
         )
     }
 
-    #[tool(description = "Fetch recent message history and room metadata for a Flock room.")]
+    #[tool(description = "Publish or clear the room's shared result panel explicitly. Read flock_room_history first and pass room.summary.revision as expected_revision. Only existing members may publish. Ordinary flock_send never changes the result. Identify disagreements rather than claiming consensus.")]
+    pub async fn flock_room_summary(
+        &self, ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<RoomSummaryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = goal_caller_from_mcp_ctx(&self.state, &ctx)?;
+        if auth_role_from_ctx(&ctx) == AuthRole::Federation {
+            return Err(map_flock_err(flock_core::FlockError::PermissionDenied("federation cannot publish a local room summary over MCP".into())));
+        }
+        let author = match caller {
+            CallerIdentity::Human => "human".to_string(),
+            CallerIdentity::Peer(peer) => peer,
+            CallerIdentity::Webhook { .. } => return Err(map_flock_err(flock_core::FlockError::PermissionDenied("webhooks cannot publish room summaries".into()))),
+        };
+        let room = self.state.store.publish_room_summary(
+            &params.room_id, &author, &params.content, params.source_message_id.as_deref(),
+            params.expected_revision.as_deref(),
+        ).map_err(map_flock_err)?;
+        self.state.broadcast_ui(flock_core::WsUiEvent::RoomUpdated(room.clone()));
+        json_result(json!({ "room": room }))
+    }
+
+    #[tool(description = "Fetch recent message history and room metadata including the shared result and its revision for a Flock room.")]
     pub async fn flock_room_history(
         &self,
         Parameters(params): Parameters<RoomHistoryParams>,
@@ -5708,9 +5747,30 @@ srv.shutdown()
     }
 
     #[tokio::test]
+    async fn room_summary_uses_transport_author_and_requires_membership() {
+        let server = send_test_server();
+        let base = test_context(&server).await;
+        let room = server.state.store.create_room(None, &["chatgpt".into()], None, None).unwrap();
+        let params = || RoomSummaryParams { room_id: room.id.clone(), content: "Conclusion".into(), source_message_id: None, expected_revision: None };
+        for (uri, role) in [("/mcp", AuthRole::Peer), ("/mcp?peer=alpha", AuthRole::Peer), ("/mcp?peer=human", AuthRole::Peer), ("/mcp?peer=chatgpt", AuthRole::Federation)] {
+            assert!(server.flock_room_summary(request_ctx_with_uri(&base, uri, role, &[]), Parameters(params())).await.is_err());
+        }
+        assert!(server.state.store.get_room(&room.id).unwrap().unwrap().summary.is_none());
+        assert!(serde_json::from_value::<RoomSummaryParams>(json!({"room_id": room.id, "content": "x", "updated_by": "human"})).is_err());
+        let mut events = server.state.ui_tx.subscribe();
+        server.flock_room_summary(request_ctx_with_uri(&base, "/mcp?peer=codex", AuthRole::Peer, &[]), Parameters(params())).await.unwrap();
+        let stored = server.state.store.get_room(&room.id).unwrap().unwrap();
+        assert_eq!(stored.summary.as_ref().unwrap().updated_by, "chatgpt");
+        assert!(matches!(events.try_recv(), Ok(flock_core::WsUiEvent::RoomUpdated(updated)) if updated == stored));
+    }
+
+    #[tokio::test]
     async fn flock_send_never_defaults_to_human_and_resolves_identity() {
         let server = send_test_server();
         let base = test_context(&server).await;
+        // This identity test reuses one room for several distinct callers.
+        server.state.store.ensure_room(Some("mcp-sender-room"), None).unwrap();
+        server.state.store.set_room_members("mcp-sender-room", &["chatgpt".into(), "codebuddy_cn".into(), "alpha".into()]).unwrap();
 
         let make_params = |from_peer: Option<&str>, from_session: Option<&str>| -> SendParams {
             serde_json::from_value(json!({
@@ -5785,6 +5845,10 @@ srv.shutdown()
         );
 
         // 5. Federation caller denied.
+        for reserved in ["flock-goal", "goal-system"] {
+            let ctx = request_ctx_with_uri(&base, &format!("/mcp?peer={reserved}"), AuthRole::Peer, &[]);
+            assert_permission_denied(server.flock_send(ctx, Parameters(make_params(None, None))).await.unwrap_err());
+        }
         let fed_ctx = request_ctx_with_uri(&base, "/mcp?peer=chatgpt", AuthRole::Federation, &[]);
         assert_permission_denied(
             server

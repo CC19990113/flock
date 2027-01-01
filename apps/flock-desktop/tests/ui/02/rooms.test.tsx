@@ -59,10 +59,15 @@ it("routes only the requested room view and shares the controller's stream and l
   const pending = model.deliveryLock.run(delivery.id, () => new Promise<void>(resolve => { release = resolve; }));
   try {
     const markup = renderToStaticMarkup(<PreferencesProvider>
-      <AppShell workspace={features.shell} model={{ ...model, rooms: [room], selectedRoomId: room.id,
+      <AppShell workspace={features.shell} model={{ ...model, rooms: [{ ...room, summary: {
+        content: "Agreed room result", revision: "summary-v1", updated_by: "reviewer", updated_at: 1000,
+      } }], selectedRoomId: room.id,
         messages: [message], peers: [peer], deliveries: [delivery], roomRead: { ...model.roomRead, status: "ready" } }} />
     </PreferencesProvider>);
     expect(markup).toContain("data-rooms-workspace");
+    expect(markup).toContain('aria-label="Room result"');
+    expect(markup).toContain("Agreed room result");
+    expect(markup).toContain("reviewer");
     // Room opens on cyclic session-collapsed Flow Board by default with top-left Board/Chat switcher.
     expect(markup).toContain('data-room-flow-board=""');
     expect(markup).toContain('data-timeline-view-switch=""');

@@ -362,6 +362,63 @@ it("does not lose confirmed room writes to an overlapping older list", async () 
   expect(model.selectedRoomId).toBe(room.id);
 });
 
+it("retains a confirmed summary over an overlapping older room list", async () => {
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  const stale = Promise.withResolvers<Room[]>();
+  vi.mocked(api.listRooms).mockReturnValueOnce(stale.promise);
+  const saved = { ...room, summary: { content: "Confirmed result", revision: "v1", updated_by: "human", updated_at: 1000 } };
+  const publish = vi.spyOn(api, "publishRoomSummary").mockResolvedValue(saved);
+  await mount();
+  await act(async () => push(snapshot));
+  await act(async () => { void model.refreshAll(); });
+  await act(async () => model.handlePublishRoomSummary(room.id, { content: "Confirmed result" }));
+  await act(async () => stale.resolve(rooms));
+  expect(publish).toHaveBeenCalledWith(room.id, { content: "Confirmed result" });
+  expect(model.rooms.find(current => current.id === room.id)).toEqual(saved);
+});
+
+it("does not select the old room when its summary save finishes late", async () => {
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  const pending = Promise.withResolvers<Room>();
+  vi.spyOn(api, "publishRoomSummary").mockReturnValue(pending.promise);
+  await mount();
+  await act(async () => push(snapshot));
+  let save!: Promise<void>;
+  await act(async () => { save = model.handlePublishRoomSummary(room.id, { content: "Result from A" }); });
+  await select(other.id);
+  const saved = { ...room, summary: { content: "Result from A", revision: "v1", updated_by: "human", updated_at: 1000 } };
+  vi.mocked(api.listRooms).mockResolvedValue([saved, other]);
+  await act(async () => { pending.resolve(saved); await save; });
+  expect(model.selectedRoomId).toBe(other.id);
+  expect(model.rooms.find(current => current.id === room.id)).toEqual(saved);
+  expect(model.rooms.find(current => current.id === other.id)?.summary).toBeUndefined();
+});
+
+it("rejects an unconfirmed summary response without changing either room", async () => {
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  vi.spyOn(api, "publishRoomSummary").mockResolvedValue(other);
+  await mount();
+  await act(async () => push(snapshot));
+  await act(async () => {
+    await expect(model.handlePublishRoomSummary(room.id, { content: "Result" })).rejects.toThrow("not confirmed");
+  });
+  expect(model.rooms).toEqual(rooms);
+});
+
+it("ignores a summary response after its controller scope is retired", async () => {
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  const pending = Promise.withResolvers<Room>();
+  vi.spyOn(api, "publishRoomSummary").mockReturnValue(pending.promise);
+  await mount();
+  await act(async () => push(snapshot));
+  let save!: Promise<void>;
+  await act(async () => { save = model.handlePublishRoomSummary(room.id, { content: "Retired result" }); });
+  const reads = vi.mocked(api.listRooms).mock.calls.length;
+  resetScope();
+  await act(async () => { pending.resolve(room); await save; });
+  expect(api.listRooms).toHaveBeenCalledTimes(reads);
+});
+
 it("forwards cancellation through a late HTTP body and rejects a hit from outside the filter", async () => {
   const body = Promise.withResolvers<string>();
   const fetch = vi.fn().mockResolvedValueOnce({ ok: true, text: () => body.promise })

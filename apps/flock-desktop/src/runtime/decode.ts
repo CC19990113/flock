@@ -14,6 +14,8 @@ const identified = strings("id");
 const peer = (v: unknown) => identified(v) && strings("kind")(v.endpoint);
 const isString = (value: unknown) => typeof value === "string";
 const room = (v: unknown) => strings("id", "title")(v) &&
+  (v.summary == null || (strings("content", "revision", "updated_by")(v.summary) &&
+    Number.isSafeInteger(v.summary.updated_at) && (v.summary.source_message_id == null || isString(v.summary.source_message_id)))) &&
   (v.members === undefined || list(v.members, isString)) &&
   (v.default_cwd === undefined || isString(v.default_cwd)) &&
   (v.worktree_id === undefined || isString(v.worktree_id)) &&

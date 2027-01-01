@@ -1035,7 +1035,19 @@ pub struct RoomTokenUsageSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSummary {
+    /// Empty content records a clear while retaining the revision for concurrency checks.
+    pub content: String,
+    pub revision: String,
+    pub updated_by: String,
+    pub updated_at: i64,
+    pub source_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Room {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<RoomSummary>,
     pub id: String,
     pub title: String,
     #[serde(default)]

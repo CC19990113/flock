@@ -16,6 +16,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
 
+#[path = "support/module_fixture.rs"]
+mod module_fixture;
+
 struct TestNode {
     addr: SocketAddr,
     base_url: String,
@@ -217,7 +220,7 @@ async fn enable_federation(
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 }
 
 #[tokio::test]
@@ -748,6 +751,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".into()),
             from_session: Some("mac-agy-1".into()),
@@ -822,6 +826,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     let reply_post = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("win-sess-1".into()),
@@ -1009,6 +1014,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
     let goal_res: Value = http
         .post(format!("{}/api/v1/goals", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&CreateGoalRequest {
             title: "Cross-Machine Build".into(),
             description: "Build on Windows and verify answer flow".into(),
@@ -1063,6 +1069,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
             node_win.base_url, task_id
         ))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&GoalTaskReportRequest {
             handoff: None,
             status: GoalTaskStatus::NeedsInput,
@@ -1140,6 +1147,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
             node_win.base_url, task_id
         ))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&GoalTaskReportRequest {
             handoff: None,
             status: GoalTaskStatus::Done,
@@ -2864,6 +2872,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                         self.base_url, resolved_task_id
                     ))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -2875,7 +2884,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             } else {
                 let resp = http
                     .post(format!(
@@ -2883,6 +2892,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                         self.base_url, resolved_task_id
                     ))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::Done,
@@ -2894,7 +2904,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             }
 
             Ok(AdapterDispatchOutcome {
@@ -3227,7 +3237,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
     // Send message from Mac to Win with an explicit session ID
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
-        .bearer_auth(&node_mac.peer_token)
+        .bearer_auth(&node_mac.admin_token)
         .json(&SendMessageRequest {
             from_peer: Some("human".into()),
             from_session: None,
@@ -3284,6 +3294,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
     let reply_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: None,
@@ -4428,7 +4439,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     )
     .await;
 
-    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+    let (win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
         &format!("ws://127.0.0.1:{}", node_win.addr.port()),
         &node_win.peer_token,
         "dsh",
@@ -4582,6 +4593,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     let manual_reply = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("win-dsh-sess-1".into()),
@@ -4599,8 +4611,10 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
         .send()
         .await
         .unwrap();
-    assert!(manual_reply.status().is_success());
-    let manual_resp: SendMessageResponse = manual_reply.json().await.unwrap();
+    let status = manual_reply.status();
+    let body = manual_reply.text().await.unwrap();
+    assert!(status.is_success(), "manual reply: {status}: {body}");
+    let manual_resp: SendMessageResponse = serde_json::from_str(&body).unwrap();
     assert_eq!(manual_resp.room_id, win_room_id);
     assert!(
         node_win.state.store.get_room("room-mac-1").unwrap().is_none(),
@@ -4621,6 +4635,128 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
         mirrored_back,
         "reply remapped from origin room_id must mirror back to Mac's room-mac-1"
     );
+
+    // Reusing one adapter session across rounds must retain each request's own ID.
+    for round in 1..=2 {
+        let content = format!("Streaming round {round}");
+        let response = http
+            .post(format!("{}/api/v1/messages", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .json(&SendMessageRequest {
+                from_peer: Some("human".into()),
+                from_session: None,
+                room_id: Some("room-mac-1".into()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "win:dsh".into(),
+                    model: None,
+                    session_strategy: SessionStrategy::Existing {
+                        session_id: "win-dsh-sess-1".into(),
+                        fallback_to_new: false,
+                    },
+                }],
+                content: content.clone(),
+                reply_to: None,
+                attachments: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let sent: SendMessageResponse = response.json().await.unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                node_win
+                    .state
+                    .store
+                    .list_room_messages(&win_room_id, 20)
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.content == content)
+            })
+            .await
+        );
+        let received = node_win
+            .state
+            .store
+            .list_room_messages(&win_room_id, 20)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.content == content)
+            .unwrap();
+        assert_ne!(received.id, sent.message_id);
+        let mut origin_ui = node_mac.state.ui_tx.subscribe();
+        win_ws_tx
+            .send(WsAdapterMessage::StreamDelta {
+                peer_id: "dsh".into(),
+                session_id: "win-dsh-sess-1".into(),
+                room_id: Some(win_room_id.clone()),
+                message_id: Some(received.id.clone()),
+                kind: StreamDeltaKind::Text,
+                delta: content.clone(),
+                call_id: None,
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                is_error: None,
+            })
+            .await
+            .unwrap();
+        let delta = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let WsUiEvent::StreamDelta(delta) = origin_ui.recv().await.unwrap()
+                    && delta.delta == content
+                {
+                    break delta;
+                }
+            }
+        })
+        .await
+        .expect("round stream should reach the origin");
+        assert_eq!(delta.room_id.as_deref(), Some("room-mac-1"));
+        assert_eq!(delta.peer_id, "win:dsh");
+        assert_eq!(delta.message_id.as_deref(), Some(sent.message_id.as_str()));
+        let reply_content = format!("Round {round} complete");
+        let response = http
+            .post(format!("{}/api/v1/messages", node_win.base_url))
+            .bearer_auth(&node_win.peer_token)
+            .header("x-flock-peer", "dsh")
+            .json(&SendMessageRequest {
+                from_peer: Some("dsh".into()),
+                from_session: Some("win-dsh-sess-1".into()),
+                room_id: Some(win_room_id.clone()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "human".into(),
+                    session_strategy: SessionStrategy::Auto,
+                    model: None,
+                }],
+                content: reply_content.clone(),
+                reply_to: Some(received.id),
+                attachments: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                node_mac
+                    .state
+                    .store
+                    .list_room_messages("room-mac-1", 20)
+                    .unwrap()
+                    .iter()
+                    .any(|m| {
+                        m.content == reply_content
+                            && m.reply_to.as_deref() == Some(sent.message_id.as_str())
+                    })
+            })
+            .await,
+            "final reply and stream must correlate to the same request"
+        );
+    }
+
 }
 
 #[derive(Clone)]
@@ -4824,6 +4960,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -4835,7 +4972,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
                 // Keep Turn 1 CLI process alive and busy for 400ms after reporting needs_input.
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -4862,6 +4999,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -4873,7 +5011,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             drop(guard);
 
             Ok(AdapterDispatchOutcome {
@@ -5270,6 +5408,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -5281,7 +5420,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
                 match self.mode {
                     SubcaseMode::ExitErrorAfterReport => {
@@ -5303,6 +5442,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -5314,7 +5454,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             drop(guard);
             Ok(AdapterDispatchOutcome {
                 actual_session_id: match self.mode {
@@ -5644,6 +5784,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::NeedsInput,
@@ -5655,7 +5796,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
             let mut df = DropFlag(true, Arc::clone(&self.turn1_aborted));
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -6002,6 +6143,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::Failed,
@@ -6013,7 +6155,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
                 // Stay busy for 350ms after reporting failed.
                 tokio::time::sleep(Duration::from_millis(350)).await;
@@ -6048,6 +6190,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -6059,7 +6202,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             drop(guard);
             Ok(AdapterDispatchOutcome {
                 actual_session_id: "claude-fresh-retry-sess-2".to_string(),
@@ -6367,6 +6510,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                     let resp = http
                         .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                         .bearer_auth(&peer_token)
+                        .header("x-flock-peer", "dsh")
                         .json(&GoalTaskReportRequest {
                             handoff: None,
                             status: GoalTaskStatus::NeedsInput,
@@ -6378,7 +6522,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                         .send()
                         .await
                         .unwrap();
-                    assert_eq!(resp.status().as_u16(), 200);
+                    assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
                     // Fire a stale turn_completed while still settling/answering.
                     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -6415,6 +6559,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "dsh")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -6426,7 +6571,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
             Ok(AdapterDispatchOutcome {
                 actual_session_id: "dsh-sess-1".to_string(),
@@ -6734,6 +6879,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -6745,7 +6891,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
                 // Keep Turn 1 exiting slowly so duplicate goal_answer arrives while awaiting_input == true
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 return Ok(AdapterDispatchOutcome {
@@ -6762,6 +6908,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -6773,7 +6920,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 return Ok(AdapterDispatchOutcome {
                     actual_session_id: "cli-multi-1".to_string(),
@@ -6788,6 +6935,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -6799,7 +6947,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             Ok(AdapterDispatchOutcome {
                 actual_session_id: "cli-multi-1".to_string(),
                 channel: "cli".to_string(),
@@ -7881,13 +8029,15 @@ async fn enable_iroh_local_direct(node: &TestNode, name: &str, allow_pairing: bo
         })
         .await
         .unwrap();
+    module_fixture::enable(&node.state, flock_core::ModuleId::Iroh).await;
     node.state.federation.iroh.reconcile(&node.state).await;
     assert!(
         wait_until(Duration::from_secs(5), || async {
             node.state.federation.iroh.local_direct_iroh_url().await.is_some()
         })
         .await,
-        "iroh endpoint for {name} failed to bind local direct address"
+        "iroh endpoint for {name} failed to bind local direct address: {:?}",
+        node.state.federation.iroh.last_error_snapshot().await,
     );
     node.state
         .federation
@@ -8127,6 +8277,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".into()),
             from_session: Some("mac-sess-iroh".into()),
@@ -8162,6 +8313,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
     };
     http.post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("iroh-s4".into()),
@@ -8267,6 +8419,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
     let created_goal: Value = http
         .post(format!("{}/api/v1/goals", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&CreateGoalRequest {
             title: "Iroh Goal needs_input E2E".into(),
             description: "Verify needs_input -> answer -> done over iroh".into(),
@@ -8316,6 +8469,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
             node_win.base_url
         ))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&GoalTaskReportRequest {
             handoff: None,
             status: GoalTaskStatus::NeedsInput,
@@ -8327,7 +8481,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         .send()
         .await
         .unwrap();
-    assert_eq!(rep1.status().as_u16(), 200);
+    assert_eq!(rep1.status().as_u16(), 200, "{}", rep1.text().await.unwrap());
     win_ws_tx
         .send(WsAdapterMessage::SessionStateChanged {
             peer_id: "dsh".into(),
@@ -8380,6 +8534,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         node_win.base_url
     ))
     .bearer_auth(&node_win.peer_token)
+    .header("x-flock-peer", "dsh")
     .json(&GoalTaskReportRequest {
         handoff: None,
         status: GoalTaskStatus::Done,

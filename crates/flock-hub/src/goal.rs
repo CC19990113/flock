@@ -547,6 +547,7 @@ async fn create_goal(
         .clamp(60, 86_400);
 
     let room = Room {
+        summary: None,
         id: room_id.clone(),
         title: format!("[Goal] {title}"),
         archived: false,

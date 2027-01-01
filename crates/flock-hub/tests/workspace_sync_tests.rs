@@ -445,6 +445,7 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
     fs::write(local_ws.join("beta.txt"), "base-beta\n").unwrap();
     let now = flock_core::now_unix_ms();
     let room = flock_core::Room {
+        summary: None,
         id: "room-goal-proj-1".into(),
         title: "Goal Proj Test".into(),
         archived: false,
@@ -642,6 +643,7 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
 
     let now = flock_core::now_unix_ms();
     let room = flock_core::Room {
+        summary: None,
         id: "room-nr-1".into(),
         title: "NR Test".into(),
         archived: false,

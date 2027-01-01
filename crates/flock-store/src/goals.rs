@@ -2334,6 +2334,7 @@ mod tests {
     ) -> (Room, Goal, Vec<GoalTask>, GoalEvent) {
         let now = now_unix_ms();
         let room = Room {
+            summary: None,
             id: room_id.to_string(),
             title: format!("Goal: {goal_id}"),
             archived: false,

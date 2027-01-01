@@ -342,6 +342,17 @@ pub struct UpdateRoomRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishRoomSummaryRequest {
+    /// Empty content clears the result. The revision is retained.
+    pub content: String,
+    #[serde(default)]
+    pub source_message_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsBatchPayload {
     pub peer_id: String,
     pub sessions: Vec<SessionRef>,

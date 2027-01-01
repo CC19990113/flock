@@ -224,7 +224,16 @@ export interface RoomTokenUsageSummary {
   by_peer: Record<string, TokenUsage>;
 }
 
+export interface RoomSummary {
+  content: string;
+  revision: string;
+  updated_by: string;
+  updated_at: number;
+  source_message_id: string | null;
+}
+
 export interface Room {
+  summary?: RoomSummary | null;
   id: string;
   title: string;
   archived?: boolean;

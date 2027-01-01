@@ -308,6 +308,32 @@ async fn validate_and_enqueue_inner(
 
     // Pre-enqueue guard: validate callability and CloudPull room opt-in BEFORE ensure_room(),
     // so a rejected send can never create an orphan room or partial state.
+    // Autonomous calls cannot expand an existing room's membership. Compare canonical IDs.
+    let autonomous_members = if !is_human && !is_system_goal && origin.is_none() {
+        existing_room_before
+            .as_ref()
+            .map(|room| {
+                room.members
+                    .iter()
+                    .map(|member| {
+                        state
+                            .store
+                            .resolve_peer(member)
+                            .map(|peer| peer.map(|peer| peer.id).unwrap_or_else(|| member.clone()))
+                    })
+                    .collect::<Result<HashSet<String>>>()
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    if let Some(members) = &autonomous_members
+        && !members.contains(&from_peer)
+    {
+        return Err(FlockError::PermissionDenied(format!(
+            "peer '{from_peer}' is not a member of this room"
+        )));
+    }
     for target in &targets {
         if target.peer_id.trim().eq_ignore_ascii_case("human") {
             continue;
@@ -315,6 +341,14 @@ async fn validate_and_enqueue_inner(
         let target_peer = state.store.resolve_peer(&target.peer_id)?.ok_or_else(|| {
             FlockError::NotFound(format!("unknown target peer '{}'", target.peer_id))
         })?;
+        if let Some(members) = &autonomous_members
+            && !members.contains(&target_peer.id)
+        {
+            return Err(FlockError::PermissionDenied(format!(
+                "target peer '{}' is not a member of this room; ask the user to add it first",
+                target_peer.id
+            )));
+        }
         if target_peer.harness_kind == flock_core::HarnessKind::Antigravity
             && let SessionStrategy::Existing { session_id, .. } = &target.session_strategy
             && !flock_core::antigravity::validate_session_id(session_id)
@@ -816,6 +850,10 @@ async fn validate_and_enqueue_inner(
     }
 
     let mut target_peer_ids = Vec::new();
+    // A newly initiated local conversation includes its initiator as well as its targets.
+    if !existed && !is_human && !is_system_goal && origin.is_none() {
+        target_peer_ids.push(from_peer.clone());
+    }
     let mut seen_target_peer_ids = HashSet::new();
     for delivery in &deliveries {
         let peer_id = delivery.target_peer.trim();
@@ -826,7 +864,7 @@ async fn validate_and_enqueue_inner(
             target_peer_ids.push(peer_id.to_owned());
         }
     }
-    if !target_peer_ids.is_empty()
+    if autonomous_members.is_none() && !target_peer_ids.is_empty()
         && let Some(updated_room) = state.store.add_room_members(&room.id, &target_peer_ids)?
     {
         room_changed |= updated_room.members != room.members;
@@ -4146,6 +4184,7 @@ mod tests {
         .unwrap();
         assert_eq!(resolved, None);
 
+        state.store.set_room_members("room-app-only", &["chatgpt".into(), "antigravity".into()]).unwrap();
         // 2. Explicit `Existing` targeting the unresumable AppOnly session stays pinned and emits waiting_idle hint.
         let resp = validate_and_enqueue(
             &state,

@@ -27,6 +27,7 @@ import {
   type CreateRoomPayload,
 } from "./composer/v2";
 import { RoomsWorkspace } from "./RoomsWorkspace";
+import { RoomSummaryPanel } from "./RoomSummaryPanel";
 import { FirstMessageError, useFirstMessage } from "./useFirstMessage";
 import { useRoomPeerModels } from "./useRoomPeerModels";
 import { createDeliveryLock } from "./timeline/model";
@@ -61,6 +62,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     navigate,
     handleCreateRoom,
     handleUpdateRoom,
+    handlePublishRoomSummary,
     handleDeleteRoom,
     handleSendRoomMessage,
     handleCancelDelivery,
@@ -333,6 +335,11 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         onOpenGoal={(goalId) => navigate({ tab: "goals", goalId })}
         onCreateRoomGoal={room => setGoalRoomId(room.id)}
         onScheduleFromRoom={(room) => setScheduleRoom(room)}
+        renderSummary={({ room }) => room && (
+          <RoomSummaryPanel key={room.id} room={room} messages={history} locale={resolvedLocale}
+            disabled={!canInteract} onPublish={handlePublishRoomSummary}
+            onSource={message => handleSearchHit({ message, snippet: message.content })} />
+        )}
         renderSearchBar={({ searchOpen, setSearchOpen }) => (
           <SearchOverlay
             rooms={rooms}

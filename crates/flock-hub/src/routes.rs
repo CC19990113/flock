@@ -511,6 +511,19 @@ pub async fn update_room(
     Ok(Json(room))
 }
 
+pub async fn publish_room_summary(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Json(req): Json<flock_core::PublishRoomSummaryRequest>,
+) -> ApiResult<Room> {
+    let room = state.store.publish_room_summary(
+        &id, "human", &req.content, req.source_message_id.as_deref(),
+        req.expected_revision.as_deref(),
+    )?;
+    state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+    Ok(Json(room))
+}
+
 pub async fn delete_room(
     Path(id): Path<String>,
     State(state): State<Arc<HubState>>,
@@ -789,6 +802,16 @@ pub async fn post_room_message(
     post_message(State(state), Extension(role), headers, Json(req)).await
 }
 
+pub async fn get_room_message(
+    Path((room_id, message_id)): Path<(String, String)>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ChatMessage> {
+    let message = state.store.get_message(&message_id)?
+        .filter(|message| message.room_id == room_id)
+        .ok_or_else(|| FlockError::NotFound("unknown message in this room".into()))?;
+    Ok(Json(message))
+}
+
 pub async fn compute_message_work_record(
     state: &HubState,
     room_id: &str,
@@ -956,7 +979,7 @@ fn registered_message_peer(state: &HubState, raw: &str) -> flock_core::Result<St
         .store
         .resolve_peer(raw)?
         .map(|peer| peer.id)
-        .filter(|id| !id.eq_ignore_ascii_case("human"))
+        .filter(|id| !id.eq_ignore_ascii_case("human") && !matches!(id.as_str(), "flock-goal" | "goal-system"))
         .ok_or_else(|| {
             FlockError::PermissionDenied("message sender must be a registered peer".into())
         })
