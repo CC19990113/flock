@@ -9,8 +9,8 @@ use flock_hub::{
     HubState,
     federation::{FederationCallerContext, handle_federation_push_event, handle_federation_rpc},
     federation_room_sync::{
-        BOUNDARY_CAPABILITY, CHANNELS_CAPABILITY, MAIN_CHANNEL_ID, RoomSummary, RoomSync,
-        UNMATCHED_MESSAGE_ID,
+        BOUNDARY_CAPABILITY, CHANNELS_CAPABILITY, ChannelPublication, MAIN_CHANNEL_ID, RoomSummary,
+        RoomSync, UNMATCHED_MESSAGE_ID,
     },
 };
 use flock_store::FlockStore;
@@ -613,6 +613,65 @@ fn summary_is_authoritative_monotonic_and_idempotent() {
     assert_eq!(replica.summary(), Some(&row(2, 5, "two")));
     assert!(replica.apply_summary("a", row(3, 1, "new")).unwrap());
     assert_eq!(replica.summary(), Some(&row(3, 1, "new")));
+}
+
+#[test]
+fn legacy_channel_publication_json_fills_only_metadata_defaults() {
+    let legacy = json!({
+        "room_id": "r",
+        "channel_id": "c1",
+        "canonical_key_json": "[[\"node\",\"pi\"]]",
+        "authority_hub_id": "a",
+        "authority_epoch": 2,
+    });
+    let row: ChannelPublication = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(row.channel.room_id, "r");
+    assert_eq!(row.channel.channel_id, "c1");
+    assert_eq!(row.channel.canonical_key_json, "[[\"node\",\"pi\"]]");
+    assert_eq!(row.authority_hub_id, "a");
+    assert_eq!(row.authority_epoch, 2);
+    assert_eq!(row.channel.display_label, "");
+    assert_eq!(row.channel.created_by, "");
+    assert_eq!(row.channel.created_at, 0);
+
+    for field in [
+        "room_id",
+        "channel_id",
+        "canonical_key_json",
+        "authority_hub_id",
+        "authority_epoch",
+    ] {
+        let mut missing = legacy.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<ChannelPublication>(missing).is_err(),
+            "{field} must remain required"
+        );
+    }
+}
+
+#[test]
+fn channel_publication_new_eight_field_json_roundtrips() {
+    let mut authority = RoomSync::new("r", "a", 2);
+    let row = authority
+        .allocate_channel("a", r#"[["node","pi"]]"#)
+        .unwrap();
+    let encoded = serde_json::to_value(&row).unwrap();
+    let object = encoded.as_object().unwrap();
+    assert_eq!(object.len(), 8);
+    for field in [
+        "room_id",
+        "channel_id",
+        "canonical_key_json",
+        "display_label",
+        "created_by",
+        "created_at",
+        "authority_hub_id",
+        "authority_epoch",
+    ] {
+        assert!(object.contains_key(field), "missing {field}");
+    }
+    assert_eq!(serde_json::from_value::<ChannelPublication>(encoded).unwrap(), row);
 }
 
 #[test]

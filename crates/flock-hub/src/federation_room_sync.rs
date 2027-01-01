@@ -5,7 +5,7 @@ use flock_core::{
     StreamDeltaPayload,
 };
 use flock_store::FlockStore;
-use serde::{Deserialize, Serialize};
+use serde::{de::Deserializer, Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub use flock_core::MAIN_CHANNEL_ID;
@@ -179,12 +179,51 @@ pub struct RoomSummary {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ChannelPublication {
     #[serde(flatten)]
     pub channel: flock_core::RoomChannel,
     pub authority_hub_id: String,
     pub authority_epoch: u64,
+}
+
+/// The publication wire format predates the channel metadata fields. Keep the
+/// required identity and authority fields required here, while accepting those
+/// three metadata fields as absent on legacy five-field publications.
+#[derive(Debug, Deserialize)]
+struct ChannelPublicationWire {
+    room_id: String,
+    channel_id: String,
+    canonical_key_json: String,
+    #[serde(default)]
+    display_label: String,
+    #[serde(default)]
+    created_by: String,
+    #[serde(default)]
+    created_at: i64,
+    authority_hub_id: String,
+    authority_epoch: u64,
+}
+
+impl<'de> Deserialize<'de> for ChannelPublication {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ChannelPublicationWire::deserialize(deserializer)?;
+        Ok(Self {
+            channel: flock_core::RoomChannel {
+                room_id: wire.room_id,
+                channel_id: wire.channel_id,
+                canonical_key_json: wire.canonical_key_json,
+                display_label: wire.display_label,
+                created_by: wire.created_by,
+                created_at: wire.created_at,
+            },
+            authority_hub_id: wire.authority_hub_id,
+            authority_epoch: wire.authority_epoch,
+        })
+    }
 }
 
 /// Per-room merge state. The authority and epoch come from the local room
