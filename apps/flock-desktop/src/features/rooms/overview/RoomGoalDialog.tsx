@@ -5,6 +5,7 @@ import { DialogRoot, DialogContent, DialogHeader, DialogTitle, DialogDescription
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { ChatMessage, CreateGoalRequest, Room } from "@/types";
+import { requestStage } from "../timeline/v2/roomCoord";
 
 interface Props {
   room: Room;
@@ -22,7 +23,7 @@ function task(id: number, assignee: string) {
 export function RoomGoalDialog({ room, messages, zh, disabled, onClose, onCreate }: Props) {
   const members = (room.members ?? []).filter(id => id.toLowerCase() !== "human");
   const requests = messages.filter(m => m.room_id === room.id && m.from_peer === "human"
-    && m.request_id === m.id && !m.request_stopped).sort((a, b) => b.created_at - a.created_at);
+    && m.request_id === m.id && requestStage(m) !== "stopped").sort((a, b) => b.created_at - a.created_at);
   const [requestId, setRequestId] = useState("");
   const missingRequest = requestId !== "" && !requests.some(m => m.id === requestId);
   const nextId = useRef(2);

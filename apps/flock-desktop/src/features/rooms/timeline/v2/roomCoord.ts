@@ -1,4 +1,4 @@
-import type { ChatMessage, DeliveryRecord, HumanMessageRequest, Room, StopRequestResponse } from "@/types";
+import type { ChatMessage, DeliveryRecord, HumanMessageRequest, RequestStatus, Room, StopRequestResponse } from "@/types";
 
 export function memberKey(room: Room) {
   const ids = [...new Set(room.members)].sort();
@@ -77,18 +77,21 @@ function identifiers(value: unknown): string[] | undefined {
   return [...new Set(value.map(id => id.trim()))];
 }
 
-// Delivery acceptance and a direct reply are not final request outcomes.
-export function requestStage(message: ChatMessage): NonNullable<ChatMessage["request_status"]> | "unknown" | "stopped" {
+export function isRequestStatus(value: unknown): value is RequestStatus {
+  return value === "pending_answer" || value === "pending_summary" || value === "delivered" ||
+    value === "partial_success" || value === "failed" || value === "unconfirmed" || value === "stopped";
+}
+
+// A multi-target request has no single turn. Only an explicit request
+// projection can establish its outcome, never a receipt or a quoted reply.
+export function requestStage(message: ChatMessage): RequestStatus | "unknown" {
   if (message.request_stopped) return "stopped";
-  if (!identifier(message.request_id) || !identifier(message.turn_id)) return "unknown";
-  switch (message.request_status) {
-    case "pending_answer":
-    case "pending_summary":
-    case "delivered":
-      return message.request_status;
-    default:
-      return "unknown";
-  }
+  return identifier(message.request_id) && isRequestStatus(message.request_status) ? message.request_status : "unknown";
+}
+
+export function rootRequestStage(message: ChatMessage) {
+  if (identifier(message.root_request_id) && message.root_request_id !== message.request_id &&
+      isRequestStatus(message.root_request_status)) return message.root_request_status;
 }
 
 export type StopStatus = NonNullable<StopRequestResponse["targets"]>[number]["stop_status"];
@@ -138,6 +141,7 @@ export function roomDirection(message: ChatMessage, deliveries: readonly Deliver
     request: identifier(message.request_id),
     turn: identifier(message.turn_id),
     stage: requestStage(message),
+    rootStage: rootRequestStage(message),
     receipts,
     missing: targets?.filter(peer => !recorded.has(peer)) ?? [],
   };

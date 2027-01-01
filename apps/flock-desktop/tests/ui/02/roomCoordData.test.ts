@@ -206,6 +206,49 @@ it("T13 T15 preserves request and final outcome across older, duplicate and conf
   expect(mergeRoomMessage(request, { ...request, channel_id: "main" })).toEqual(request);
 });
 
+it("keeps request and root status revisions atomic across a failed target retry", () => {
+  const failed: ChatMessage = {
+    ...request, request_stopped: false, turn_id: null, request_status: "partial_success", request_status_rev: 0,
+    root_request_status: "pending_summary", root_request_status_rev: 5,
+  };
+  const retry: ChatMessage = {
+    ...failed, request_status: "pending_answer", request_status_rev: 1,
+    root_request_status: "failed", root_request_status_rev: 4,
+  };
+  const expected = { ...failed, request_status: "pending_answer", request_status_rev: 1 };
+  expect(mergeRoomMessage(failed, retry)).toEqual(expected);
+  expect(mergeRoomMessage(retry, failed)).toEqual(expected);
+  expect(mergeRoomMessage(failed, { ...failed, request_status: "delivered", request_status_rev: null })).toEqual(failed);
+  expect(mergeRoomMessage(failed, { ...failed, request_status: "delivered" })).toEqual(failed);
+  expect(mergeRoomMessage(failed, { ...retry, root_request_id: "wrong" })).toEqual(failed);
+  expect(mergeRoomMessage(failed, { ...retry, room_id: "elsewhere" })).toEqual(failed);
+});
+
+it("ignores invalid request revisions and does not infer final delivery from a receipt or reply", () => {
+  const single = { ...request, request_stopped: false };
+  for (const rev of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "3"]) {
+    const invalid = { ...single, request_status_rev: rev };
+    expect(decodeWsEvent({ type: "message_created", payload: invalid })).toBeNull();
+    expect(decodeWsEvent({ type: "delivery_updated", payload: { ...receipt, root_request_status_rev: rev } })).toBeNull();
+  }
+  expect(roomDirection({ ...single, request_status: null, reply_to: "other" },
+    [{ ...receipt, status: "delivered" }]).stage).toBe("unknown");
+  expect(roomDirection({ ...single, request_id: null, request_status_rev: 1 }, []).stage).toBe("unknown");
+});
+
+it("does not reuse a status or revision supplied without its request identity", () => {
+  const bare = { ...message, request_id: "q" };
+  const orphan: ChatMessage = { ...message, request_status: "delivered", request_status_rev: 19 };
+  for (const merged of [mergeRoomMessage(bare, orphan), mergeRoomMessage(orphan, bare)]) {
+    expect(roomDirection(merged, []).stage).toBe("unknown");
+    expect(merged.request_status_rev).toBeUndefined();
+  }
+  const old: ChatMessage = { ...bare, request_status: "pending_answer", turn_id: "t" };
+  const incomplete: ChatMessage = { ...bare, request_status_rev: 12 };
+  expect(mergeRoomMessage(old, incomplete).request_status_rev).toBeUndefined();
+  expect(mergeRoomMessage(incomplete, old).request_status_rev).toBeUndefined();
+});
+
 it("T18 keeps newer summary and clear revisions through old lists, including concurrent activity", () => {
   const summary = {
     rev: 7, updated_at: 5, updated_by: "human", content: "newer", next_steps: [], completed: [], open_issues: [],

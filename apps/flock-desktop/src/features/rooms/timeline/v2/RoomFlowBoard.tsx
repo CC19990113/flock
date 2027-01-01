@@ -42,7 +42,7 @@ import {
 } from "./flowGraph";
 import type { TimelineV2Labels } from "./labels";
 import type { ChatMessage } from "@/types";
-import { requestStage } from "./roomCoord";
+import { requestStage, rootRequestStage } from "./roomCoord";
 import { resolveAvatarUrl } from "./sender";
 import { formatCompactTokens } from "./tokenUsage";
 
@@ -78,6 +78,12 @@ function avatarTone(id: string): string {
 
 const STATUS_ORDER: readonly FlowNodeStatus[] = [
   "running",
+  "pending_answer",
+  "pending_summary",
+  "partial_success",
+  "request_unconfirmed",
+  "delivered",
+  "received",
   "delivering",
   "failed",
   "unconfirmed",
@@ -91,6 +97,12 @@ const STATUS_ORDER: readonly FlowNodeStatus[] = [
 
 const STATUS_ICON = {
   running: CirclePlay,
+  pending_answer: Clock,
+  pending_summary: Clock,
+  partial_success: CircleAlert,
+  request_unconfirmed: CircleHelp,
+  delivered: CircleCheck,
+  received: Send,
   delivering: Clock,
   failed: CircleAlert,
   unconfirmed: CircleHelp,
@@ -104,6 +116,12 @@ const STATUS_ICON = {
 
 const STATUS_BORDER: Record<FlowNodeStatus, string> = {
   running: "border-primary/50",
+  pending_answer: "border-amber-500/45",
+  pending_summary: "border-amber-500/45",
+  partial_success: "border-amber-500/45",
+  request_unconfirmed: "border-amber-500/45",
+  delivered: "border-emerald-500/40",
+  received: "border-border/80",
   delivering: "border-amber-500/45",
   failed: "border-destructive/55",
   unconfirmed: "border-amber-500/45",
@@ -117,6 +135,12 @@ const STATUS_BORDER: Record<FlowNodeStatus, string> = {
 
 const STATUS_ICON_CLASS: Record<FlowNodeStatus, string> = {
   running: "text-primary",
+  pending_answer: "text-amber-700 dark:text-amber-400",
+  pending_summary: "text-amber-700 dark:text-amber-400",
+  partial_success: "text-amber-700 dark:text-amber-400",
+  request_unconfirmed: "text-amber-700 dark:text-amber-400",
+  delivered: "text-emerald-700 dark:text-emerald-400",
+  received: "text-muted-foreground",
   delivering: "text-amber-700 dark:text-amber-400",
   failed: "text-destructive",
   unconfirmed: "text-amber-700 dark:text-amber-400",
@@ -263,6 +287,15 @@ export function RoomFlowBoard({
 
   function statusLabel(status: FlowNodeStatus): string {
     switch (status) {
+      case "pending_answer":
+      case "pending_summary":
+      case "partial_success":
+      case "delivered":
+        return labels.direction.stage[status];
+      case "request_unconfirmed":
+        return labels.direction.stage.unconfirmed;
+      case "received":
+        return locale === "zh-CN" ? "已接收" : "Received";
       case "running":
         return labels.statusRunning;
       case "delivering":
@@ -565,7 +598,11 @@ export function RoomFlowBoard({
                 const message = node.messageId && node.kind !== "delivery" && !node.hasStreaming
                   ? messagesById?.get(node.messageId) : undefined;
                 const stage = message && requestStage(message);
-                const stageText = stage && labels.direction.stage[stage];
+                const rootStage = message && rootRequestStage(message);
+                const stageText = [
+                  stage && labels.direction.stage[stage] !== statusText && labels.direction.stage[stage],
+                  rootStage && (locale === "zh-CN" ? "根请求 · " : "Root request · ") + labels.direction.stage[rootStage],
+                ].filter(Boolean).join(" · ");
                 const first = idx === 0;
                 const displayName = node.sender.peer?.display_name?.trim() || node.sender.label;
                 const handle = displayName === node.sender.label ? "" : node.sender.label;
@@ -600,6 +637,7 @@ export function RoomFlowBoard({
                     data-turn-count={node.turnCount}
                     data-status={node.status}
                     data-request-stage={stage}
+                    data-root-request-stage={rootStage}
                     data-streaming={node.hasStreaming ? "true" : undefined}
                     data-node-index={idx}
                     ref={(el) => {

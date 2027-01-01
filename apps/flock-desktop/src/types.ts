@@ -403,7 +403,19 @@ export interface SessionFilter {
 
 export type MessagePurpose = "message" | "question" | "progress" | "handoff" | "answer" | "final" | "system";
 
-export interface ChatMessage {
+export type RequestStatus = "pending_answer" | "pending_summary" | "delivered" | "partial_success"
+  | "failed" | "unconfirmed" | "stopped";
+
+export interface RequestProjection {
+  request_id?: string | null;
+  request_status?: RequestStatus | null;
+  request_status_rev?: number | null;
+  root_request_id?: string | null;
+  root_request_status?: RequestStatus | null;
+  root_request_status_rev?: number | null;
+}
+
+export interface ChatMessage extends RequestProjection {
   id: string;
   room_id: string;
   // Optional read projections. WS events and older histories may omit them.
@@ -416,8 +428,6 @@ export interface ChatMessage {
   claimed_now?: boolean | null;
   pending_for?: string[] | null;
   deliveries?: DeliveryRecord[];
-  request_id?: string | null;
-  root_request_id?: string | null;
   turn_id?: string | null;
   parent_turn_id?: string | null;
   round_id?: string | null;
@@ -426,7 +436,6 @@ export interface ChatMessage {
   return_peer?: string | null;
   return_session?: string | null;
   request_stopped?: boolean;
-  request_status?: "pending_answer" | "pending_summary" | "delivered" | null;
   channel_id?: string;
   source_message_id?: string | null;
   from_peer: string;
@@ -447,12 +456,11 @@ export interface MessageSearchHit {
   snippet: string;
 }
 
-export interface DeliveryRecord {
+export interface DeliveryRecord extends RequestProjection {
   id: string;
   message_id: string;
   room_id: string;
   channel_id?: string;
-  request_id?: string | null;
   turn_id?: string | null;
   from_peer: string;
   target_peer: string;
@@ -515,12 +523,10 @@ export interface SendMessageRequest {
   attachments?: Attachment[];
 }
 
-export interface SendMessageResponse {
+export interface SendMessageResponse extends RequestProjection {
   message_id: string;
   room_id: string;
   channel_id: string;
-  request_id?: string | null;
-  root_request_id?: string | null;
   turn_id?: string | null;
   supplement_request_id?: string | null;
   execution_started?: boolean;

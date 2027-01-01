@@ -1,7 +1,7 @@
 import type { DeliveryRecord, PeerStatusSummary } from "@/types";
 import type { RoomItem } from "../../stream/view";
 import type { TimelineV2Labels } from "./labels";
-import { messageReceipts, stopStatus, type StopStatus } from "./roomCoord";
+import { messageReceipts, requestStage, stopStatus, type StopStatus } from "./roomCoord";
 import { resolveStrictSender, type ResolvedSender } from "./sender";
 import { getTotalTokens, resolveMessageUsage, type MessageTokenUsage } from "./tokenUsage";
 
@@ -22,7 +22,8 @@ const ACTIVE_DELIVERY_STATUSES = new Set([
   "remote_waiting",
 ]);
 
-export type FlowNodeStatus = "running" | "failed" | "delivering" | "completed" | "sent" | "cancelled" | StopStatus;
+export type FlowNodeStatus = "running" | "failed" | "delivering" | "completed" | "sent" | "cancelled" | StopStatus
+  | "pending_answer" | "pending_summary" | "partial_success" | "delivered" | "request_unconfirmed" | "received";
 export type FlowNodeKind = "human" | "ai" | "system" | "stream" | "delivery";
 
 export interface FlowNode {
@@ -95,6 +96,7 @@ export function cleanSnippet(text: string, maxLen = 64): string {
 
 function emptyCounts(): Record<FlowNodeStatus, number> {
   return { running: 0, failed: 0, delivering: 0, completed: 0, sent: 0, cancelled: 0,
+    pending_answer: 0, pending_summary: 0, partial_success: 0, delivered: 0, request_unconfirmed: 0, received: 0,
     stopped: 0, unconfirmed: 0, already_failed: 0, already_received: 0 };
 }
 
@@ -248,7 +250,7 @@ export function buildRoomFlowGraph(
     hasActive: boolean;
     lastFailed: boolean;
     lastItem: number;
-    outcome?: StopStatus | "cancelled";
+    outcome?: FlowNodeStatus;
   }> = [];
   const nodesByPeer = new Map<string, number[]>();
   const nodesByPeerSession = new Map<string, number>();
@@ -431,9 +433,10 @@ export function buildRoomFlowGraph(
       deliveriesByMsg.set(message.id, msgDeliveries);
       const flags = nodeDeliveryFlags[nodeIdx];
       flags.lastItem = i;
-      flags.lastFailed = !message.request_stopped && msgDeliveries.some(d => d.status === "failed");
-      flags.hasActive = !message.request_stopped && msgDeliveries.some(d => ACTIVE_DELIVERY_STATUSES.has(d.status));
-      flags.outcome = message.request_stopped ? "stopped"
+      const stage = requestStage(message);
+      flags.lastFailed = stage === "unknown" && msgDeliveries.some(d => d.status === "failed");
+      flags.hasActive = stage === "unknown" && msgDeliveries.some(d => ACTIVE_DELIVERY_STATUSES.has(d.status));
+      flags.outcome = stage === "unconfirmed" ? "request_unconfirmed" : stage !== "unknown" ? stage
         : msgDeliveries.some(d => d.status === "cancelled") ? "cancelled" : undefined;
     }
 
@@ -511,7 +514,8 @@ export function buildRoomFlowGraph(
     const fromNode = itemToNode[i];
     const msgDeliveries = deliveriesByMsg.get(pMsgId) ?? [];
     const item = items[i];
-    const stopped = item.kind === "message" && item.message.request_stopped;
+    const stage = item.kind === "message" ? requestStage(item.message) : "unknown";
+    const stopped = stage === "stopped";
 
     for (const d of msgDeliveries) {
       const targetNorm = normPeer(d.target_peer);
@@ -538,7 +542,8 @@ export function buildRoomFlowGraph(
       const flags = nodeDeliveryFlags[targetNode];
       if (i > flags.lastItem && !tNode.hasStreaming) {
         flags.lastItem = i;
-        flags.outcome = stopped ? stopStatus(d.status) : d.status === "cancelled" ? "cancelled" : undefined;
+        flags.outcome = stopped ? stopStatus(d.status) : d.status === "cancelled" ? "cancelled"
+          : stage !== "unknown" && d.status === "delivered" ? "received" : undefined;
         flags.lastFailed = !stopped && isFailed;
         flags.hasActive = isActive;
         if (tNode.kind === "delivery" || flags.outcome || isActive || isFailed) {

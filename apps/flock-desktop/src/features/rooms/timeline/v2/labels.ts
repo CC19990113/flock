@@ -1,4 +1,4 @@
-import type { DeliveryStatus } from "@/types";
+import type { DeliveryStatus, RequestStatus } from "@/types";
 import type { StopStatus } from "./roomCoord";
 
 export interface TimelineV2Labels {
@@ -40,7 +40,7 @@ export interface TimelineV2Labels {
     required: string; yes: string; no: string; request: string; turn: string;
     noReceipt: string; noProjection: string;
     quote: string; source: string;
-    stage: Record<"unknown" | "pending_answer" | "pending_summary" | "delivered" | "stopped", string>;
+    stage: Record<"unknown" | RequestStatus, string>;
   };
   closeHit: string;
   copyMessage: string;
@@ -178,7 +178,8 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       noReceipt: "No receipt available", noProjection: "Direction missing from history",
       quote: "Direct quote", source: "Source",
       stage: { unknown: "Request status unknown", stopped: "Request stopped", pending_answer: "Awaiting answer",
-        pending_summary: "Awaiting summary", delivered: "Request delivered" },
+        pending_summary: "Awaiting summary", delivered: "Request delivered", partial_success: "Request partially delivered",
+        failed: "Request failed", unconfirmed: "Request outcome unconfirmed" },
     },
     supplement: "Supplement request", searchCurrentChannel: "This channel",
     unsupportedLookup: "This Hub could not locate the original message by ID.",
@@ -317,7 +318,8 @@ export const timelineV2Labels: Record<"en" | "zh-CN", TimelineV2Labels> = {
       required: "你是否需要行动", yes: "需要", no: "无需", request: "请求", turn: "轮次",
       noReceipt: "暂无投递记录", noProjection: "历史记录缺少方向信息",
       quote: "直接引用", source: "来源",
-      stage: { unknown: "请求状态未知", stopped: "请求已停止", pending_answer: "待回答", pending_summary: "待汇总", delivered: "已交付" },
+      stage: { unknown: "请求状态未知", stopped: "请求已停止", pending_answer: "待回答", pending_summary: "待汇总",
+        delivered: "已交付", partial_success: "请求部分交付", failed: "请求失败", unconfirmed: "请求结果未确认" },
     },
     supplement: "补充本请求", searchCurrentChannel: "当前频道",
     unsupportedLookup: "此 Hub 无法按 ID 定位原消息。",

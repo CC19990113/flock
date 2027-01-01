@@ -491,7 +491,99 @@ it("retains a stop for an ID lookup outside the page without advancing the chann
   expect(app.read.mock.calls.at(-1)?.[2]?.before_message_id).toBe(incoming.id);
 });
 
-it("only labels request stages backed by explicit request and turn identity", async () => {
+const group: ChatMessage = {
+  ...request, targets: ["reviewer", "writer"], request_id: request.id, turn_id: null,
+  request_status: "pending_answer", request_status_rev: 0,
+};
+
+it("shows multi-target request progress on the human message in both the board and chat", async () => {
+  const app = await mount(Promise.resolve(page([group], false)));
+  const board = () => app.ui.container.querySelector("[data-flow-node-id]")!;
+  expect(board().getAttribute("data-request-stage")).toBe("pending_answer");
+  expect(board().textContent).toContain("Awaiting answer");
+  await app.first.frame({ type: "delivery_updated", payload: delivered });
+  expect(board().getAttribute("data-request-stage")).toBe("pending_answer");
+  const failed: DeliveryRecord = {
+    ...delivered, id: "writer", target_peer: "writer", status: "failed",
+    request_id: group.id, request_status: "partial_success", request_status_rev: 1,
+  };
+  await app.first.frame({ type: "delivery_updated", payload: failed });
+  expect(board().getAttribute("data-request-stage")).toBe("partial_success");
+  expect(board().textContent).toContain("Request partially delivered");
+  await openChat(app);
+  const panel = () => app.ui.container.querySelector("[data-room-direction]")!;
+  expect(panel().getAttribute("data-request-stage")).toBe("partial_success");
+  expect(panel().textContent).toContain("Request partially delivered");
+  expect(panel().querySelectorAll("[data-target-status]").map(node => node.getAttribute("data-target-status")).sort())
+    .toEqual(["delivered", "failed"]);
+  const retry: DeliveryRecord = { ...failed, attempts: 2, status: "queued", updated_at: failed.updated_at + 1,
+    request_status: "pending_answer", request_status_rev: 2 };
+  await app.first.frame({ type: "delivery_updated", payload: retry });
+  app.read.mockResolvedValue(page([], false));
+  await app.first.snapshot([delivered, failed]);
+  await app.first.frame({ type: "message_updated", payload: group });
+  expect(panel().getAttribute("data-request-stage")).toBe("pending_answer");
+  await app.first.snapshot([{ ...failed, request_status: "unconfirmed", request_status_rev: 3 }]);
+  expect(panel().getAttribute("data-request-stage")).toBe("unconfirmed");
+  await app.first.frame({ type: "delivery_updated", payload: {
+    ...retry, request_status: "stopped", request_status_rev: 4,
+  } });
+  expect(panel().getAttribute("data-request-stage")).toBe("stopped");
+  expect(panel().querySelectorAll("[data-stop-status]").map(node => node.getAttribute("data-stop-status")))
+    .toContain("unconfirmed");
+});
+
+it("updates all messages for the same request, isolating child and other-room projections", async () => {
+  const progress: ChatMessage = { ...incoming, from_peer: "reviewer", request_id: group.id, turn_id: "turn",
+    request_status: "pending_summary", request_status_rev: 1 };
+  const child: ChatMessage = { ...progress, id: "child", request_id: "sub", request_status: "failed",
+    root_request_id: group.id, root_request_status: "partial_success", root_request_status_rev: 2 };
+  const app = await mount(Promise.resolve(page([group], false)));
+  await app.first.frame({ type: "message_created", payload: progress });
+  expect(app.model.messages[0].request_status).toBe("pending_summary");
+  await app.first.frame({ type: "message_created", payload: child });
+  await app.first.frame({ type: "message_updated", payload: { ...group, room_id: other.id, id: inB.id,
+    request_status: "stopped", request_status_rev: 99 } });
+  const states = () => app.model.messages.filter(m => m.room_id === room.id).map(m => m.request_status);
+  expect(states()).toEqual(["partial_success", "partial_success", "failed"]);
+  await app.first.frame({ type: "delivery_updated", payload: {
+    ...delivered, message_id: child.id, id: "child-delivery", request_id: "sub",
+    request_status: "pending_answer", request_status_rev: 2,
+    root_request_id: group.id, root_request_status: "delivered", root_request_status_rev: 3,
+  } });
+  await app.first.frame({ type: "message_updated", payload: child });
+  expect(states()).toEqual(["delivered", "delivered", "pending_answer"]);
+  await openChat(app);
+  const panel = app.ui.container.querySelector('[data-message-id="child"]')!.querySelector("[data-room-direction]")!;
+  expect(panel.getAttribute("data-request-stage")).toBe("pending_answer");
+  expect(panel.getAttribute("data-root-request-stage")).toBe("delivered");
+  expect(panel.textContent).toContain("Request delivered");
+});
+
+it("keeps known request outcomes on conflicting equal revisions and propagates legacy stops", async () => {
+  const progress = { ...incoming, request_id: group.id, turn_id: "turn" };
+  const app = await mount(Promise.resolve(page([group, progress], false)));
+  await app.first.frame({ type: "delivery_updated", payload: { ...delivered,
+    request_id: group.id, request_status: "delivered", request_status_rev: 0 } });
+  expect(app.model.messages.map(row => row.request_status)).toEqual(["pending_answer", "pending_answer"]);
+  await app.first.frame({ type: "message_updated", payload: { ...progress, request_stopped: true } });
+  await app.first.frame({ type: "message_updated", payload: group });
+  await openChat(app);
+  expect(app.ui.container.querySelectorAll("[data-room-direction]").map(node => node.getAttribute("data-request-stage")))
+    .toEqual(["stopped", "stopped"]);
+});
+
+it("keeps a request update received before the first historical page", async () => {
+  const history = Promise.withResolvers<ChatMessage[]>();
+  const app = await mount(history.promise);
+  await app.first.frame({ type: "delivery_updated", payload: { ...delivered,
+    request_id: group.id, request_status: "failed", request_status_rev: 5 } });
+  await app.first.frame({ type: "delivery_updated", payload: { ...delivered, updated_at: delivered.updated_at + 1 } });
+  await act(async () => history.resolve(page([group], false)));
+  expect(app.model.messages[0]).toMatchObject({ request_status: "failed", request_status_rev: 5 });
+});
+
+it("only labels request stages backed by explicit request identity", async () => {
   const stages = ["pending_answer", "pending_summary", "delivered"] as const;
   const rows = stages.map((request_status, i) => ({
     ...request, id: "stage-" + i, request_id: "req-" + i, turn_id: "turn-" + i, request_status,

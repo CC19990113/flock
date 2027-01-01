@@ -49,7 +49,7 @@ import { copyToClipboard, localSession, openSession } from "../view/session";
 import { AttachmentsBar } from "./AttachmentsBar";
 import { getTimelineV2Labels } from "./labels";
 import { resolveAvatarUrl, resolveStrictSender } from "./sender";
-import { messageReceipts, roomDirection, stopAction, stopStatus, type RoomControl } from "./roomCoord";
+import { messageReceipts, requestStage, roomDirection, stopAction, stopStatus, type RoomControl } from "./roomCoord";
 import {
   formatCompactTokens,
   formatUsageTooltip,
@@ -112,11 +112,11 @@ const DELIVERING_STATUSES = new Set<DeliveryStatus>([
 
 function deriveCardStatus(
   isStreaming: boolean,
-  stopped: boolean,
+  stage: ReturnType<typeof requestStage>,
   deliveries: readonly DeliveryRecord[] | undefined,
   labels: ReturnType<typeof getTimelineV2Labels>,
 ): {
-  key: "running" | "failed" | "delivering" | "completed" | "stopped" | "cancelled";
+  key: "running" | "failed" | "delivering" | "completed" | "cancelled" | Exclude<typeof stage, "unknown">;
   label: string;
   color: "accent" | "danger" | "warning" | "success";
   pulse: boolean;
@@ -129,8 +129,9 @@ function deriveCardStatus(
       pulse: true,
     };
   }
-  if (stopped) {
-    return { key: "stopped", label: labels.direction.stage.stopped, color: "warning", pulse: false };
+  if (stage !== "unknown") {
+    return { key: stage, label: labels.direction.stage[stage], pulse: false,
+      color: stage === "delivered" ? "success" : stage === "failed" ? "danger" : "warning" };
   }
   if (deliveries?.some((d) => d.status === "failed")) {
     return {
@@ -223,8 +224,9 @@ export const MessageV2 = memo(function MessageV2({
 
   const message = item.kind === "message" ? item.message : undefined;
   const deliveries = message ? messageReceipts(message, queueDeliveries) : queueDeliveries;
-  const deliveryActions = message?.request_stopped ? { ...actions, readOnly: true } : actions;
-  const stop = message && !message.request_stopped && onStopRequest ? stopAction(message) : undefined;
+  const stage = message ? requestStage(message) : "unknown";
+  const deliveryActions = stage === "stopped" ? { ...actions, readOnly: true } : actions;
+  const stop = message && stage !== "stopped" && onStopRequest ? stopAction(message) : undefined;
   const stream = item.kind === "stream" ? item.stream : undefined;
   const rawFromPeer = message ? message.from_peer : stream?.peer_id;
   const roomId = message ? message.room_id : stream!.room_id;
@@ -391,7 +393,7 @@ export const MessageV2 = memo(function MessageV2({
         <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-[11px] text-destructive"
           onPress={() => onStopRequest(stop)}>{labels.control.title.stop}</Button>
       )}
-      {message?.request_id?.trim() && !message.request_stopped && sender.isHuman && onSupplement && (
+      {message?.request_id?.trim() && stage !== "stopped" && sender.isHuman && onSupplement && (
         <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-[11px] text-primary"
           onPress={() => onSupplement(message)}>{labels.supplement}</Button>
       )}
@@ -506,7 +508,7 @@ export const MessageV2 = memo(function MessageV2({
   }
 
   // Card-separated, default-collapsed AI replies (and subtle muted cards for system/unknown notices)
-  const cardStatus = deriveCardStatus(Boolean(stream), Boolean(message?.request_stopped), deliveries, labels);
+  const cardStatus = deriveCardStatus(Boolean(stream), stage, deliveries, labels);
   const formattedTime = formatTimestamp(timestamp, resolvedLocale);
 
   function handleToggleCard(event: MouseEvent<HTMLButtonElement>) {
@@ -779,6 +781,7 @@ function Direction({ message, deliveries }: {
   const { t, resolvedLocale } = usePreferences();
   const { direction: labels, control } = getTimelineV2Labels(resolvedLocale);
   const view = roomDirection(message, deliveries);
+  const stopped = view.stage === "stopped";
   const purpose = resolvedLocale === "zh-CN"
     ? { message: "发言", question: "提问", progress: "进度", handoff: "移交", answer: "成员答复", final: "最终交付", system: "系统事件" }
     : { message: "Message", question: "Question", progress: "Progress", handoff: "Handoff", answer: "Member answer", final: "Final result", system: "System event" };
@@ -786,7 +789,8 @@ function Direction({ message, deliveries }: {
   const action = view.required === undefined ? labels.unknown : view.required ? labels.yes : labels.no;
   return (
     <details data-room-direction="" data-action-required={String(view.required ?? "unknown")}
-      data-request-stage={view.stage} className="mx-3 my-1 break-words text-xs text-muted-foreground">
+      data-request-stage={view.stage} data-root-request-stage={view.rootStage}
+      className="mx-3 my-1 break-words text-xs text-muted-foreground">
       <summary className="cursor-pointer">
         {message.purpose && <strong>{purpose[message.purpose]} · </strong>}
         {view.actor ?? labels.unknown} → {list(view.targets)} · {labels.stage[view.stage]}
@@ -799,22 +803,23 @@ function Direction({ message, deliveries }: {
           ? labels.unknown : view.claimedNow ? labels.claimed : labels.unclaimed}</div>
         <div>{labels.request} {view.request ?? labels.unknown} · {labels.turn} {view.turn ?? labels.unknown}</div>
         {message.from_session && <div>{message.from_peer} · {message.from_session}</div>}
-        {message.root_request_id && <div>{resolvedLocale === "zh-CN" ? "根请求" : "Root request"} · {message.root_request_id}</div>}
+        {message.root_request_id && <div>{resolvedLocale === "zh-CN" ? "根请求" : "Root request"} · {message.root_request_id}
+          {view.rootStage && <> · {labels.stage[view.rootStage]}</>}</div>}
         {message.parent_turn_id && <div>{resolvedLocale === "zh-CN" ? "父执行" : "Parent turn"} · {message.parent_turn_id}</div>}
         {message.round_id && <div>{resolvedLocale === "zh-CN" ? "讨论轮次" : "Discussion round"} · {message.round_id}</div>}
         {message.return_peer && <div>{resolvedLocale === "zh-CN" ? "回程" : "Return to"} · {[
           message.return_peer, message.return_session, message.return_channel_id, message.return_message_id,
         ].filter(Boolean).join(" · ")}</div>}
         {view.receipts.map(d => {
-          const outcome = message.request_stopped ? stopStatus(d.status) : undefined;
+          const outcome = stopped ? stopStatus(d.status) : undefined;
           return <div key={d.id} data-target-status={d.status} data-stop-status={outcome}>
             {[d.target_peer, d.target_session, d.model, t.rooms.deliveryStatus[d.status] ?? labels.unknown,
               outcome && control.stopStatus[outcome], d.remote_wait_reason || d.wait_reason, d.last_error].filter(Boolean).join(" · ")}
           </div>;
         })}
         {view.missing.map(peer => (
-          <div key={peer} data-target-status="unknown" data-stop-status={message.request_stopped ? "unconfirmed" : undefined}>
-            {peer} · {message.request_stopped ? control.stopStatus.unconfirmed : labels.unknown} ({labels.noReceipt})
+          <div key={peer} data-target-status="unknown" data-stop-status={stopped ? "unconfirmed" : undefined}>
+            {peer} · {stopped ? control.stopStatus.unconfirmed : labels.unknown} ({labels.noReceipt})
           </div>
         ))}
       </div>

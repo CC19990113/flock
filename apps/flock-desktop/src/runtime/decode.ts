@@ -40,19 +40,24 @@ const room = (v: unknown) => strings("id", "title")(v) &&
 const worktree = (v: unknown) => record(v) && strings("id", "path")(v.record);
 const session = strings("peer_id", "session_id", "run_state");
 const tokenUsage = (value: unknown) => value == null || record(value);
-const delivery = strings("id", "message_id", "room_id", "from_peer", "target_peer", "status");
 const optionalIdentity = (value: unknown) => value == null || optionalId(value);
 const optionalFlag = (value: unknown) => value == null || typeof value === "boolean";
+const requestProjection = (v: Row) => optionalIdentity(v.request_id) && optionalIdentity(v.root_request_id) &&
+  optionalString(v.request_status) && optionalString(v.root_request_status) &&
+  (v.request_status_rev == null || count(v.request_status_rev)) &&
+  (v.root_request_status_rev == null || count(v.root_request_status_rev));
+const delivery = (v: unknown): v is Row =>
+  strings("id", "message_id", "room_id", "from_peer", "target_peer", "status")(v) && requestProjection(v);
 const message = (v: unknown) => strings("id", "room_id", "from_peer", "content")(v) &&
   optionalId(v.id) && optionalId(v.room_id) && optionalId(v.channel_id) &&
   (v.message_id === undefined || v.message_id === v.id) &&
-  [v.source_message_id, v.actor, v.expected_reply_to, v.request_id, v.root_request_id,
+  [v.source_message_id, v.actor, v.expected_reply_to,
     v.turn_id, v.parent_turn_id, v.round_id, v.return_channel_id, v.return_message_id,
     v.return_peer, v.return_session].every(optionalIdentity) &&
   [v.targets, v.requires_action_for, v.pending_for].every(ids => ids == null ||
     list(ids, id => typeof id === "string" && id.trim() !== "")) &&
   optionalFlag(v.claimed_now) && optionalFlag(v.action_required) &&
-  optionalString(v.request_status) && optionalString(v.purpose) &&
+  requestProjection(v) && optionalString(v.purpose) &&
   (v.request_stopped === undefined || typeof v.request_stopped === "boolean") &&
   (v.deliveries === undefined || list(v.deliveries, row => delivery(row) &&
     row.room_id === v.room_id && row.message_id === v.id)) &&

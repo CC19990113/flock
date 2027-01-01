@@ -893,7 +893,9 @@ if (process.env.FLOCK_TEST_HUB_URL) {
     socket.onmessage = ({ data }) => {
       const event = decodeWsEvent(JSON.parse(String(data)));
       if (event?.type === "snapshot") ready.resolve();
-      if (event?.type === "message_created" && event.payload.room_id === roomId) inbox.set(event.payload.id, event.payload);
+      if ((event?.type === "message_created" || event?.type === "message_updated") && event.payload.room_id === roomId) {
+        inbox.set(event.payload.id, event.payload);
+      }
     };
     socket.onerror = () => ready.reject(new Error("Room demo WS connection failed"));
     try {
@@ -987,6 +989,13 @@ if (process.env.FLOCK_TEST_HUB_URL) {
         return;
       }
       if (phase === "T22B" && env.FLOCK_TEST_RESULT_ID && env.FLOCK_TEST_REVIEW_ID) {
+        const first = history.find(row => row.from_peer === "human" && row.request_id === row.id &&
+          row.content === "检查项目并给出最终结论");
+        expect(first?.request_status).toBe("delivered");
+        expect(first?.request_status_rev).toBeGreaterThanOrEqual(0);
+        const panel = ui.container.querySelector(`[data-message-id="${first!.id}"]`)!.querySelector("[data-room-direction]")!;
+        expect(panel.getAttribute("data-request-stage")).toBe("delivered");
+        expect(panel.textContent).toContain("Request delivered");
         expect(rows()).toContain(env.FLOCK_TEST_RESULT_ID);
         expect(current.summary?.source_message_id).toBe(env.FLOCK_TEST_REVIEW_ID);
         async function quote(id: string) {
@@ -1040,15 +1049,29 @@ if (process.env.FLOCK_TEST_HUB_URL) {
       const repeated = await api.sendHumanMessage(roomId, body);
       expect(repeated.message_id).toBe(result.message_id);
       expect(repeated.deliveries.map(d => d.id)).toEqual(result.deliveries.map(d => d.id));
-      await vi.waitFor(() => expect(inbox.has(result.message_id)).toBe(true), { timeout: 8000 });
-      const ws = inbox.get(result.message_id)!;
-      const [stored] = await api.listRoomMessages(roomId, 1, { message_id: result.message_id });
+      const [ws, stored] = await vi.waitFor(async () => {
+        const live = inbox.get(result.message_id);
+        expect(live).toBeDefined();
+        const [saved] = await api.listRoomMessages(roomId, 1, { message_id: result.message_id });
+        if (phase === "T22A") {
+          for (const row of [live!, saved]) {
+            expect(row.request_status).toBe("pending_answer");
+            expect(row.request_status_rev).toBeGreaterThanOrEqual(0);
+          }
+        }
+        return [live!, saved];
+      }, { timeout: 8000 });
       expect(ws.request_id).toBeTruthy();
       expect(stored.request_id).toEqual(ws.request_id);
       for (const row of [ws, stored]) {
         expect(row.channel_id).toBe("main");
         expect(row.content).toBe(text);
         await render([row], { deliveries: row.deliveries ?? [] });
+        if (phase === "T22A") {
+          const panel = ui.container.querySelector(`[data-message-id="${row.id}"]`)!.querySelector("[data-room-direction]")!;
+          expect(panel.getAttribute("data-request-stage")).toBe("pending_answer");
+          expect(panel.textContent).toContain("Awaiting answer");
+        }
         expect(messageAction(ui, row.id, "Stop request")).toBeDefined();
         expect(messageAction(ui, row.id, "Supplement request")).toBeDefined();
         await ui.fire(messageAction(ui, row.id, "Stop request")!, "click");

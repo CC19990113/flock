@@ -34,7 +34,9 @@ import type {
   SessionRef, SleepStatusPayload, UpdateRoomRequest, RoomSummaryWriteRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
 import type { ReadKey } from "./messages";
-import { bindRoomStore, compareRoomSummary, mergeRoomList, mergeRoomMessage, withRoomSummary, type RoomChanges } from "./rooms";
+import {
+  bindRoomStore, compareRoomSummary, mergeRoomList, mergeRoomMessage, updateRoomHistory, withRoomSummary, type RoomChanges,
+} from "./rooms";
 
 const ONBOARDING_DONE_KEY = "flock.desktop.onboardingCompleted.v1";
 const ONBOARDING_STATE_KEY = "flock.desktop.onboardingState.v1";
@@ -239,7 +241,7 @@ export function useDesktopController(scopeId: number) {
     renderChannel("main");
     renderSelection(id);
   }, [leaveRoom]);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [{ messages }, setMessages] = useReducer(updateRoomHistory, { messages: [], outcomes: new Map() });
   const [messageReads, setMessageReads] = useState(() => createResourceStore<{ items: ChatMessage[] }>(
     async () => { throw new Error("No room selected"); }
   ));
@@ -265,6 +267,7 @@ export function useDesktopController(scopeId: number) {
     setMessages(previous => mergeRoomPage(previous, id, [message], "latest"));
   }, [scopeId, rememberMessageReceipts, roomStore]);
   const mergeDeliveries = useCallback((rows: DeliveryRecord[], snapshot: boolean) => {
+    setMessages({ deliveries: rows });
     const updates = new Map<string, DeliveryRecord>();
     for (const row of rows) {
       const latest = newerDelivery(receipts.current.get(row.id), row);
@@ -333,7 +336,7 @@ export function useDesktopController(scopeId: number) {
       for (const [id, row] of receipts.current) {
         if (removed.has(row.room_id)) receipts.current.delete(id);
       }
-      setMessages(prev => prev.filter(message => !removed.has(message.room_id)));
+      setMessages({ removed });
       setApprovalAlerts(prev => prev.filter(alert => !alert.room_id || !removed.has(alert.room_id)));
     }
     setRooms(next);

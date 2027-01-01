@@ -99,6 +99,26 @@ describe("cleanSnippet", () => {
 });
 
 describe("buildRoomFlowGraph (cyclic session-collapsed)", () => {
+  it("distinguishes the request outcome from per-target receipts and unconfirmed stops", () => {
+    const item = msgItem("m", "human", "request", 10);
+    if (item.kind !== "message") throw new Error("expected a message");
+    item.message.request_id = "m";
+    item.message.turn_id = null;
+    item.message.deliveries = [
+      delivery("ok", "m", "human", "agent-b", "delivered"), delivery("err", "m", "human", "agent-c", "failed"),
+    ];
+    for (const stage of ["pending_answer", "pending_summary", "partial_success", "failed", "unconfirmed", "delivered"] as const) {
+      item.message.request_status = stage;
+      const graph = buildRoomFlowGraph([item], [], peers, labels, "You");
+      expect(graph.nodes.map(n => n.status)).toEqual([
+        stage === "unconfirmed" ? "request_unconfirmed" : stage, "received", "failed",
+      ]);
+    }
+    item.message.request_status = "stopped";
+    expect(buildRoomFlowGraph([item], [], peers, labels, "You").nodes.map(n => n.status))
+      .toEqual(["stopped", "already_received", "already_failed"]);
+  });
+
   it("keeps per-session stop evidence after reopening even without live queue rows", () => {
     const item = msgItem("m", "human", "request", 10);
     if (item.kind !== "message") throw new Error("expected a message");
