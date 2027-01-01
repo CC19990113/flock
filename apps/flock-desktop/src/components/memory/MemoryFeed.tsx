@@ -32,6 +32,7 @@ import type {
 } from "../../types";
 import { feedKey, validFile, type FeedPage } from "../../features/sessiongraph/query/model/feed";
 import { MemoryWarnings } from "./MemoryDashboard";
+import { RetrievalBadge, ScoreBreakdownPill } from "./MemoryRetrievalBadges";
 import { HighlightedSnippet } from "./MarkdownLite";
 import {
   buildCardDigestMarkdown,
@@ -143,6 +144,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   entryKindLabel,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const locale = resolvedLocale === "zh-CN" ? "zh" : "en";
   const isTouchedMode = searchMode === "touched";
   const isQueryMode = activeQuery.length > 0 || isTouchedMode;
 
@@ -633,22 +635,24 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   chars: feed?.totalChars ?? 0,
                 })}
               </span>
-              <UiTooltip content={vectorUsed === true ? t.sessiongraph.modeRecallHint : degradedReason || vectorStatus || "BM25"}>
-                <Badge
-                  variant={vectorUsed === true ? "default" : "secondary"}
-                  className={cn(
-                    "font-mono text-[10px]",
-                    vectorUsed === true && "bg-indigo-500/14 text-indigo-700 dark:bg-indigo-400/20 dark:text-indigo-200"
-                  )}
-                >
-                  {vectorUsed === true
-                    ? (resolvedLocale === "zh-CN" ? "混合检索 · 512d RRF" : "Hybrid · 512d RRF")
-                    : degradedReason || vectorStatus
-                      ? `BM25 · ${degradedReason || vectorStatus}`
-                      : "BM25"}
-                  {vectorUsed === true && typeof vectorCount === "number" ? ` (${vectorCount})` : ""}
-                </Badge>
-              </UiTooltip>
+              {feed?.retrieval ? <RetrievalBadge retrieval={feed.retrieval} /> : (
+                <UiTooltip content={vectorUsed === true ? t.sessiongraph.modeRecallHint : degradedReason || vectorStatus || "BM25"}>
+                  <Badge
+                    variant={vectorUsed === true ? "default" : "secondary"}
+                    className={cn(
+                      "font-mono text-[10px]",
+                      vectorUsed === true && "bg-indigo-500/14 text-indigo-700 dark:bg-indigo-400/20 dark:text-indigo-200"
+                    )}
+                  >
+                    {vectorUsed === true
+                      ? (resolvedLocale === "zh-CN" ? "混合检索 · 512d RRF" : "Hybrid · 512d RRF")
+                      : degradedReason || vectorStatus
+                        ? `BM25 · ${degradedReason || vectorStatus}`
+                        : "BM25"}
+                    {vectorUsed === true && typeof vectorCount === "number" ? ` (${vectorCount})` : ""}
+                  </Badge>
+                </UiTooltip>
+              )}
             </div>
             {truncated && <Badge variant="secondary">{t.sessiongraph.truncatedNote}</Badge>}
           </div>
@@ -720,6 +724,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                       </div>
                     </div>
 
+                    <ScoreBreakdownPill score={card.score_breakdown} locale={locale} />
                     <div className="flex flex-col gap-1.5 text-xs leading-relaxed">
                       {segments.length > 0 ? (
                         segments.map((seg, i) =>
@@ -886,6 +891,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                 total: totalHits,
               })}
             </span>
+            <RetrievalBadge retrieval={feed?.retrieval} />
             {truncated && <Badge variant="secondary">{t.sessiongraph.truncatedNote}</Badge>}
           </div>
 
@@ -939,6 +945,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                     <div className="text-xs leading-relaxed text-foreground/90 break-words [&_mark.sg-highlight]:rounded-xs [&_mark.sg-highlight]:bg-indigo-500/20 [&_mark.sg-highlight]:px-0.5 [&_mark.sg-highlight]:font-medium [&_mark.sg-highlight]:text-indigo-900 dark:[&_mark.sg-highlight]:bg-indigo-400/28 dark:[&_mark.sg-highlight]:text-indigo-100">
                       <HighlightedSnippet text={hit.snippet} />
                     </div>
+                    <ScoreBreakdownPill score={hit.score_breakdown} locale={locale} />
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px]">

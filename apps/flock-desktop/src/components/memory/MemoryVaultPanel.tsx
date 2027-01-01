@@ -3,6 +3,8 @@ import { BookOpen, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { api, ApiError, createVaultApi } from "../../api";
 import { LearningReview } from "./LearningReview";
 import { ConflictReview } from "./ConflictReview";
+import { RetrievalBadge, ScoreBreakdownPill } from "./MemoryRetrievalBadges";
+import type { MemoryRetrieval, MemoryScoreBreakdown } from "./memoryModelApi";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -31,7 +33,9 @@ export type {
 
 const scopes = ["global", "workspace", "agent", "shared"] as const;
 const kinds = ["user", "feedback", "project", "reference"] as const;
-type RecallCard = { title?: string; digest: string; source?: string; sessionId?: string };
+type RecallCard = {
+  title?: string; digest: string; source?: string; sessionId?: string; score_breakdown?: MemoryScoreBreakdown;
+};
 type Client = (url: string, init: RequestInit) => Promise<Response>;
 type Lang = "en" | "zh";
 export interface MemoryVaultPanelProps {
@@ -40,6 +44,7 @@ export interface MemoryVaultPanelProps {
   online?: boolean;
   lang?: Lang;
   fallbackCards?: readonly RecallCard[];
+  fallbackRetrieval?: MemoryRetrieval;
   recallCards?: readonly RecallCard[];
 }
 
@@ -534,6 +539,7 @@ export function MemoryVaultPanel({
   online = true,
   lang = "en",
   fallbackCards,
+  fallbackRetrieval,
   recallCards,
 }: MemoryVaultPanelProps) {
   const id = useId();
@@ -854,6 +860,7 @@ export function MemoryVaultPanel({
               {zh ? "重试连接" : "Retry connection"}
             </Button>
           </div>
+          <RetrievalBadge retrieval={fallbackRetrieval} />
           {!cards.length && (
             <p className="text-xs text-muted-foreground">
               {zh ? "暂无召回卡片" : "No recall cards available"}
@@ -865,6 +872,7 @@ export function MemoryVaultPanel({
                 <strong className="text-xs font-semibold text-foreground">
                   {card.title || card.source || card.sessionId}
                 </strong>
+                <ScoreBreakdownPill score={card.score_breakdown} locale={lang} />
                 <div className="text-xs text-muted-foreground">{card.digest}</div>
               </article>
             ))}
@@ -954,6 +962,7 @@ export function MemoryVaultPanel({
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <strong className="font-mono text-xs font-semibold text-foreground">MEMORY.md</strong>
+                  <RetrievalBadge retrieval={snapshot.retrieval} />
                   <Age item={snapshot} zh={zh} />
                 </div>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1051,6 +1060,7 @@ export function MemoryVaultPanel({
                             )}
                             <Age item={note} zh={zh} />
                           </span>
+                          <ScoreBreakdownPill score={note.score_breakdown} locale={lang} />
                         </button>
                       );
                     })}

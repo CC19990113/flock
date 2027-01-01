@@ -1262,6 +1262,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         <div className="min-h-0 flex-1 overflow-hidden" hidden={!vaultVisible}>
           <MemoryVaultPanel online={online && memoryModuleActive} lang={resolvedLocale === "zh-CN" ? "zh" : "en"}
             localWorkspaces={nodeFilter === "local" ? workspaces.map(ws => ws.workspace) : []}
+            fallbackRetrieval={feed?.cards.length ? feed.retrieval : undefined}
             fallbackCards={feed?.cards.length ? feed.cards : recentErrors} />
         </div>
       )}
@@ -1346,6 +1347,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           {!selected || !online ? (
             <MemoryDashboard
               online={online}
+              showModelSettings={memoryModuleActive && nodeFilter === "local"}
               errorMsg={diagnostic(metaError ?? metaRetryError ?? workspaceError ?? dashboardError)}
               warnings={showTimeline ? mergeWarnings(warnings, feed) : warnings}
               busy={retryingMeta || recentErrorsLoading || loadingMoreResults}
