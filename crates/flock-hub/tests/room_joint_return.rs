@@ -305,6 +305,12 @@ async fn next_message(ws: &mut UiSocket, kind: &str) -> Value {
             let event = ws.next().await.unwrap().unwrap();
             if event.is_text() {
                 let frame: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+                if matches!(
+                    frame["type"].as_str(),
+                    Some("message_created" | "message_updated")
+                ) {
+                    assert_eq!(frame["type"], kind, "unexpected message event: {frame}");
+                }
                 if frame["type"] == kind {
                     return frame["payload"].clone();
                 }
@@ -350,7 +356,15 @@ async fn t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usa
             None
         };
         let native = h.finish(&d, turn, SID).await;
-        let frame = next_message(&mut socket, "message_created").await;
+        let frame = next_message(
+            &mut socket,
+            if first {
+                "message_updated"
+            } else {
+                "message_created"
+            },
+        )
+        .await;
         assert_eq!(frame["id"], native.id);
         assert_eq!(frame["channel_id"], "main");
         assert_eq!(frame["turn_id"], d.id);
@@ -361,7 +375,7 @@ async fn t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usa
             Some(tool) => tool,
             None => {
                 let tool = h.explicit_final(&d.message_id, body).await;
-                let amended = next_message(&mut socket, "message_created").await;
+                let amended = next_message(&mut socket, "message_updated").await;
                 assert_eq!(amended["id"], native.id);
                 assert_eq!(amended["token_usage"]["total_tokens"], 13);
                 assert_eq!(

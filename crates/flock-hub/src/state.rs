@@ -1454,6 +1454,18 @@ impl HubState {
     }
 
     pub fn broadcast_message_created(&self, message: ChatMessage) {
+        self.broadcast_channel_message(message, WsUiEvent::MessageCreated);
+    }
+
+    pub(crate) fn broadcast_message_updated(&self, message: ChatMessage) {
+        self.broadcast_channel_message(message, WsUiEvent::MessageUpdated);
+    }
+
+    fn broadcast_channel_message(
+        &self,
+        message: ChatMessage,
+        event: fn(ChannelMessage) -> WsUiEvent,
+    ) {
         let channel_id = match self.store.message_channel_id(&message.room_id, &message.id) {
             Ok(Some(id)) => id,
             Ok(None) => {
@@ -1474,7 +1486,7 @@ impl HubState {
                 return;
             }
         };
-        self.broadcast_ui(WsUiEvent::MessageCreated(ChannelMessage {
+        self.broadcast_ui(event(ChannelMessage {
             message,
             channel_id,
         }));

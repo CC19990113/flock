@@ -3600,7 +3600,7 @@ async fn send_runtime_request(
                 usage,
             )
         {
-            state.broadcast_message_created(updated);
+            state.broadcast_message_updated(updated);
         }
     };
     if let Some(ref reply) = outcome.direct_reply {
@@ -3843,7 +3843,7 @@ fn handoff_notice(reply: &ChatMessage, reason: &str) -> ChatMessage {
 fn refresh_return_messages(state: &HubState, ids: Vec<String>) {
     for id in ids {
         if let Ok(Some(updated)) = state.store.get_message(&id) {
-            state.broadcast_message_created(updated);
+            state.broadcast_message_updated(updated);
         }
     }
 }

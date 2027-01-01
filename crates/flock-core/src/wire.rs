@@ -494,6 +494,8 @@ pub enum WsUiEvent {
     SessionUpdated(SessionRef),
     SessionsBatch(SessionsBatchPayload),
     MessageCreated(ChannelMessage),
+    /// Existing message metadata changed. No new work or notification.
+    MessageUpdated(ChannelMessage),
     RoomUpdated(Room),
     RoomDeleted(RoomDeletedPayload),
     DeliveryUpdated(DeliveryRecord),

@@ -146,6 +146,7 @@ const payloads: Record<WsUiEvent["type"], Guard> = {
   sessions_batch: (v) => strings("peer_id")(v) &&
     list(v.sessions, (item) => session(item) && item.peer_id === v.peer_id),
   message_created: message,
+  message_updated: message,
   room_updated: room,
   room_deleted: identified,
   delivery_updated: delivery,

@@ -1006,7 +1006,7 @@ async fn send_ui_text(socket: &mut UiSink, text: String) -> Result<()> {
 
 fn serialize_ui_event(state: &HubState, event: &WsUiEvent) -> Result<String> {
     match event {
-        WsUiEvent::MessageCreated(row) => {
+        WsUiEvent::MessageCreated(row) | WsUiEvent::MessageUpdated(row) => {
             let mut messages = crate::inbox::format_room_messages(
                 &state.store,
                 std::slice::from_ref(&row.message),
@@ -1016,7 +1016,11 @@ fn serialize_ui_event(state: &HubState, event: &WsUiEvent) -> Result<String> {
                 // Keep the channel even if the row has aged out since broadcast.
                 payload["channel_id"] = Value::String(row.channel_id.clone());
                 return Ok(serde_json::to_string(&serde_json::json!({
-                    "type": "message_created",
+                    "type": if matches!(event, WsUiEvent::MessageUpdated(_)) {
+                        "message_updated"
+                    } else {
+                        "message_created"
+                    },
                     "payload": payload,
                 }))?);
             }

@@ -355,6 +355,7 @@ it.each(["final", "message"] as const)("T10 reprojects an answer as %s without a
     for (const [frame] of frames.mock.calls.slice()) frame(1);
   });
   const push = (payload: ChatMessage) => app.first.frame({ type: "message_created", payload });
+  const amend = (payload: ChatMessage) => app.first.frame({ type: "message_updated", payload });
   await push({ ...answer, attachments: undefined } as unknown as ChatMessage);
   expect(app.model.messages.at(-1)?.attachments).toEqual([]);
   const row = () => app.ui.container.querySelector('[data-message-id="incoming"]')!;
@@ -371,9 +372,11 @@ it.each(["final", "message"] as const)("T10 reprojects an answer as %s without a
   // of the initial answer, retaining the same expanded card and row key.
   expect(app.read.mock.calls.at(-1)?.[2]?.after_message_id).toBe(request.id);
   if (purpose === "final") {
-    await push({ ...answer, purpose });
-    await push({ ...answer, token_usage: revised.token_usage });
-    await push({ ...answer, attachments: revised.attachments });
+    await amend({ ...answer, purpose });
+    await amend({ ...answer, token_usage: revised.token_usage });
+    await amend({ ...answer, attachments: revised.attachments });
+    await amend(revised);
+    expect(app.model.messages).toEqual([request, revised]);
   }
   await act(async () => late.resolve(page([purpose === "message" ? revised : answer], false)));
   expect(app.model.messages).toEqual([request, revised]);

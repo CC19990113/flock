@@ -1001,6 +1001,7 @@ export type WsUiEvent =
   | { type: "session_updated"; payload: SessionRef }
   | { type: "sessions_batch"; payload: SessionsBatchPayload }
   | { type: "message_created"; payload: ChatMessage }
+  | { type: "message_updated"; payload: ChatMessage }
   | { type: "room_updated"; payload: Room }
   | { type: "room_deleted"; payload: RoomDeletedPayload }
   | { type: "delivery_updated"; payload: DeliveryRecord }

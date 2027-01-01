@@ -882,12 +882,22 @@ async fn t11_explicit_reply_and_repeated_dsh_completion_publish_once() {
         Some(33)
     );
     let mut published = Vec::new();
+    let mut updated = Vec::new();
     while let Ok(event) = ui.try_recv() {
-        if let WsUiEvent::MessageCreated(row) = event {
-            published.push(row.message.id);
+        match event {
+            WsUiEvent::MessageCreated(row) => published.push(row.message.id),
+            WsUiEvent::MessageUpdated(row) => {
+                assert_eq!(row.channel_id, "main");
+                updated.push((
+                    row.message.id,
+                    row.message.token_usage.unwrap().total_tokens,
+                ));
+            }
+            _ => {}
         }
     }
-    assert_eq!(published, [sent.message_id]);
+    assert_eq!(published, [sent.message_id.clone()]);
+    assert_eq!(updated, [(sent.message_id, 33)]);
 }
 
 #[tokio::test]

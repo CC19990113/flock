@@ -1050,6 +1050,7 @@ export function useDesktopController(scopeId: number) {
         replaceRooms(roomsRef.current.filter(r => r.id !== deletedId), deletedId);
         break;
       }
+      case "message_updated":
       case "message_created": {
         const msg = parsed.payload;
         rememberMessageReceipts(msg);

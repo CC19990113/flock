@@ -1064,6 +1064,36 @@ pub async fn rotate_inbound_webhook_token(
 mod tests {
     use super::*;
 
+    #[test]
+    fn t11_room_usage_and_purpose_changes_do_not_repeat_the_creation_webhook() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = WebhookRuntime::from_store(&FlockStore::open(dir.path()).unwrap());
+        let row = flock_core::ChannelMessage {
+            message: flock_core::ChatMessage {
+                id: "original".into(),
+                room_id: "project".into(),
+                from_peer: "dsh".into(),
+                from_session: Some("native".into()),
+                content: "done".into(),
+                reply_to: Some("parent".into()),
+                hop_count: 1,
+                attachments: vec![],
+                created_at: 1,
+                token_usage: None,
+            },
+            channel_id: "review".into(),
+        };
+        assert!(matches!(
+            hooks.map_ui_event(&WsUiEvent::MessageCreated(row.clone())),
+            Some((WebhookEventKind::RoomMessageCreated, _))
+        ));
+        assert!(
+            hooks
+                .map_ui_event(&WsUiEvent::MessageUpdated(row))
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn inbound_goal_uses_configured_workspace_and_waits_for_approval() {
         let dir = tempfile::tempdir().unwrap();
