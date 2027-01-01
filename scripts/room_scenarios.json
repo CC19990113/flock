@@ -255,6 +255,13 @@
       "tests/room_joint_goal.rs::t19_request_goal_replay_partial_retry_review_and_result_survive_reopen",
       "tests/room_joint_goal.rs::t19_request_stop_interrupts_only_its_unlocked_review_verifier",
       "tests/room_coord_goal_s10_tests.rs::t19_remote_request_checks_callback_route_and_keeps_unconfirmed_exit_visible",
+      "tests/federation_tests.rs::federated_cli_needs_input_answer_preserves_inbound_task",
+      "tests/federation_tests.rs::federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resumes_real_session",
+      "tests/federation_tests.rs::federated_goal_answer_rejects_premature_and_duplicate_without_breaking_multi_round",
+      "tests/federation_tests.rs::federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_timeout",
+      "tests/federation_tests.rs::federated_goal_cancel_during_answer_handoff_aborts_both_turns",
+      "tests/federation_tests.rs::federated_goal_dsh_rapid_answer_waits_for_session_idle",
+      "tests/federation_tests.rs::federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_collision",
       "tests/room_joint_goal.rs::t19_stop_prevents_claim_and_late_report_but_not_independent_requests"
     ],
     "vitest": [

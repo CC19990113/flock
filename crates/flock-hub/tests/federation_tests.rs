@@ -138,6 +138,29 @@ impl MockAdapterSender {
     }
 }
 
+// An origin can observe Done while the reporting adapter is still awaiting
+// its local HTTP response. Drain the worker before aborting its server.
+async fn finish_goal_worker(
+    worker: &HubState,
+    server: tokio::task::JoinHandle<()>,
+    tasks: &[&str],
+) {
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            tasks.iter().all(|id| {
+                worker.federation.active_inbound_task_count(id) == 0
+                    && worker.store.get_federation_inbound_task(id).unwrap().is_none()
+            })
+        })
+        .await,
+        "worker did not finish reporting {tasks:?}"
+    );
+    server.abort();
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled(), "worker server failed: {error}");
+    }
+}
+
 async fn wait_for_goal_prompt(
     worker: &TestNode,
     task_id: &str,
@@ -3013,10 +3036,10 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -3191,6 +3214,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
     })
     .await;
     assert!(done_on_mac, "Mac Goal should finish done after CLI resume");
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
     assert_eq!(dispatches.lock().unwrap().len(), 2);
     assert!(
         win_state
@@ -3200,7 +3224,6 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
             .is_none(),
         "Win inbound task should be cleaned up once done"
     );
-    win_srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4793,10 +4816,11 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     struct RapidReplyCliAdapter {
         base_url: Arc<StdMutex<String>>,
         peer_token: String,
-        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        win_state: Arc<StdMutex<std::sync::Weak<HubState>>>,
         busy: BusySessionTestRegistry,
         dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
         turn_count: Arc<AtomicUsize>,
+        release_first: Arc<tokio::sync::Notify>,
         turn1_guard_dropped: Arc<AtomicBool>,
         turn2_saw_turn1_dropped: Arc<AtomicBool>,
         last_task_id: Arc<StdMutex<Option<String>>>,
@@ -4879,7 +4903,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     guard.add_discovered_session(&req.peer.id, real_sid),
                     "discovered session should lock cleanly"
                 );
-                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                if let Some(st) = self.win_state.lock().unwrap().upgrade() {
                     st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
                         peer_id: req.peer.id.clone(),
                         session_id: real_sid.to_string(),
@@ -4910,8 +4934,11 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     .unwrap();
                 assert_eq!(resp.status().as_u16(), 200);
 
-                // Keep Turn 1 CLI process alive and busy for 400ms after reporting needs_input.
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                // The test holds this turn until the origin has acknowledged
+                // the answer, including when the ACK beats this await.
+                tokio::time::timeout(Duration::from_secs(5), self.release_first.notified())
+                    .await
+                    .expect("answer did not return during turn one");
                 drop(guard);
                 self.turn1_guard_dropped.store(true, Ordering::SeqCst);
 
@@ -4965,10 +4992,11 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     }
 
     let base_url_slot = Arc::new(StdMutex::new(String::new()));
-    let win_state_slot = Arc::new(StdMutex::new(None));
+    let win_state_slot = Arc::new(StdMutex::new(std::sync::Weak::new()));
     let busy = BusySessionTestRegistry::new();
     let dispatches = Arc::new(StdMutex::new(Vec::new()));
     let turn_count = Arc::new(AtomicUsize::new(0));
+    let release_first = Arc::new(tokio::sync::Notify::new());
     let turn1_guard_dropped = Arc::new(AtomicBool::new(false));
     let turn2_saw_turn1_dropped = Arc::new(AtomicBool::new(false));
     let win_peer_token = "peer-token-win-rapid-1".to_string();
@@ -4980,6 +5008,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         busy: busy.clone(),
         dispatches: Arc::clone(&dispatches),
         turn_count: Arc::clone(&turn_count),
+        release_first: Arc::clone(&release_first),
         turn1_guard_dropped: Arc::clone(&turn1_guard_dropped),
         turn2_saw_turn1_dropped: Arc::clone(&turn2_saw_turn1_dropped),
         last_task_id: Arc::new(StdMutex::new(None)),
@@ -5003,16 +5032,16 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         .unwrap()
         .runtime_adapters
         .insert(HarnessKind::Claude, adapter);
-    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+    *win_state_slot.lock().unwrap() = Arc::downgrade(&win_state);
 
     let win_state_bg = Arc::clone(&win_state);
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -5137,7 +5166,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
     let t1_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
 
-    // Poll very fast so we answer 0ms after Mac observes needs_input (while Turn 1 is still sleeping 400ms).
+    // The first CLI guard remains held across the answer RPC.
     let mac_needs_input = wait_until(Duration::from_secs(5), || async {
         let g: Value = http
             .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
@@ -5175,6 +5204,8 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         ans_started.elapsed() < Duration::from_millis(300),
         "goal_answer RPC must return immediately without blocking on Turn 1 exit"
     );
+    assert!(!turn1_guard_dropped.load(Ordering::SeqCst));
+    release_first.notify_one();
 
     let goal_done = wait_until(Duration::from_secs(8), || async {
         let g: Value = http
@@ -5192,6 +5223,8 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     })
     .await;
     assert!(goal_done, "Goal with t1->t2 should complete cleanly");
+    let t2_id = goal_res["tasks"][1]["id"].as_str().unwrap();
+    finish_goal_worker(&win_state, win_srv, &[&t1_id, t2_id]).await;
     assert_eq!(busy.busy_defer_count(), 0, "Expected zero busy collisions");
     assert!(
         turn2_saw_turn1_dropped.load(Ordering::SeqCst),
@@ -5208,7 +5241,6 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         "Turn 2 must resume discovered real session"
     );
     assert!(win_state.store.get_federation_inbound_task(&t1_id).unwrap().is_none());
-    win_srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5229,7 +5261,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
         mode: SubcaseMode,
         base_url: Arc<StdMutex<String>>,
         peer_token: String,
-        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        win_state: Arc<StdMutex<std::sync::Weak<HubState>>>,
         busy: BusySessionTestRegistry,
         dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
         turn_count: Arc<AtomicUsize>,
@@ -5325,7 +5357,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                     SubcaseMode::HangUntilAborted => "claude-sess-hang-1",
                 };
                 assert!(guard.add_discovered_session(&req.peer.id, real_sid));
-                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                if let Some(st) = self.win_state.lock().unwrap().upgrade() {
                     st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
                         peer_id: req.peer.id.clone(),
                         session_id: real_sid.to_string(),
@@ -5412,7 +5444,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
     {
         let is_hang = matches!(mode, SubcaseMode::HangUntilAborted);
         let base_url_slot = Arc::new(StdMutex::new(String::new()));
-        let win_state_slot = Arc::new(StdMutex::new(None));
+        let win_state_slot = Arc::new(StdMutex::new(std::sync::Weak::new()));
         let busy = BusySessionTestRegistry::new();
         let dispatches = Arc::new(StdMutex::new(Vec::new()));
         let turn_count = Arc::new(AtomicUsize::new(0));
@@ -5451,16 +5483,16 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
         if is_hang {
             win_state.federation.set_inbound_prev_turn_grace_ms(150);
         }
-        *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+        *win_state_slot.lock().unwrap() = Arc::downgrade(&win_state);
 
         let win_state_bg = Arc::clone(&win_state);
         let win_srv = tokio::spawn(async move {
             let _ = serve(win_listener, win_state_bg).await;
         });
-        let _ = wait_until(Duration::from_secs(2), || async {
-            !win_state.federation.lan_urls().is_empty()
+        assert!(wait_until(Duration::from_secs(5), || async {
+            win_state.federation.local_port() == win_addr.port()
         })
-        .await;
+        .await);
 
         let http = reqwest::Client::new();
         enable_federation(
@@ -5614,16 +5646,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
         })
         .await;
         assert!(done, "Subcase {idx} should complete cleanly");
-        // The origin observes Done before the worker's HTTP response and
-        // dispatch cleanup finish. Drain that turn before dropping its server.
-        assert!(
-            wait_until(Duration::from_secs(5), || async {
-                win_state.federation.active_inbound_task_count(&task_id) == 0
-                    && win_state.store.get_federation_inbound_task(&task_id).unwrap().is_none()
-            })
-            .await,
-            "Subcase {idx} did not drain its worker turn"
-        );
+        finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
         assert_eq!(busy.busy_defer_count(), 0);
         assert_eq!(dispatches.lock().unwrap().len(), 2);
         if is_hang {
@@ -5647,10 +5670,6 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 }
             );
         }
-        // Break the Hub -> adapter -> Hub test fixture cycle.
-        win_state_slot.lock().unwrap().take();
-        win_srv.abort();
-        let _ = win_srv.await;
     }
 }
 
@@ -5793,10 +5812,10 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -5981,7 +6000,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
         1,
         "Turn 2 must never dispatch after cancel"
     );
-    win_srv.abort();
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5996,7 +6015,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
     struct RetryCliAdapter {
         base_url: Arc<StdMutex<String>>,
         peer_token: String,
-        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        win_state: Arc<StdMutex<std::sync::Weak<HubState>>>,
         busy: BusySessionTestRegistry,
         dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
         attempt_count: Arc<AtomicUsize>,
@@ -6075,7 +6094,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 let _exit_sig = ExitSignal(Arc::clone(&self.attempt1_exited_or_aborted));
                 let stale_sid = "claude-stale-retry-sess-1";
                 assert!(guard.add_discovered_session(&req.peer.id, stale_sid));
-                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                if let Some(st) = self.win_state.lock().unwrap().upgrade() {
                     st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
                         peer_id: req.peer.id.clone(),
                         session_id: stale_sid.to_string(),
@@ -6124,7 +6143,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 "Attempt 2 must only run after Attempt 1 cleaned up"
             );
             // Verify worker_session_id on inbound row was reset to NULL before Attempt 2 ran.
-            if let Some(st) = self.win_state.lock().unwrap().clone() {
+            if let Some(st) = self.win_state.lock().unwrap().upgrade() {
                 let row = st
                     .store
                     .get_federation_inbound_task(&resolved_task_id)
@@ -6164,7 +6183,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
     }
 
     let base_url_slot = Arc::new(StdMutex::new(String::new()));
-    let win_state_slot = Arc::new(StdMutex::new(None));
+    let win_state_slot = Arc::new(StdMutex::new(std::sync::Weak::new()));
     let busy = BusySessionTestRegistry::new();
     let dispatches = Arc::new(StdMutex::new(Vec::new()));
     let attempt_count = Arc::new(AtomicUsize::new(0));
@@ -6198,16 +6217,16 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
         .unwrap()
         .runtime_adapters
         .insert(HarnessKind::Claude, adapter);
-    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+    *win_state_slot.lock().unwrap() = Arc::downgrade(&win_state);
 
     let win_state_bg = Arc::clone(&win_state);
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -6361,6 +6380,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
     })
     .await;
     assert!(done, "Goal should complete after retry");
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
     assert_eq!(busy.busy_defer_count(), 0);
     let recorded = dispatches.lock().unwrap();
     assert_eq!(recorded.len(), 2);
@@ -6369,7 +6389,6 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
         recorded[0].session_key, recorded[1].session_key,
         "Retry must generate a distinct :tN placeholder session_key"
     );
-    win_srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6383,7 +6402,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     struct MockDshGoalAdapter {
         base_url: Arc<StdMutex<String>>,
         peer_token: String,
-        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        win_state: Arc<StdMutex<std::sync::Weak<HubState>>>,
         idle: Arc<AtomicBool>,
         dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
         turn_count: Arc<AtomicUsize>,
@@ -6448,7 +6467,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
             if turn == 1 {
                 self.idle.store(false, Ordering::SeqCst);
                 let idle_clone = Arc::clone(&self.idle);
-                let win_state_clone = self.win_state.lock().unwrap().clone();
+                let win_state_clone = self.win_state.lock().unwrap().upgrade();
                 let room_id = req.room_id.clone();
                 let peer_token = self.peer_token.clone();
 
@@ -6531,7 +6550,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     }
 
     let base_url_slot = Arc::new(StdMutex::new(String::new()));
-    let win_state_slot = Arc::new(StdMutex::new(None));
+    let win_state_slot = Arc::new(StdMutex::new(std::sync::Weak::new()));
     let idle = Arc::new(AtomicBool::new(true));
     let dispatches = Arc::new(StdMutex::new(Vec::new()));
     let turn_count = Arc::new(AtomicUsize::new(0));
@@ -6566,16 +6585,16 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
         .unwrap()
         .runtime_adapters
         .insert(HarnessKind::DshDesktop, adapter);
-    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+    *win_state_slot.lock().unwrap() = Arc::downgrade(&win_state);
 
     let win_state_bg = Arc::clone(&win_state);
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -6729,6 +6748,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     })
     .await;
     assert!(done, "DSH Goal should complete after session becomes idle");
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
     assert!(
         turn2_dispatched_while_idle.load(Ordering::SeqCst),
         "Turn 2 must wait until is_session_idle == true before dispatching"
@@ -6742,7 +6762,6 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                     fallback_to_new: false,
         }
     );
-    win_srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7179,7 +7198,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
         g["goal"]["status"] == "completed" && g["tasks"][0]["status"] == "done"
     }).await);
     assert_eq!(turn_count.load(Ordering::SeqCst), 3);
-    win_srv.abort();
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
