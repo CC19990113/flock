@@ -7,6 +7,7 @@ pub mod github;
 mod goals;
 mod projection;
 mod room_approvals;
+mod room_rounds;
 mod schedules;
 mod webhooks;
 mod worktrees;
@@ -15,6 +16,7 @@ pub use command_log::*;
 pub use diagnostics::*;
 pub use diagnostic_sink::*;
 pub use projection::ProjectionLockLease;
+pub use room_rounds::{ClaimRoundResult, RoomRoundWriteError};
 pub use webhooks::WEBHOOKS_SCHEMA_VERSION;
 
 use flock_core::{
@@ -548,6 +550,7 @@ impl FlockStore {
         github::init(&conn)?;
         webhooks::init_webhooks_schema(&conn)?;
         room_approvals::init_room_approvals_schema(&conn)?;
+        room_rounds::init_room_rounds_schema(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",

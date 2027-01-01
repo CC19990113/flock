@@ -946,7 +946,7 @@ pub async fn get_message_work_record(
     Ok(Json(wr))
 }
 
-fn registered_message_peer(state: &HubState, raw: &str) -> flock_core::Result<String> {
+pub(crate) fn registered_message_peer(state: &HubState, raw: &str) -> flock_core::Result<String> {
     if flock_core::normalize_peer_alias(raw).is_none_or(|name| name == "human") {
         return Err(FlockError::PermissionDenied(
             "peer credentials require a non-human sender".into(),
@@ -1583,7 +1583,7 @@ pub async fn harnesses_doctor(State(state): State<Arc<HubState>>) -> ApiResult<D
 // Unified MCP Gateway & Skill Library Routes
 // ============================================================================
 
-fn peer_from_headers(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn peer_from_headers(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all("x-flock-peer").iter();
     let peer = values.next()?.to_str().ok()?.trim();
     // A proxy may combine duplicate fields into a comma-separated list.
