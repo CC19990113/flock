@@ -1,0 +1,254 @@
+{
+  "T01": {
+    "store": [
+      "tests/room_channels_tests.rs::legacy_database_migrates_before_index_creation_and_reopens_idempotently",
+      "tests/room_joint_store_tests.rs::concurrent_first_send_ab_ba_and_same_operation_publish_one_request",
+      "tests/room_joint_store_tests.rs::channel_creation_message_request_operation_and_all_targets_commit_together",
+      "tests/room_requests_tests.rs::t01_unknown_history_never_gains_ownership_or_runs_an_automatic_handoff",
+      "tests/room_channels_tests.rs::independent_sqlite_connections_converge_under_concurrent_ab_ba_creation",
+      "tests/room_summary_tests.rs::legacy_rooms_migrate_idempotently_and_keep_the_revision_after_reopening"
+    ]
+  },
+  "T02": {
+    "default": [
+      "tests/room_joint_api.rs::t02_confirm_scoped_targets_revalidate_members_and_replay_once",
+      "tests/room_joint_api.rs::t02_session_binding_change_requires_reconfirmation_even_with_the_same_targets",
+      "tests/room_coord_handoff_parser_tests.rs::addresses_paths_and_invalid_words_do_not_yield_partial_mentions",
+      "tests/room_coord_handoff_parser_tests.rs::nested_markdown_and_escaped_backticks_do_not_expose_private_text",
+      "tests/room_channels_hub_tests.rs::member_removed_before_final_gate_check_leaves_no_channel_message_or_delivery"
+    ],
+    "vitest": [
+      "HumanComposer.test.tsx::S02 rechecks all and blocks changes even without a room event",
+      "HumanComposer.test.tsx::S02 rechecks mention_only and blocks changes even without a room event",
+      "HumanComposer.test.tsx::S07 locks two same-tick confirms to one submission"
+    ],
+    "default-lib": [
+      "unittests src/lib.rs::queue::tests::t02_confirmed_route_changed_while_waiting_to_publish_is_rejected",
+      "unittests src/lib.rs::queue::tests::auto_reserves_sessions_for_active_rooms_and_existing_warns"
+    ]
+  },
+  "T03": {
+    "default": [
+      "tests/room_coord_inbox_race_repro.rs::rc03_only_s2_claims_in_either_listener_order",
+      "tests/room_joint_inbox_identity.rs::t03_bound_reply_has_exactly_one_receipt_even_with_anonymous_and_old_windows",
+      "tests/room_joint_inbox_identity.rs::t03_ack_requires_the_readers_store_session_channel_and_attempt",
+      "tests/room_joint_inbox_restart.rs::t03_tail_or_foreign_waiter_does_not_block_older_push",
+      "tests/room_coord_inbox_race_repro.rs::rc02_new_workspace_bypasses_old_room_waiter",
+      "tests/reply_affinity_tests.rs::cross_room_reply_dispatches_to_the_sender_without_a_new_session",
+      "tests/reply_affinity_tests.rs::only_one_room_reader_can_absorb_the_reply_and_push_cannot_replay_it"
+    ]
+  },
+  "T04": {
+    "default": [
+      "tests/room_joint_scheduling.rs::t04_same_millisecond_requests_keep_deadlines_models_workspaces_and_parents",
+      "tests/room_coord_routing_repro.rs::rc01_existing_session_serializes_rooms_and_returns_each_reply",
+      "tests/room_channels_hub_tests.rs::independent_channel_debounce_does_not_extend_a_ready_sibling",
+      "tests/room_joint_scheduling.rs::t04_native_id_discovered_after_new_blocks_same_session_until_receipt",
+      "tests/room_channels_hub_tests.rs::concurrent_first_sends_use_publication_order_for_channel_cursor_and_hops"
+    ]
+  },
+  "T05": {
+    "bundled": [
+      "tests/room_coord_adapter_repro.rs::rc04_new_cli_session_routes_before_exit_without_ui",
+      "tests/room_coord_adapter_repro.rs::t05_cli_failure_after_discovery_finishes_current_attempt_once"
+    ],
+    "store": [
+      "unittests src/lib.rs::audit_store::inferred_checkout_cannot_replace_a_concurrent_user_or_worktree_binding"
+    ],
+    "default-lib": [
+      "unittests src/lib.rs::federation::tests::dispatch_maps_foreign_workspace_by_git_remote"
+    ],
+    "vitest": [
+      "roomCoordRepro.test.tsx::only invokes the bound native session after an explicit message action"
+    ],
+    "default": [
+      "tests/room_joint_return.rs::t05_new_with_cwd_overrides_resumable_parent",
+      "tests/room_joint_return.rs::t05_auto_still_resumes_the_exact_parent",
+      "tests/room_joint_return.rs::t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance",
+      "tests/room_joint_api.rs::t05_human_new_directory_and_incompatible_parent_references",
+      "tests/reply_affinity_tests.rs::t05_no_new_permission_does_not_authorize_an_unrelated_adapter_fallback",
+      "tests/room_joint_inbox_restart.rs::t05_unresolved_auto_pull_and_room_ack_require_the_intended_project",
+      "tests/room_joint_inbox_restart.rs::t05_wrong_peer_reader_neither_blocks_resolution_nor_steals_a_live_offer"
+    ]
+  },
+  "T06": {
+    "default": [
+      "tests/room_joint_api.rs::t06_second_insert_rolls_back_everything_and_same_confirmed_operation_can_retry",
+      "tests/room_coord_routing_repro.rs::rc13_second_insert_failure_must_leave_no_publication_or_work",
+      "tests/room_coord_routing_repro.rs::rc13_dispatch_failure_keeps_both_committed_target_results"
+    ]
+  },
+  "T07": {
+    "default": [
+      "tests/room_joint_inbox_restart.rs::t07_201_unread_in_order_across_restarts_without_replaying_taken_items",
+      "tests/room_joint_inbox_restart.rs::t07_room_wait_from_tail_does_not_starve_older_pull",
+      "tests/room_joint_scheduling.rs::t09_unknown_execution_is_not_replayed_or_reported_as_cancelled"
+    ]
+  },
+  "T08": {
+    "default": [
+      "tests/room_joint_scheduling.rs::t08_pull_keeps_bound_session_across_both_pause_orders_and_reboot",
+      "tests/room_joint_inbox_restart.rs::t08_same_timestamp_resume_releases_old_pull_and_dropped_reader_wakes_new_pull",
+      "tests/room_joint_inbox_api.rs::t08_resume_wakes_the_bound_wait_already_observing_a_paused_reply",
+      "tests/room_coord_inbox_race_repro.rs::rc12_pause_before_pull_drain_defers_take"
+    ]
+  },
+  "T09": {
+    "default": [
+      "tests/room_joint_scheduling.rs::t09_pause_cancel_and_stop_between_reservation_and_runtime_receipt",
+      "tests/room_coord_inbox_race_repro.rs::rc12_debounce_control_wins_against_old_snapshot",
+      "tests/room_coord_inbox_race_repro.rs::rc12_dispatch_wins_before_pause_or_cancel",
+      "tests/room_joint_inbox_restart.rs::t09_room_ack_cannot_reclaim_started_or_uncertain_push",
+      "tests/room_joint_scheduling.rs::t09_remote_reservation_pauses_before_rpc_and_does_not_replay_lost_receipt"
+    ]
+  },
+  "T10": {
+    "bundled": [
+      "tests/federation_polling_and_waiter_tests.rs::antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send"
+    ],
+    "store": [
+      "tests/room_joint_store_tests.rs::t10_concurrent_explicit_and_native_replies_have_one_result_and_one_receipt"
+    ],
+    "default": [
+      "tests/room_joint_return.rs::t10_progress_to_human_preserves_native_answer",
+      "tests/room_joint_return.rs::t10_unlinked_post_preserves_native_answer",
+      "tests/room_joint_return.rs::t10_question_to_peer_preserves_native_answer",
+      "tests/room_joint_return.rs::t10_native_insert_failure_reopens_and_publishes_without_rerunning_adapter",
+      "tests/room_coord_semantics_repro.rs::rc09_same_ack_for_two_requests_survives_but_replay_has_no_effect",
+      "tests/room_joint_return.rs::t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usage_once"
+    ]
+  },
+  "T11": {
+    "bundled": [
+      "tests/room_coord_adapter_repro.rs::t11_dsh_opposite_completion_order_keeps_channels_usage_and_notifications_separate",
+      "tests/room_coord_adapter_repro.rs::t11_explicit_reply_and_repeated_dsh_completion_publish_once",
+      "tests/room_coord_adapter_repro.rs::rc10_completion_after_registration_wakes_waiter",
+      "tests/room_coord_adapter_repro.rs::t11_failed_generation_releases_session_but_cannot_finish_the_next_request",
+      "tests/room_dsh_ws_dispatch_tests.rs::test_dsh_bundled_create_session_rejects_another_rooms_session"
+    ],
+    "runtime": [
+      "tests/runtime.rs::runtime_create_session_inject_prompt_and_echo_safe_turn_completed"
+    ],
+    "worker": [
+      "tests/room_dsh_ws_dispatch_tests.rs::test_dsh_plugin_create_session_rejects_streaming_session_in_another_room"
+    ],
+    "default-lib": [
+      "unittests src/lib.rs::webhook::tests::t11_room_usage_and_purpose_changes_do_not_repeat_the_creation_webhook"
+    ]
+  },
+  "T12": {
+    "bundled": [
+      "tests/room_coord_adapter_repro.rs::t12_ui_socket_preserves_message_envelope_and_child_channel_in_stream"
+    ],
+    "default": [
+      "tests/room_joint_inbox_api.rs::t12_rest_and_mcp_distinguish_receipts_from_history_beyond_1000_deliveries",
+      "tests/room_joint_inbox_api.rs::t12_mcp_cross_room_pull_reports_actions_after_receipt",
+      "tests/room_joint_api.rs::t12_ai_without_an_attributable_identity_never_publishes_as_human"
+    ]
+  },
+  "T13": {
+    "default": [
+      "tests/room_joint_api.rs::t13_realtime_history_supplement_stop_and_independent_quote",
+      "tests/room_coord_handoff_e2e_tests.rs::s07_ancestor_stop_while_child_runs_blocks_grandchild",
+      "tests/room_coord_handoff_e2e_tests.rs::s07_late_reply_cannot_restart_r1_but_r2_can_quote_it"
+    ],
+    "vitest": [
+      "roomChannels.test.tsx::T13 distinguishes an attributed supplement from a new quote and reports each stop result",
+      "roomResilience.test.tsx::T13 preserves the real request, embedded receipts and stop across a delayed history read"
+    ]
+  },
+  "T14": {
+    "vitest": [
+      "roomChannels.test.tsx::T14 preserves per-channel reply, session, model, attachment and newer input through a late ACK",
+      "roomResilience.test.tsx::T14 routes one confirmed draft and leaves newer input and channel selection untouched after a late ACK",
+      "roomChannels.test.tsx::keeps an unlisted channel sendable without duplicating its draft: ACK then status",
+      "roomChannels.test.tsx::keeps an unlisted channel sendable without duplicating its draft: status then ACK"
+    ]
+  },
+  "T15": {
+    "default": [
+      "tests/room_joint_api.rs::t15_channel_search_source_jump_and_tied_history_pages_after_main_flood",
+      "tests/room_coord_e2e_scenarios_tests.rs::s09_same_millisecond_pages_follow_insertion_order_and_reject_foreign_anchors"
+    ],
+    "vitest": [
+      "roomChannels.test.tsx::T15 locates an old source by ID beyond 501 unrelated main messages and scopes the search to its channel",
+      "roomResilience.test.tsx::T15 keeps independent history anchors and aborts both directions on a channel switch",
+      "roomChannels.test.tsx::T15 shows attributed streams before their request page and hides unknown or conflicting frames"
+    ]
+  },
+  "T16": {
+    "default": [
+      "tests/room_coord_handoff_e2e_tests.rs::s04_default_off_then_deduplicate_tool_and_body_per_target",
+      "tests/room_coord_handoff_e2e_tests.rs::s04_pause_and_hop_exhaustion_emit_only_inert_notices",
+      "tests/room_coord_handoff_e2e_tests.rs::t16_body_then_late_tool_same_turn_starts_beta_once",
+      "tests/room_context_dispatch_tests.rs::t16_only_successful_dispatch_consumes_context_and_history_never_wakes_a_peer",
+      "tests/room_coord_handoff_e2e_tests.rs::t16_resumed_coordinator_can_start_another_review_on_the_same_root"
+    ],
+    "store": [
+      "tests/room_requests_tests.rs::t16_cross_channel_tool_and_body_share_a_turn_but_independent_quotes_do_not"
+    ],
+    "core": [
+      "unittests src/lib.rs::room_context::tests::only_the_resolved_recipient_loads_context"
+    ]
+  },
+  "T17": {
+    "default": [
+      "tests/room_summary_api_tests.rs::t17_two_http_senders_converge_on_one_channel_round_and_verified_summary_source",
+      "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_native_first_with_another_mention",
+      "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_mixed_resumes_a_new_turn_for_later_mentions",
+      "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_mixed_reopens_without_replaying_or_sharing_late_attachments",
+      "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_does_not_restart_already_finished_coordinator",
+      "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_for_explicit_request_with_automatic_mentions_off",
+      "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_mixed_and_standalone_cannot_both_be_confirmed"
+    ],
+    "store": [
+      "tests/room_round_publication_tests.rs::t17_opposite_live_transfers_share_one_round_but_not_another_topic_or_request"
+    ]
+  },
+  "T18": {
+    "store": [
+      "tests/room_round_publication_tests.rs::t18_concurrent_retry_and_proposal_check_source_and_persist_clear_authority",
+      "tests/room_round_publication_tests.rs::t18_closed_round_saves_late_callback_without_launching_more_work",
+      "tests/room_round_publication_tests.rs::t18_omitted_and_forged_round_fail_after_the_observed_epoch_changes",
+      "tests/room_round_publication_tests.rs::t18_a_fresh_round_can_publish_after_a_close_or_stop_without_a_human_reset"
+    ],
+    "vitest": [
+      "roomSummary.test.tsx::shows a conflict toast on save (409) and preserves the draft",
+      "roomSummary.test.tsx::shows a conflict toast on delete (409) and preserves the draft"
+    ],
+    "default": [
+      "tests/room_summary_api_tests.rs::t18_http_mcp_omitted_round_fields_cannot_bypass_the_coordinator_or_revive_a_clear"
+    ]
+  },
+  "T19": {
+    "default": [
+      "tests/room_joint_goal.rs::t19_request_goal_replay_partial_retry_review_and_result_survive_reopen",
+      "tests/room_joint_goal.rs::t19_request_stop_interrupts_only_its_unlocked_review_verifier",
+      "tests/room_coord_goal_s10_tests.rs::t19_remote_request_checks_callback_route_and_keeps_unconfirmed_exit_visible",
+      "tests/room_joint_goal.rs::t19_stop_prevents_claim_and_late_report_but_not_independent_requests"
+    ],
+    "vitest": [
+      "roomCoordData.test.ts::T19 includes the chosen originating request only on the room Goal submission",
+      "roomGoalRequest.test.tsx::T19 links only an explicitly selected live Human request and blocks a stale selection"
+    ]
+  },
+  "T20": {
+    "default": [
+      "tests/room_joint_federation.rs::t20_t21_paired_hubs_reconnect_and_replay_once"
+    ]
+  },
+  "T21": {
+    "default": [
+      "tests/room_joint_api.rs::t21_human_preview_and_send_refuse_unsupported_subchannel_transport",
+      "tests/room_joint_federation.rs::t20_t21_paired_hubs_reconnect_and_replay_once"
+    ],
+    "vitest": [
+      "roomCoordData.test.ts::T02 T21 rejects downgraded or misrouted previews and acknowledgments"
+    ]
+  },
+  "T22": {
+    "demo": [
+      "tests/room_joint_demo.rs::t22_desktop_to_hub_review_restart_and_remote_delivery"
+    ]
+  }
+}
