@@ -101,3 +101,48 @@ it("does not replay a request against a different backend during native refresh"
   await expect(api.pause()).rejects.toThrow();
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+it("reads exclusive room cursors without losing page flags, order or cancellation", async () => {
+  const rows = [{ ...message, id: "z" }, { ...message, id: "a" }];
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ messages: rows, has_more: true }))
+    .mockResolvedValueOnce(Response.json({ messages: [], has_more: false }))
+    .mockResolvedValueOnce(Response.json(rows))
+    .mockResolvedValueOnce(Response.json({ messages: [], has_more: "false" }));
+  vi.stubGlobal("fetch", fetch);
+  const signal = new AbortController().signal;
+  const page = await api.listRoomMessages("a/b", 100, { after_message_id: "x+y /", signal });
+  expect(page.has_more).toBe(true);
+  expect(page.map(m => m.id)).toEqual(["z", "a"]);
+  expect(new URL(fetch.mock.calls[0][0]).searchParams.get("after_message_id")).toBe("x+y /");
+  expect(fetch.mock.calls[0][1].signal).toBe(signal);
+  expect((await api.listRoomMessages("a/b", 100, { before_message_id: "z" })).has_more).toBe(false);
+  expect(new URL(fetch.mock.calls[1][0]).search).toBe("?limit=100&before_message_id=z");
+  expect((await api.listRoomMessages("a/b")).has_more).toBeUndefined();
+  await expect(api.listRoomMessages("a/b")).rejects.toThrow();
+  await expect(api.listRoomMessages("a/b", 100, { after_message_id: "x", before_message_id: "y" })).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it("only opens an exact local peer/session and never passes an instruction", async () => {
+  const { peer } = await import("../shared/data");
+  const { openSession } = await import("../../../src/features/rooms/timeline/view/session");
+  const labels = { openFailedToast: "Unavailable", openedTerminalToast: "{target}" } as Parameters<typeof openSession>[4];
+  const session = { peer_id: peer.id, session_id: "thread", run_state: "idle" as const, updated_at: 1 };
+  const sessions = [{ ...session, session_id: "other", workspace_path: "/wrong" }, session];
+  vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  vi.stubGlobal("fetch", vi.fn());
+  invoke.mockResolvedValue({ mode: "terminal_session", target: "Terminal" });
+  for (const id of [null, "", "  ", "absent"]) {
+    expect(await openSession(peer.id, id, [peer], sessions, labels, "")).toBe("Unavailable");
+  }
+  await openSession(peer.id, session.session_id, [], sessions, labels, "");
+  await openSession(peer.id, session.session_id, [peer], [{ ...session, peer_id: "other" }], labels, "");
+  await openSession(peer.id, session.session_id, [{ ...peer, endpoint: { kind: "remote", url: "" } }], sessions, labels, "");
+  expect(invoke).not.toHaveBeenCalled();
+  await openSession(peer.id, session.session_id, [peer], sessions, labels, "");
+  expect(invoke.mock.calls).toEqual([["open_in_harness", {
+    harnessKind: peer.harness_kind, sessionId: session.session_id, workspacePath: null, dispatchPreference: null,
+  }]]);
+  expect(fetch).not.toHaveBeenCalled();
+});

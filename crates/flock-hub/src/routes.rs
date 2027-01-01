@@ -1,7 +1,8 @@
 use crate::auth::{AuthRole, SessionGraphCapability};
 use crate::error::{HubHttpError, SessionGraphFailure};
 use crate::goal::CallerIdentity;
-use crate::queue::validate_and_enqueue;
+use crate::queue::{validate_and_enqueue, validate_and_enqueue_human};
+use crate::room_policy::{HumanMessageRequest, resolve_human_targets};
 use crate::state::{HubState, SG_LIST_LIMIT, sessiongraph_source_for_harness};
 use axum::{
     Json,
@@ -528,6 +529,8 @@ pub async fn delete_room(
 
 #[derive(Debug, Deserialize)]
 pub struct RoomMessagesQuery {
+    pub after_message_id: Option<String>,
+    pub before_message_id: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -542,10 +545,17 @@ pub async fn get_room_messages(
         .get_room(&id)?
         .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))?;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let messages = state.store.list_room_messages(&id, limit)?;
+    let (messages, has_more) = state.store.list_room_messages_page(
+        &id,
+        query.after_message_id.as_deref(),
+        query.before_message_id.as_deref(),
+        limit,
+    )?;
+    let messages = crate::inbox::format_room_messages(&state.store, &messages, None);
     Ok(Json(json!({
         "room": room,
         "messages": messages,
+        "has_more": has_more,
     })))
 }
 
@@ -583,23 +593,6 @@ pub struct GoalWaitQuery {
     pub session_id: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-}
-
-fn format_wait_messages_json(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|m| {
-            json!({
-                "room_id": m.room_id,
-                "message_id": m.id,
-                "from_peer": m.from_peer,
-                "from_session": m.from_session,
-                "content": m.content,
-                "reply_to": m.reply_to,
-                "created_at": m.created_at,
-            })
-        })
-        .collect()
 }
 
 struct ActiveWaiterGuard<'a>(&'a AtomicUsize);
@@ -665,7 +658,11 @@ pub async fn wait_room_messages(
         )
         .await;
     }
-    let messages = format_wait_messages_json(&res.messages);
+    let messages = crate::inbox::format_room_messages(
+        &state.store,
+        &res.messages,
+        exclude.as_deref(),
+    );
     let mut payload = json!({
         "room_id": res.room_id,
         "timed_out": res.timed_out,
@@ -725,7 +722,11 @@ pub async fn wait_goal_events(
             "goal_id": detail.goal.id,
             "room_id": detail.goal.room_id,
             "timed_out": false,
-            "messages": format_wait_messages_json(&recent),
+            "messages": crate::inbox::format_room_messages(
+                &state.store,
+                &recent,
+                exclude.as_deref(),
+            ),
             "goal": crate::inbox::compact_goal_snapshot(&detail),
         })));
     }
@@ -756,7 +757,11 @@ pub async fn wait_goal_events(
     }
 
     let latest_detail = state.store.get_goal_detail(&id)?.unwrap_or(detail);
-    let messages = format_wait_messages_json(&res.messages);
+    let messages = crate::inbox::format_room_messages(
+        &state.store,
+        &res.messages,
+        exclude.as_deref(),
+    );
     let mut payload = json!({
         "goal_id": latest_detail.goal.id,
         "room_id": latest_detail.goal.room_id,
@@ -787,6 +792,140 @@ pub async fn post_room_message(
 ) -> ApiResult<SendMessageResponse> {
     req.room_id = Some(id);
     post_message(State(state), Extension(role), headers, Json(req)).await
+}
+
+fn require_human_admin(role: AuthRole) -> flock_core::Result<()> {
+    if role == AuthRole::Admin {
+        Ok(())
+    } else {
+        Err(FlockError::PermissionDenied(
+            "human coordination endpoints require admin credentials".into(),
+        ))
+    }
+}
+
+pub async fn preview_human_message(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    Json(request): Json<HumanMessageRequest>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    let plan = resolve_human_targets(&state.store, Some(&id), &request)?;
+    Ok(Json(json!({
+        "room_id": id,
+        "op_id": request.op_id,
+        "targets": plan.targets,
+        "reply_strategy": plan.reply_strategy,
+        "mentioned_peers": plan.mentioned_peers,
+        "quoted_peer": plan.quoted_peer,
+        "fingerprint": plan.fingerprint,
+    })))
+}
+
+pub async fn post_human_message(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    Json(request): Json<HumanMessageRequest>,
+) -> ApiResult<SendMessageResponse> {
+    require_human_admin(role)?;
+    let response = validate_and_enqueue_human(&state, &id, request).await?;
+    Ok(Json(response))
+}
+
+pub async fn stop_request(
+    Path(request_id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    let _guard = state.lock_delivery_updates();
+    let deliveries = state
+        .store
+        .stop_request(&request_id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown request '{request_id}'")))?;
+    for delivery in &deliveries {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        crate::queue::notify_origin_delivery_status(&state, delivery);
+    }
+    state.queue_notify.notify_one();
+    Ok(Json(json!({
+        "request_id": request_id,
+        "stopped": true,
+        "deliveries": deliveries,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct RoomAiHandoff {
+    pub enabled: bool,
+}
+
+pub async fn get_room_ai_handoff(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    let enabled = state.store.is_room_ai_handoff_enabled(&id)?;
+    Ok(Json(json!({ "room_id": id, "enabled": enabled })))
+}
+
+pub async fn put_room_ai_handoff(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    Json(req): Json<RoomAiHandoff>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    let _guard = state.lock_delivery_updates();
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    state.store.set_room_ai_handoff_enabled(&id, req.enabled)?;
+    Ok(Json(json!({ "room_id": id, "enabled": req.enabled })))
+}
+
+pub async fn pause_room(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    let _guard = state.lock_delivery_updates();
+    let deliveries = state.store.set_room_paused(&id, true)?;
+    for delivery in &deliveries {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        crate::queue::notify_origin_delivery_status(&state, delivery);
+    }
+    state.queue_notify.notify_one();
+    Ok(Json(json!({ "room_id": id, "paused": true })))
+}
+
+pub async fn resume_room(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    let _guard = state.lock_delivery_updates();
+    let deliveries = state.store.set_room_paused(&id, false)?;
+    for delivery in &deliveries {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        crate::queue::notify_origin_delivery_status(&state, delivery);
+    }
+    state.queue_notify.notify_one();
+    Ok(Json(json!({ "room_id": id, "paused": false })))
 }
 
 pub async fn compute_message_work_record(
@@ -996,17 +1135,53 @@ pub async fn post_message(
                 .as_deref()
                 .map(str::trim)
                 .is_none_or(str::is_empty);
-            if missing_from_peer && let Some(raw) = peer_from_headers(&headers) {
+            let canonical_peer = |raw: &str| -> flock_core::Result<String> {
                 if flock_core::normalize_peer_alias(raw).as_deref() == Some("human") {
-                    req.from_peer = Some("human".to_string());
-                } else {
-                    let resolved = state
-                        .store
-                        .resolve_peer(raw)?
-                        .map(|p| p.id)
-                        .unwrap_or_else(|| raw.trim_start_matches('@').to_string());
-                    req.from_peer = Some(resolved);
+                    return Ok("human".to_string());
                 }
+                Ok(state
+                    .store
+                    .resolve_peer(raw)?
+                    .map(|p| p.id)
+                    .unwrap_or_else(|| raw.trim_start_matches('@').to_string()))
+            };
+            let session_owner = req
+                .from_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|sid| !sid.is_empty())
+                .map(|sid| {
+                    state
+                        .store
+                        .find_unique_peer_by_session(sid, req.room_id.as_deref())?
+                        .ok_or_else(|| {
+                            FlockError::PermissionDenied(format!(
+                                "unknown from_session '{sid}' cannot be attributed to a peer"
+                            ))
+                        })
+                })
+                .transpose()?;
+            let header_peer = peer_from_headers(&headers)
+                .map(canonical_peer)
+                .transpose()?;
+
+            if let Some(owner) = session_owner {
+                if header_peer.as_deref().is_some_and(|peer| peer != owner) {
+                    return Err(FlockError::PermissionDenied(
+                        "from_session owner must match x-flock-peer".into(),
+                    )
+                    .into());
+                }
+                if missing_from_peer {
+                    req.from_peer = Some(owner);
+                } else if canonical_peer(req.from_peer.as_deref().unwrap_or(""))? != owner {
+                    return Err(FlockError::PermissionDenied(
+                        "from_session owner must match from_peer".into(),
+                    )
+                    .into());
+                }
+            } else if missing_from_peer && let Some(peer) = header_peer {
+                req.from_peer = Some(peer);
             }
         }
     }

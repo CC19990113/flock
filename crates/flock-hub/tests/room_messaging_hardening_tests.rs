@@ -797,7 +797,7 @@ async fn room_consumption_drains_pull_copy_without_replaying_it() {
     let sent = h
         .send(request("human", vec![existing("reader", "read")], "pull"))
         .await;
-    assert_eq!(sent.deliveries[0].status, DeliveryStatus::Delivered);
+    assert_eq!(sent.deliveries[0].status, DeliveryStatus::Queued);
     let messages = h.wait("reader", "read", "anchor").await.unwrap();
     assert_eq!(ids(&messages), [sent.message_id]);
     let pull = h.state.hub_inbox().wait_peer_inbox("reader", 1).await;

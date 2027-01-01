@@ -8,6 +8,7 @@ pub mod fs_util;
 pub mod modules;
 pub mod paths;
 pub mod projection;
+pub mod room_context;
 pub mod schedule;
 pub mod subprocess;
 pub mod types;

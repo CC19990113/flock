@@ -7,6 +7,7 @@ mod federation_relay;
 pub(crate) mod federation_transport;
 mod github;
 pub mod goal;
+pub mod handoff;
 pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
@@ -18,6 +19,7 @@ pub mod plugins;
 mod process_logs;
 pub mod queue;
 pub mod relay;
+pub mod room_policy;
 pub mod routes;
 pub mod schedules;
 pub mod state;
@@ -166,6 +168,11 @@ async fn antigravity_adapter_hook_bridge(
                 else {
                     continue;
                 };
+                if state.store.request_is_stopped(&d.message_id).unwrap_or(false)
+                    || state.store.is_room_paused(&d.room_id).unwrap_or(false)
+                {
+                    continue;
+                }
                 let matches_session = match d.target_session.as_deref() {
                     Some(sid) => sid == conv_id,
                     None => {
@@ -182,15 +189,19 @@ async fn antigravity_adapter_hook_bridge(
                 let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
                     continue;
                 };
-                if let Ok(Some(dispatched)) = state.store.update_delivery(
-                    &d.id,
-                    DeliveryStatus::Dispatched,
-                    Some(conv_id),
-                    Some(d.attempts + 1),
-                    None,
-                    Some(None),
-                    None,
-                ) {
+                let reserved = DeliveryRecord {
+                    status: DeliveryStatus::Dispatched,
+                    target_session: Some(conv_id.to_string()),
+                    attempts: d.attempts + 1,
+                    debounce_until: None,
+                    next_retry_at: None,
+                    wait_reason: None,
+                    ..d.clone()
+                };
+                if let Ok(Some(dispatched)) = state
+                    .store
+                    .update_delivery_if_current(&d, &reserved, true)
+                {
                     state.broadcast_ui(WsUiEvent::DeliveryUpdated(dispatched.clone()));
                     staged_deliveries.push((dispatched, conv_id.to_string()));
                     staged_msgs.push(msg);
@@ -400,6 +411,26 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms/{id}",
             patch(routes::update_room).delete(routes::delete_room),
         )
+        .route(
+            "/api/v1/rooms/{id}/human-message/preview",
+            post(routes::preview_human_message),
+        )
+        .route(
+            "/api/v1/rooms/{id}/human-message",
+            post(routes::post_human_message),
+        )
+        .route(
+            "/api/v1/rooms/{id}/ai-handoff",
+            get(routes::get_room_ai_handoff).put(routes::put_room_ai_handoff),
+        )
+        .route(
+            "/api/v1/rooms/{id}/pause",
+            post(routes::pause_room),
+        )
+        .route(
+            "/api/v1/rooms/{id}/resume",
+            post(routes::resume_room),
+        )
         .route("/api/v1/rooms/{id}/goals", post(routes::create_room_goal))
         .route(
             "/api/v1/approvals/{id}/resolve",
@@ -408,6 +439,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/api/v1/deliveries/{id}/cancel",
             post(routes::cancel_delivery),
+        )
+        .route(
+            "/api/v1/requests/{request_id}/stop",
+            post(routes::stop_request),
         )
         .route(
             "/api/v1/deliveries/{id}/retry",

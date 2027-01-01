@@ -24,14 +24,16 @@ export function orderedRoomMessages(roomId: string, messages: readonly ChatMessa
       byId.set(message.id, message);
     }
   }
-  // A committed DTO wins over a pending handoff regardless of arrival order.
+  // Pending handoffs may precede a partial commit. Keep the Hub's order
+  // among all committed ties, even while another message is in flight.
+  const handoffs = new Map<string, ChatMessage>();
   for (const message of pending) {
-    if (message.room_id === roomId && !byId.has(message.id)) byId.set(message.id, message);
+    if (message.room_id === roomId && !byId.has(message.id)) handoffs.set(message.id, message);
   }
-  return [...byId.values()].sort((a, b) => {
+  return [...handoffs.values(), ...byId.values()].sort((a, b) => {
     const left = Number.isFinite(a.created_at) ? a.created_at : Infinity;
     const right = Number.isFinite(b.created_at) ? b.created_at : Infinity;
-    return left === right ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : left - right;
+    return left === right ? 0 : left - right;
   });
 }
 

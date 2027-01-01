@@ -674,6 +674,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
       }
       const afterMessageId = readOptionalTrimmedString(args.after_message_id)
       const excludePeer = readOptionalTrimmedString(args.peer_id) ?? peerId
+      const sessionId = readOptionalTrimmedString(sessionIdOf(exec.agent))
       const rawTimeout =
         typeof args.timeout_secs === 'number' && Number.isFinite(args.timeout_secs)
           ? Math.floor(args.timeout_secs)
@@ -682,6 +683,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
       const params = new URLSearchParams()
       if (afterMessageId !== undefined) params.set('after_message_id', afterMessageId)
       if (excludePeer !== '') params.set('exclude_peer', excludePeer)
+      if (sessionId && excludePeer === peerId) params.set('session_id', sessionId)
       params.set('timeout_secs', String(timeoutSecs))
       const httpTimeoutMs = Math.max(requestTimeoutMs, timeoutSecs * 1000 + 5_000)
       const endpoint = goalId

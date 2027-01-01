@@ -8456,6 +8456,24 @@ async fn receive_push(
                 .or(source_hub_id)
                 .or(source_node_id)
                 .ok_or_else(|| FlockError::PermissionDenied("unknown reply source".into()))?;
+            if source_owns_room
+                && !existing_links.iter().any(|link| {
+                    link.remote_room_id == remote_room_id
+                        && (link.remote_hub_id == hub_key
+                            || source_hub_id == Some(link.remote_hub_id.as_str())
+                            || source_node_id
+                                .is_some_and(|node| link.verified_node_id.as_deref() == Some(node)))
+                })
+            {
+                tracing::warn!(
+                    room_id = %origin_room_id,
+                    remote_room_id = %remote_room_id,
+                    source_hub_id = ?source_hub_id,
+                    source_node_id = ?source_node_id,
+                    "dropping federation PeerReply for mismatched remote room"
+                );
+                return Ok(None);
+            }
             let _guard = state
                 .federation
                 .lock_inbound_room(hub_key, &remote_room_id)

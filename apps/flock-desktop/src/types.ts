@@ -363,6 +363,15 @@ export interface SessionFilter {
 export interface ChatMessage {
   id: string;
   room_id: string;
+  // Optional read projections. WS events and older histories may omit them.
+  actor?: string | null;
+  targets?: string[] | null;
+  expected_reply_to?: string | null;
+  requires_action_for?: string[] | null;
+  action_required?: boolean | null;
+  request_id?: string | null;
+  turn_id?: string | null;
+  request_status?: "pending_answer" | "pending_summary" | "delivered" | null;
   from_peer: string;
   from_session?: string | null;
   content: string;
@@ -372,6 +381,9 @@ export interface ChatMessage {
   created_at: number;
   token_usage?: TokenUsage | null;
 }
+
+// A missing flag is a legacy window, not proof that history is exhausted.
+export type RoomMessagePage = ChatMessage[] & { readonly has_more?: boolean };
 
 export interface MessageSearchHit {
   message: ChatMessage;
@@ -443,6 +455,33 @@ export interface SendMessageRequest {
 export interface SendMessageResponse {
   message_id: string;
   room_id: string;
+  deliveries: DeliveryRecord[];
+}
+
+export type HumanReplyStrategy = "single" | "all" | "mention_only";
+
+export interface HumanMessageRequest {
+  op_id: string;
+  content: string;
+  targets?: string[];
+  reply_to?: string | null;
+  reply_strategy?: HumanReplyStrategy;
+  attachments?: Attachment[] | null;
+}
+
+export interface HumanMessagePreview {
+  room_id: string;
+  op_id: string;
+  targets: TargetRoute[];
+  reply_strategy: HumanReplyStrategy;
+  mentioned_peers: string[];
+  quoted_peer: string | null;
+  fingerprint: string;
+}
+
+export interface StopRequestResponse {
+  request_id: string;
+  stopped: true;
   deliveries: DeliveryRecord[];
 }
 

@@ -1,33 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { api } from "@/api";
+import { api, hasAdminToken } from "@/api";
 import { usePreferences } from "@/PreferencesContext";
 import { useSettingsCenter } from "@/app/SettingsCenter";
 import type { Controller } from "@/app/controller";
-import { mapComposerSendPayload } from "@/components/rooms/utils";
+import { HumanComposer } from "./HumanComposer";
+import { RoomControlDialog } from "./RoomControlDialog";
+import { getTimelineV2Labels } from "./timeline/v2/labels";
+import type { RoomControl, RoomInteraction } from "./timeline/v2/roomCoord";
 import type {
-  ChatMessage,
   CreateRoomRequest,
   CreateScheduleRequest,
   MessageSearchHit,
   Room,
   RoomTokenUsageSummary,
-  SendMessageRequest,
 } from "@/types";
 import { RoomGoalDialog } from "./overview/RoomGoalDialog";
 import { ScheduleDialog } from "../schedules/ScheduleDialog";
 import { scheduleMessages } from "../schedules/messages";
 import { buildRoomSchedulePrefill } from "./schedulePrefill";
 import { selectRoomItems, useRoomSnapshot } from "./stream/view";
-import {
-  NewRoomDialogV2,
-  RoomComposerV2,
-  defaultUploadRoomAttachment,
-  type ComposerV2SendPayload,
-  type CreateRoomPayload,
-} from "./composer/v2";
+import { NewRoomDialogV2, type CreateRoomPayload } from "./composer/v2";
 import { RoomsWorkspace } from "./RoomsWorkspace";
-import { FirstMessageError, useFirstMessage } from "./useFirstMessage";
 import { useRoomPeerModels } from "./useRoomPeerModels";
 import { createDeliveryLock } from "./timeline/model";
 import { SearchOverlay, TimelineV2 } from "./timeline/v2";
@@ -62,7 +56,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     handleCreateRoom,
     handleUpdateRoom,
     handleDeleteRoom,
-    handleSendRoomMessage,
+    interactionFor,
     handleCancelDelivery,
     handleRetryDelivery,
     handleResolveApproval,
@@ -72,11 +66,12 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
 
   const canInteract = online && !sleeping;
 
-  const { sendFirst, failedText } = useFirstMessage(selectedRoomId, handleSendRoomMessage);
-  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const interaction = interactionFor(selectedRoomId);
+  const enabled = useSyncExternalStore(interaction.subscribe, () => interaction.getSnapshot().enabled);
+  const roomPaused = useSyncExternalStore(interaction.subscribe, () => interaction.getSnapshot().paused);
+  const [control, setControl] = useState<{ owner: RoomInteraction; action: RoomControl }>();
+  const controls = getTimelineV2Labels(resolvedLocale).control;
   const [searchHit, setSearchHit] = useState<MessageSearchHit | null>(null);
-  const [composerError, setComposerError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
 
   const [newRoomOpen, setNewRoomOpen] = useState(false);
   const [newRoomDefaultCwd, setNewRoomDefaultCwd] = useState<string>("");
@@ -133,8 +128,6 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   // Clear ephemeral per-room state when switching rooms.
   useEffect(() => {
     setGoalRoomId(null);
-    setReplyTo(null);
-    setComposerError(null);
     setScheduleRoom(null);
     setSearchHit((prev) =>
       prev && prev.message.room_id === selectedRoomId ? prev : null,
@@ -238,7 +231,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         setNewRoomOpen(false);
         setHighlightedRoomId(created.id);
         navigate({ tab: "rooms", roomId: created.id });
-        void sendFirst(created.id, payload.first_message);
+        if (payload.first_message?.trim()) interactionFor(created.id).edit({ content: payload.first_message });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setCreateError(msg);
@@ -247,47 +240,25 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         setCreateBusy(false);
       }
     },
-    [handleCreateRoom, sendFirst, navigate, resolvedLocale],
+    [handleCreateRoom, interactionFor, navigate, resolvedLocale],
   );
 
-  const handleSend = useCallback(
-    async (payload: ComposerV2SendPayload) => {
-      if (!currentRoom) return;
-      setSending(true);
-      setComposerError(null);
-      try {
-        const base = mapComposerSendPayload(currentRoom.id, {
-          content: payload.content,
-          targets: payload.targets.map((target) => ({
-            ...target,
-            model: target.model ?? undefined,
-          })),
-          reply_to: payload.reply_to,
-        }) as SendMessageRequest;
-        const mapped: SendMessageRequest = payload.attachments?.length
-          ? { ...base, attachments: payload.attachments }
-          : base;
-        await handleSendRoomMessage(currentRoom.id, mapped);
-        setReplyTo(null);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setComposerError(msg);
-        toast.error(msg);
-        throw err;
-      } finally {
-        setSending(false);
-      }
-    },
-    [currentRoom, handleSendRoomMessage],
-  );
-
+  const allowed = canInteract && !!currentRoom && !currentRoom.archived && hasAdminToken();
+  const interactive = allowed && enabled;
+  useEffect(() => { setControl(undefined); }, [interaction, interactive]);
+  const openControl = useCallback((action: RoomControl) => {
+    if (interactive && (action.kind !== "stop" || action.message.room_id === selectedRoomId)) {
+      setControl({ owner: interaction, action });
+    }
+  }, [interaction, interactive, selectedRoomId]);
   const deliveryActions = useMemo(
     () => ({
       lock: effectiveLock,
       onCancelDelivery: handleCancelDelivery,
+      readOnly: !interactive,
       onRetryDelivery: handleRetryDelivery,
     }),
-    [effectiveLock, handleCancelDelivery, handleRetryDelivery],
+    [effectiveLock, handleCancelDelivery, handleRetryDelivery, interactive],
   );
 
   const handleSearchHit = useCallback(
@@ -355,7 +326,8 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               rooms={rooms}
               messages={history}
               messageRead={messageRead}
-              deliveries={deliveries}
+              roomHistory={model.roomHistory}
+              deliveries={model.roomDeliveries ?? deliveries}
               peers={peers}
               sessions={sessions}
               peerAvatars={peerAvatars}
@@ -365,29 +337,31 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
               hit={searchHit}
               onHit={handleSearchHit}
               onClearHit={() => setSearchHit(null)}
-              onReply={setReplyTo}
+              onStopRequest={interactive ? openControl : undefined}
+              onReply={interactive ? message => {
+                if (message.room_id === currentRoom.id) interaction.edit({ reply_to: message.id, targets: undefined });
+              } : undefined}
               searchOpen={searchOpen}
               onSearchOpenChange={setSearchOpen}
               hideSearchOverlay
               composer={
                 <>
-                  <FirstMessageError text={failedText} zh={resolvedLocale === "zh-CN"} disabled={!canInteract}
-                    retry={() => void sendFirst(currentRoom.id, failedText)} />
-                  <RoomComposerV2
-                    peers={peers}
+                  {interactive && <div className="mb-2 flex flex-wrap items-center justify-end gap-3 text-xs">
+                    {roomPaused !== undefined && <span className="mr-auto text-muted-foreground">
+                      {controls.lastAction} · {controls.done[roomPaused ? "pause" : "resume"]}
+                    </span>}
+                    {(["pause", "resume"] as const).map(kind => (
+                      <button key={kind} type="button" className="rounded-md border border-border px-2 py-1 hover:bg-muted"
+                        onClick={() => openControl({ kind })}>{controls.title[kind]}</button>
+                    ))}
+                  </div>}
+                  <HumanComposer
                     room={currentRoom}
-                    sessions={sessions}
-                    deliveries={deliveries}
-                    onSend={handleSend}
-                    onUploadAttachment={defaultUploadRoomAttachment}
-                    peerModelsById={peerModelsById}
-                    modelsLoading={modelsLoading}
-                    replyTo={replyTo}
-                    onCancelReply={() => setReplyTo(null)}
-                    locale={chatLocale}
-                    disabled={!canInteract}
-                    busy={sending}
-                    error={composerError}
+                    interaction={interaction}
+                    allowed={allowed}
+                    locale={resolvedLocale}
+                    onPreview={model.handlePreviewHumanMessage}
+                    onSend={model.handleSendHumanMessage}
                   />
                 </>
               }
@@ -416,6 +390,19 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
           )
         }
       />
+
+      {interactive && currentRoom && control?.owner === interaction && (
+        <RoomControlDialog
+          action={control.action}
+          room={currentRoom}
+          locale={resolvedLocale}
+          messages={history}
+          deliveries={[...deliveries, ...(model.roomDeliveries ?? [])]}
+          onStop={model.handleStopRequest}
+          onPause={model.handleRoomPause}
+          onClose={() => setControl(undefined)}
+        />
+      )}
 
       <NewRoomDialogV2
         open={newRoomOpen}
