@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
+import { LearningAdvice } from "./MemoryAdvice";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { createVaultApi } from "../../api";
@@ -187,6 +188,7 @@ export function LearningReview({ zh, disabled, workspaces, learn, setBusy, onPub
             )}
           </div>
           {plan?.warnings.map(w => <p key={w} role="alert">{w}</p>)}
+          {plan && <LearningAdvice zh={zh} advice={plan.refiner} />}
           {item && (
             <article key={item.id} className="space-y-2 rounded-md bg-muted/40 p-3">
               <span className="text-xs font-medium text-muted-foreground">

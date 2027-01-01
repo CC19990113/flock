@@ -119,3 +119,51 @@ it("discards error bodies and parse failures, but preserves status and aborts", 
   await expect(api.embeddingStatus(AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
   expect(fetch).toHaveBeenCalledTimes(6);
 });
+
+it("keeps null and inclusive cosine limits distinct and preserves prefix overrides", async () => {
+  const saved = { ...status, minimum_cosine: 1, context_minimum_cosine: null, passage_prefix: "", query_prefix: null };
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json(saved))
+    .mockResolvedValueOnce(Response.json({ ...saved, minimum_cosine: 0, context_minimum_cosine: 0 }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", fetch);
+  expect(await api.embeddingStatus()).toEqual(saved);
+  expect((await api.embeddingStatus()).context_minimum_cosine).toBe(0);
+  await api.saveEmbedding({ provider: "hash", context_minimum_cosine: null });
+  expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({ provider: "hash", context_minimum_cosine: null });
+});
+
+it.each([
+  { dimensions: 4097 }, { minimum_cosine: -0.01 }, { context_minimum_cosine: 1.01 }, { context_minimum_cosine: 0.29 },
+  { enabled: "true" }, { bilingual_calibration: "false" }, { query_prefix: false },
+  { vault: { ...counts, embedded: 4 } }, { vault: { ...counts, running: 1 } },
+  { download: { model_id: "m", state: "downloading", downloaded_bytes: -1 } },
+])("rejects malformed progress or settings %o", async malformed => {
+  vi.stubGlobal("fetch", async () => Response.json({ ...status, ...malformed }));
+  await expect(api.embeddingStatus()).rejects.toThrow("Invalid memory response");
+});
+
+it("discovers peers explicitly and submits only the chosen text for an advisory summary", async () => {
+  const peers = [{ id: "peer-a", display_name: "A", online: true }];
+  const refiner = { source: "local_model", advisory_only: true, fallback_reason: null,
+    value: { summary: "Summary", key_points: ["A"] } };
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json(peers))
+    .mockResolvedValueOnce(Response.json({ refiner }))
+    .mockResolvedValueOnce(Response.json({ refiner: { ...refiner, advisory_only: false } }))
+    .mockResolvedValueOnce(Response.json({ refiner: { ...refiner, value: { summary: "", key_points: [{}] } } }))
+    .mockResolvedValueOnce(Response.json([{ ...peers[0], id: "all" }]));
+  vi.stubGlobal("fetch", fetch);
+  expect(await api.refinerPeers()).toEqual(peers);
+  expect(fetch.mock.calls[0][0]).toBe(base + "/refiner/peers");
+  expect(await api.summarize("选中")).toEqual(refiner);
+  expect(fetch.mock.calls[1][0]).toBe(base + "/refiner/summarize");
+  expect(fetch.mock.calls[1][1]).toMatchObject({ method: "POST", body: JSON.stringify({ text: "选中" }) });
+  for (const text of ["   ", "a\0b", "文".repeat(44000)]) {
+    await expect(api.summarize(text)).rejects.toThrow("Invalid summary input");
+  }
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await expect(api.summarize("ok")).rejects.toThrow("Invalid memory response");
+  await expect(api.summarize("ok")).rejects.toThrow("Invalid memory response");
+  await expect(api.refinerPeers()).rejects.toThrow("Invalid memory response");
+});

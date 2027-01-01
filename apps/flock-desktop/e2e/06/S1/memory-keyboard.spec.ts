@@ -26,12 +26,12 @@ for (const mode of ["recall", "search", "timeline"] as const) {
     await expect(cards).toHaveCount(2);
     await cards.first().locator("[data-memory-row]").focus();
     if (mode === "timeline") await page.keyboard.press("ArrowDown");
-    const title = pane(page).locator(".gm-inspector-title");
-    await expect(title).toHaveText("Local record");
+    const title = pane(page).getByRole("tablist");
+    await expect(title).toHaveAccessibleName("Local record");
     for (const [key, index] of [["ArrowDown", 1], ["ArrowDown", 0], ["ArrowUp", 1], ["ArrowUp", 0]] as const) {
       await page.keyboard.press(key);
-      await expect(cards.nth(index)).toHaveClass(/selected/);
-      await expect(title).toHaveText(index ? "Local record second" : "Local record");
+      await expect(cards.nth(index).locator("[data-memory-row]")).toHaveAttribute("aria-current", "true");
+      await expect(title).toHaveAccessibleName(index ? "Local record second" : "Local record");
     }
     await expect.poll(() => scenario.requests("session").map(q => q.session_id))
       .toEqual(["shared", "second", "shared", "second", "shared"]);
@@ -54,7 +54,7 @@ test("Dropdown arrows and Escape do not move or dismiss the inspector", async ({
   await page.keyboard.press("Escape");
   await expect(list).toHaveCount(0);
   await settle(page);
-  await expect(pane(page).locator(".gm-inspector-title")).toHaveText("Local record");
+  await expect(pane(page).getByRole("tablist")).toHaveAccessibleName("Local record");
   expect(scenario.requests("session")).toHaveLength(1);
 });
 
@@ -68,7 +68,7 @@ for (const mode of ["recall", "search", "timeline"] as const) {
       await expect(second).toBeFocused();
       expect(scenario.requests("session")).toHaveLength(0);
       await page.keyboard.press(key);
-      await expect(pane(page).locator(".gm-transcript")).toContainText("Local anchor second");
+      await expect(pane(page).getByRole("tabpanel")).toContainText("Local anchor second");
       expect(scenario.requests("session").map(q => q.session_id)).toEqual(["second"]);
     });
   }
@@ -86,7 +86,7 @@ for (const action of ["Escape", "Back"] as const) {
     await expect(back).toBeFocused();
     if (action === "Escape") await page.keyboard.press("Escape");
     else await back.press("Enter");
-    await expect(pane(page).locator(".gm-inspector-head")).toHaveCount(0);
+    await expect(pane(page)).toHaveCount(0);
     await expect(second).toBeVisible();
     await expect(second).toBeFocused();
   });

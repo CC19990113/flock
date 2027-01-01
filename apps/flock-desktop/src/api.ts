@@ -108,6 +108,7 @@ import type {
   LearningRequest, LearningReport,
   WorkspaceReviewRequest, WorkspaceReviewReport,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
+  MemoryVaultSearchQuery, MemoryVaultSearchResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
   MemoryMaintenanceRequest, MemoryMaintenanceResponse, MemoryContextParams, MemoryContextResponse,
@@ -116,6 +117,7 @@ import type {
 export type {
   MemoryVaultKind, MemoryVaultNote,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
+  MemoryVaultSearchQuery, MemoryVaultSearchResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
   MemoryMaintenanceRequest, MemoryMaintenanceResponse, MemoryContextParams, MemoryContextResponse,
@@ -388,11 +390,22 @@ export function createVaultApi(send: <T>(path: string, init: RequestInit) => Pro
         body: JSON.stringify(body),
         signal: opts.signal,
       }),
+    vaultSearch: (params: MemoryVaultSearchQuery, opts?: { signal?: AbortSignal }) => {
+      const query = new URLSearchParams({ query: params.query.trim() });
+      if (params.workspace?.trim()) query.set("workspace", params.workspace.trim());
+      if (params.agent?.trim()) query.set("agent", params.agent.trim());
+      if (params.history) query.set("history", "true");
+      if (params.limit !== undefined) query.set("limit", String(params.limit));
+      return send<MemoryVaultSearchResponse>(`/api/v1/sessiongraph/vault-search?${query}`, {
+        method: "GET", signal: opts?.signal,
+      });
+    },
     vaultList: (
       params?: MemoryVaultListQuery,
       opts?: { signal?: AbortSignal }
     ) => {
       const query = new URLSearchParams();
+      if (params?.id) query.set("id", params.id);
       if (params?.scope && params.scope !== "all") query.set("scope", params.scope);
       const kind = params?.kind ?? params?.type;
       if (kind) query.set("kind", kind);

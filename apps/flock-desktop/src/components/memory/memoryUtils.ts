@@ -304,11 +304,12 @@ export function resolveTargetNode(
   return fallback && !/^(all|local)$/i.test(fallback) ? fallback : undefined;
 }
 
-export function memoryShortcut(event: KeyboardEvent): "focus" | "escape" | "previous" | "next" | null {
+export function memoryShortcut(event: KeyboardEvent, hostDialog?: Element | null): "focus" | "escape" | "previous" | "next" | null {
   if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
       event.altKey || event.shiftKey) return null;
   const target = typeof Element !== "undefined" && event.target instanceof Element ? event.target : null;
-  if (target?.closest("dialog,[role=dialog],[role=alertdialog],[role=listbox],[role=menu],[role=option]")) return null;
+  const boundary = target?.closest("dialog,[role=dialog],[role=alertdialog],[role=listbox],[role=menu],[role=option]");
+  if (boundary && boundary !== hostDialog) return null;
   if (event.key === "Escape" && !event.ctrlKey && !event.metaKey) {
     return target?.closest('[aria-expanded=true][role=combobox]') ? null : "escape";
   }

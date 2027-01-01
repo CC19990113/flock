@@ -83,6 +83,7 @@ export function MemoryWarnings({ warnings, busy, onRetryNode }: MemoryWarningsPr
 interface MemoryDashboardProps extends MemoryWarningsProps {
   online: boolean;
   showModelSettings?: boolean;
+  onEmbeddingChange?: () => void;
   errorMsg?: string | null;
   onRetry: () => void;
   status: SessionGraphStatusResponse | null;
@@ -111,6 +112,7 @@ function ModelSection({ title, children }: { title: string; children: React.Reac
 export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
   online,
   showModelSettings = true,
+  onEmbeddingChange,
   errorMsg,
   warnings,
   busy,
@@ -398,7 +400,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
       {showModelSettings && (
         <div className="shrink-0 divide-y divide-border/70 rounded-xl bg-secondary/35 px-3.5">
           <ModelSection title={t.sessiongraph.embeddingSectionTitle}>
-            <MemoryEmbeddingPanel locale={locale} />
+            <MemoryEmbeddingPanel locale={locale} onChange={onEmbeddingChange} />
           </ModelSection>
           <ModelSection title={t.sessiongraph.refinerSectionTitle}>
             <MemoryRefinerPanel locale={locale} />

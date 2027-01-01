@@ -82,6 +82,7 @@ function CommandDialog({
     if (!enableGlobalShortcut) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (
+        !event.defaultPrevented && !event.repeat && !event.isComposing && event.keyCode !== 229 &&
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
         !event.shiftKey &&

@@ -16,7 +16,7 @@ export function RetrievalBadge({ retrieval }: { retrieval?: MemoryRetrieval }) {
         {retrieval.mode}
       </Badge>
       <span className="font-mono wrap-anywhere text-muted-foreground">
-        {retrieval.provider} · {retrieval.model_id}
+        {[retrieval.provider, retrieval.model_id].filter(Boolean).join(" · ")}
       </span>
       {reason && <span className="wrap-anywhere text-amber-800 dark:text-amber-200">{reason}</span>}
     </span>

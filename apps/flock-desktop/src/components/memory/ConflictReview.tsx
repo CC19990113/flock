@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
+import { ConflictAdvice } from "./MemoryAdvice";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { createVaultApi } from "../../api";
@@ -156,6 +157,7 @@ export function ConflictReview({ zh, disabled, review, setBusy, onChange }: Prop
           {plan?.warnings.map(w => <p role="alert" key={w}>{w}</p>)}
           {plan && <p role="status">{zh ? `冲突 ${plan.conflicts.length} 组，归档 ${plan.archived.length} 条`
             : `${plan.conflicts.length} conflicts · ${plan.archived.length} archived`}</p>}
+          {plan && <ConflictAdvice zh={zh} report={plan} />}
           {plan?.conflicts.map(group => (
             <div key={group.map(n => n.etag).join(",")} className="grid gap-2 md:grid-cols-2">{group.map(n => card(n, false))}</div>
           ))}

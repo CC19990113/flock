@@ -326,7 +326,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
 
           {/* Source Quick Filter Strip */}
           {sourceStats.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label={t.sessiongraph.sourceLabel}>
               <button
                 type="button"
                 className={cn(
