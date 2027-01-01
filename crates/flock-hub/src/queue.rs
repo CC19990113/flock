@@ -1,4 +1,5 @@
 use crate::state::HubState;
+use crate::room_policy::{HumanMessageRequest, resolve_human_targets};
 use crate::workspace_routing::resolve_inbound_workspace;
 use flock_core::{
     AdapterDispatchRequest, AdapterRoutingContext, ChatMessage, DEFAULT_MAX_AUTONOMOUS_HOPS,
@@ -7,7 +8,9 @@ use flock_core::{
     SessionRef, SessionStrategy, TargetRoute, TokenUsage, WsAdapterTransport, WsUiEvent,
     now_unix_ms, now_unix_secs,
 };
-use flock_store::{AWAITING_DISPATCH_START, LOCAL_PULL_PENDING};
+use flock_store::{
+    AWAITING_DISPATCH_START, LOCAL_PULL_PENDING, ROOM_PAUSED_REASON,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -30,7 +33,41 @@ pub async fn validate_and_enqueue(
     state: &Arc<HubState>,
     req: SendMessageRequest,
 ) -> Result<SendMessageResponse> {
-    validate_and_enqueue_inner(state, req, None).await
+    validate_and_enqueue_inner(state, req, None, None).await
+}
+
+#[derive(Debug, Clone)]
+pub struct HumanIdempotency {
+    pub op_id: String,
+    pub fingerprint: String,
+}
+
+pub async fn validate_and_enqueue_human(
+    state: &Arc<HubState>,
+    room_id: &str,
+    request: HumanMessageRequest,
+) -> Result<SendMessageResponse> {
+    let plan = resolve_human_targets(&state.store, Some(room_id), &request)?;
+    let req = SendMessageRequest {
+        from_peer: Some("human".into()),
+        from_session: None,
+        room_id: Some(room_id.to_string()),
+        room_title: None,
+        targets: plan.targets,
+        content: request.content,
+        reply_to: request.reply_to,
+        attachments: request.attachments,
+    };
+    validate_and_enqueue_inner(
+        state,
+        req,
+        None,
+        Some(HumanIdempotency {
+            op_id: request.op_id,
+            fingerprint: plan.fingerprint,
+        }),
+    )
+    .await
 }
 
 fn infer_room_default_cwd(
@@ -90,13 +127,14 @@ pub(crate) async fn validate_and_enqueue_federated(
     req: SendMessageRequest,
     origin: FederatedDispatchOrigin<'_>,
 ) -> Result<SendMessageResponse> {
-    validate_and_enqueue_inner(state, req, Some(origin)).await
+    validate_and_enqueue_inner(state, req, Some(origin), None).await
 }
 
 async fn validate_and_enqueue_inner(
     state: &Arc<HubState>,
     req: SendMessageRequest,
     origin: Option<FederatedDispatchOrigin<'_>>,
+    idempotency: Option<HumanIdempotency>,
 ) -> Result<SendMessageResponse> {
     let has_attachments = req
         .attachments
@@ -160,6 +198,29 @@ async fn validate_and_enqueue_inner(
     } else {
         ("human".to_string(), None)
     };
+
+    if let Some(op) = idempotency.as_ref()
+        && let Some((message_id, room_id, fingerprint)) =
+            state.store.get_message_op(&from_peer, &op.op_id)?
+    {
+        if fingerprint != op.fingerprint {
+            return Err(FlockError::InvalidRequest(
+                "op_id was already used for a different human message".into(),
+            ));
+        }
+        if state.store.get_message(&message_id)?.is_none() {
+            return Err(FlockError::Storage(
+                "message op points to a missing message".into(),
+            ));
+        }
+        let deliveries = state.store.list_deliveries_for_message(&message_id)?;
+        return Ok(SendMessageResponse {
+            message_id,
+            room_id,
+            deliveries,
+            hints: Vec::new(),
+        });
+    }
 
     let requested_room_id = req
         .room_id
@@ -698,6 +759,8 @@ async fn validate_and_enqueue_inner(
     }
 
     let is_new_message = existing_message.is_none();
+    let room_paused = state.store.is_room_paused(&room.id)?;
+    let globally_paused = state.store.is_paused()?;
     let message = existing_message.unwrap_or_else(|| ChatMessage {
         id: format!("msg-{}", Uuid::new_v4()),
         room_id: room.id.clone(),
@@ -749,7 +812,11 @@ async fn validate_and_enqueue_inner(
             target_peer: target.peer_id,
             target_session: resolved_session,
             session_strategy: target.session_strategy,
-            status: DeliveryStatus::Queued,
+            status: if !is_human_target && (room_paused || globally_paused) {
+                DeliveryStatus::WaitingIdle
+            } else {
+                DeliveryStatus::Queued
+            },
             attempts: 0,
             last_error: None,
             debounce_until: None,
@@ -758,7 +825,13 @@ async fn validate_and_enqueue_inner(
             updated_at: now_ms,
             delivered_at: None,
             lease_until: None,
-            wait_reason: None,
+            wait_reason: if !is_human_target && globally_paused {
+                Some(PAUSED_REASON.into())
+            } else if !is_human_target && room_paused {
+                Some(ROOM_PAUSED_REASON.into())
+            } else {
+                None
+            },
             remote_delivery_id: None,
             remote_status: None,
             remote_wait_reason: None,
@@ -787,7 +860,7 @@ async fn validate_and_enqueue_inner(
                 delivery.delivered_at = Some(now_ms);
             } else if pull_only {
                 delivery.wait_reason = Some(LOCAL_PULL_PENDING.into());
-            } else {
+            } else if delivery.status == DeliveryStatus::Queued {
                 has_queued = true;
             }
         }
@@ -800,6 +873,24 @@ async fn validate_and_enqueue_inner(
                     .delivery_id
                     .map(|id| (origin.hub, id, origin.origin_room_id)),
             )?;
+        } else if let Some(op) = idempotency.as_ref() {
+            let (created, existing, existing_deliveries) = state
+                .store
+                .insert_message_and_deliveries_idempotent(
+                    &message,
+                    &deliveries,
+                    &from_peer,
+                    &op.op_id,
+                    &op.fingerprint,
+                )?;
+            if !created {
+                return Ok(SendMessageResponse {
+                    message_id: existing.id,
+                    room_id: existing.room_id,
+                    deliveries: existing_deliveries,
+                    hints: Vec::new(),
+                });
+            }
         } else {
             state
                 .store
@@ -1819,6 +1910,7 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         for d in pending {
             if delivery_targets_cloud_pull(state, &d)
                 || d.wait_reason.as_deref() == Some(LOCAL_PULL_PENDING)
+                || state.store.is_room_paused(&d.room_id)?
                 || state.store.get_delivery(&d.id)?.as_ref() != Some(&d)
             {
                 continue;
@@ -1849,6 +1941,35 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
         }
         return Ok(None);
     }
+
+    let mut runnable = Vec::with_capacity(pending.len());
+    for d in pending {
+        if state.store.request_is_stopped(&d.message_id)? {
+            continue;
+        }
+        if state.store.is_room_paused(&d.room_id)? {
+            if d.wait_reason.as_deref() != Some(ROOM_PAUSED_REASON)
+                && let Some(updated) = state.store.update_delivery(
+                    &d.id,
+                    DeliveryStatus::WaitingIdle,
+                    None,
+                    None,
+                    None,
+                    Some(None),
+                    None,
+                )?
+            {
+                let updated = state
+                    .store
+                    .set_delivery_wait_reason(&updated.id, Some(ROOM_PAUSED_REASON))?
+                    .unwrap_or(updated);
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+            }
+            continue;
+        }
+        runnable.push(d);
+    }
+    let pending = runnable;
 
     // Persistent local pulls have their own reader. Even an idle runtime must
     // not dispatch them while no listener is connected.
@@ -2295,14 +2416,50 @@ fn still_dispatched(state: &HubState, claim: &DeliveryRecord) -> bool {
     current_dispatched(state, claim).is_some()
 }
 
+fn cancel_stopped_dispatch(state: &Arc<HubState>, claim: &DeliveryRecord) {
+    let _guard = state.lock_delivery_updates();
+    let Some(current) = current_dispatched(state, claim) else {
+        return;
+    };
+    let next = DeliveryRecord {
+        status: DeliveryStatus::Cancelled,
+        wait_reason: None,
+        debounce_until: None,
+        next_retry_at: None,
+        ..current.clone()
+    };
+    if let Ok(Some(updated)) = state.store.update_delivery_if_current(&current, &next, false) {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+        notify_origin_delivery_status(state, &updated);
+    }
+}
+
 async fn dispatch_batch(
     state: Arc<HubState>,
     peer: PeerProfile,
     session_key: String,
     batch: &[DeliveryRecord],
 ) {
+    let batch: Vec<_> = batch
+        .iter()
+        .filter_map(|delivery| {
+            if state
+                .store
+                .request_is_stopped(&delivery.message_id)
+                .unwrap_or(false)
+            {
+                cancel_stopped_dispatch(&state, delivery);
+                None
+            } else {
+                Some(delivery.clone())
+            }
+        })
+        .collect();
+    if batch.is_empty() {
+        return;
+    }
     let mut messages = Vec::with_capacity(batch.len());
-    for d in batch {
+    for d in &batch {
         if let Ok(Some(m)) = state.store.get_message(&d.message_id) {
             messages.push(m);
         }
@@ -2311,7 +2468,7 @@ async fn dispatch_batch(
         handle_batch_failure(
             &state,
             &peer,
-            batch,
+            &batch,
             &FlockError::Internal("messages missing from store".into()),
         )
         .await;
@@ -2334,7 +2491,7 @@ async fn dispatch_batch(
                     remote_out.remote_status,
                 ) && !remote_status.is_terminal()
                 {
-                    for d in batch {
+                    for d in &batch {
                         let _guard = state.lock_delivery_updates();
                         if !still_dispatched(&state, d) {
                             continue;
@@ -2351,7 +2508,7 @@ async fn dispatch_batch(
                     }
                 } else {
                     let now = now_unix_ms();
-                    for d in batch {
+                    for d in &batch {
                         let _guard = state.lock_delivery_updates();
                         if !still_dispatched(&state, d) {
                             continue;
@@ -2380,7 +2537,7 @@ async fn dispatch_batch(
                 state.schedule_background_index();
             }
             Err(e) => {
-                handle_batch_failure(&state, &peer, batch, &e).await;
+                handle_batch_failure(&state, &peer, &batch, &e).await;
                 state.broadcast_peer_update(&peer.id).await;
             }
         }
@@ -2961,6 +3118,7 @@ async fn handle_batch_failure(
         let Some(current) = current_dispatched(state, d) else {
             continue;
         };
+        let stopped = state.store.request_is_stopped(&d.message_id).unwrap_or(false);
         let backoff = if retryable {
             retry_delay_ms(
                 u64::from(current.attempts),
@@ -2971,7 +3129,9 @@ async fn handle_batch_failure(
             None
         };
         let next = DeliveryRecord {
-            status: if backoff.is_some() {
+            status: if stopped {
+                DeliveryStatus::Cancelled
+            } else if backoff.is_some() {
                 DeliveryStatus::Queued
             } else {
                 DeliveryStatus::Failed
@@ -2984,7 +3144,7 @@ async fn handle_batch_failure(
         };
         if let Ok(Some(updated)) = state.store.update_delivery_if_current(&current, &next, false) {
             state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
-            if backoff.is_some() {
+            if backoff.is_some() && !stopped {
                 scheduled_retry = true;
             } else {
                 notify_origin_delivery_status(state, &updated);

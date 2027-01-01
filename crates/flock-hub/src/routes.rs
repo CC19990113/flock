@@ -1,7 +1,8 @@
 use crate::auth::{AuthRole, SessionGraphCapability};
 use crate::error::{HubHttpError, SessionGraphFailure};
 use crate::goal::CallerIdentity;
-use crate::queue::validate_and_enqueue;
+use crate::queue::{validate_and_enqueue, validate_and_enqueue_human};
+use crate::room_policy::{HumanMessageRequest, resolve_human_targets};
 use crate::state::{HubState, SG_LIST_LIMIT, sessiongraph_source_for_harness};
 use axum::{
     Json,
@@ -783,6 +784,107 @@ pub async fn post_room_message(
 ) -> ApiResult<SendMessageResponse> {
     req.room_id = Some(id);
     post_message(State(state), Extension(role), headers, Json(req)).await
+}
+
+fn require_human_admin(role: AuthRole) -> flock_core::Result<()> {
+    if role == AuthRole::Admin {
+        Ok(())
+    } else {
+        Err(FlockError::PermissionDenied(
+            "human coordination endpoints require admin credentials".into(),
+        ))
+    }
+}
+
+pub async fn preview_human_message(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    Json(request): Json<HumanMessageRequest>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    let plan = resolve_human_targets(&state.store, Some(&id), &request)?;
+    Ok(Json(json!({
+        "room_id": id,
+        "op_id": request.op_id,
+        "targets": plan.targets,
+        "reply_strategy": plan.reply_strategy,
+        "mentioned_peers": plan.mentioned_peers,
+        "quoted_peer": plan.quoted_peer,
+        "fingerprint": plan.fingerprint,
+    })))
+}
+
+pub async fn post_human_message(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+    Json(request): Json<HumanMessageRequest>,
+) -> ApiResult<SendMessageResponse> {
+    require_human_admin(role)?;
+    let response = validate_and_enqueue_human(&state, &id, request).await?;
+    Ok(Json(response))
+}
+
+pub async fn stop_request(
+    Path(request_id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    let _guard = state.lock_delivery_updates();
+    let deliveries = state
+        .store
+        .stop_request(&request_id)?
+        .ok_or_else(|| FlockError::NotFound(format!("unknown request '{request_id}'")))?;
+    for delivery in &deliveries {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        crate::queue::notify_origin_delivery_status(&state, delivery);
+    }
+    state.queue_notify.notify_one();
+    Ok(Json(json!({
+        "request_id": request_id,
+        "stopped": true,
+        "deliveries": deliveries,
+    })))
+}
+
+pub async fn pause_room(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    let _guard = state.lock_delivery_updates();
+    let deliveries = state.store.set_room_paused(&id, true)?;
+    for delivery in &deliveries {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        crate::queue::notify_origin_delivery_status(&state, delivery);
+    }
+    state.queue_notify.notify_one();
+    Ok(Json(json!({ "room_id": id, "paused": true })))
+}
+
+pub async fn resume_room(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    Extension(role): Extension<AuthRole>,
+) -> ApiResult<Value> {
+    require_human_admin(role)?;
+    if state.store.get_room(&id)?.is_none() {
+        return Err(FlockError::NotFound(format!("unknown room '{id}'")).into());
+    }
+    let _guard = state.lock_delivery_updates();
+    let deliveries = state.store.set_room_paused(&id, false)?;
+    for delivery in &deliveries {
+        state.broadcast_ui(WsUiEvent::DeliveryUpdated(delivery.clone()));
+        crate::queue::notify_origin_delivery_status(&state, delivery);
+    }
+    state.queue_notify.notify_one();
+    Ok(Json(json!({ "room_id": id, "paused": false })))
 }
 
 pub async fn compute_message_work_record(

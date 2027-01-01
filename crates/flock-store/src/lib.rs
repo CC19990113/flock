@@ -37,6 +37,19 @@ const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer,
 pub const LOCAL_PULL_PENDING: &str = "local_pull_pending";
 pub const LOCAL_PULL_TAKEN: &str = "local_pull_taken";
 pub const AWAITING_DISPATCH_START: &str = "awaiting_dispatch_start";
+pub const ROOM_PAUSED_REASON: &str = "room_paused: room dispatch is paused";
+
+fn message_op_key(sender: &str, op_id: &str) -> String {
+    format!("message_op:{sender}:{op_id}")
+}
+
+fn stop_request_key(message_id: &str) -> String {
+    format!("stop_request:{message_id}")
+}
+
+fn room_pause_key(room_id: &str) -> String {
+    format!("room_pause:{room_id}")
+}
 
 const DEPRECATED_PEER_IDS: [&str; 15] = [
     "workbuddy",
@@ -925,6 +938,168 @@ impl FlockStore {
         Ok(())
     }
 
+    pub fn is_room_paused(&self, room_id: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let key = room_pause_key(room_id);
+        Ok(conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+            .is_some())
+    }
+
+    pub fn set_room_paused(&self, room_id: &str, paused: bool) -> Result<Vec<DeliveryRecord>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let key = room_pause_key(room_id);
+        let now = now_unix_ms();
+        let queued = serde_json::to_string(&DeliveryStatus::Queued)?;
+        let waiting = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
+        let debouncing = serde_json::to_string(&DeliveryStatus::Debouncing)?;
+        let sql = if paused {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, now.to_string()],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+            format!(
+                "UPDATE deliveries SET status = ?1, debounce_until = NULL, wait_reason = ?2,
+                    updated_at = MAX(updated_at + 1, ?3)
+                 WHERE room_id = ?4 AND (
+                    status IN (?5, ?7)
+                    OR (status = ?6 AND wait_reason IS NULL)
+                 )
+                   AND wait_reason IS NOT ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM meta WHERE key = 'global_paused' AND value IN ('1','true')
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM meta WHERE key = 'stop_request:' || deliveries.message_id
+                   )
+                 RETURNING {DELIVERY_COLUMNS}"
+            )
+        } else {
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![key])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            format!(
+                "UPDATE deliveries SET status = ?1, debounce_until = NULL, wait_reason = NULL,
+                    updated_at = MAX(updated_at + 1, ?2)
+                 WHERE room_id = ?3 AND status = ?4 AND wait_reason = ?5
+                 RETURNING {DELIVERY_COLUMNS}"
+            )
+        };
+        let mut stmt = tx
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = if paused {
+            stmt.query_map(
+                params![waiting, ROOM_PAUSED_REASON, now, room_id, queued, waiting, debouncing],
+                row_to_delivery,
+            )
+        } else {
+            stmt.query_map(
+                params![queued, now, room_id, waiting, ROOM_PAUSED_REASON],
+                row_to_delivery,
+            )
+        }
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut updated = Vec::new();
+        for row in rows {
+            updated.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        drop(stmt);
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(updated)
+    }
+
+    pub fn request_is_stopped(&self, message_id: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let key = stop_request_key(message_id);
+        Ok(conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+            .is_some())
+    }
+
+    pub fn stop_request(&self, message_id: &str) -> Result<Option<Vec<DeliveryRecord>>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let now = now_unix_ms();
+        let key = stop_request_key(message_id);
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, now.to_string()],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let cancelled = serde_json::to_string(&DeliveryStatus::Cancelled)?;
+        let queued = serde_json::to_string(&DeliveryStatus::Queued)?;
+        let waiting = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
+        let debouncing = serde_json::to_string(&DeliveryStatus::Debouncing)?;
+        let dispatched = serde_json::to_string(&DeliveryStatus::Dispatched)?;
+        let sql = format!(
+            "UPDATE deliveries SET status = ?1, debounce_until = NULL, next_retry_at = NULL,
+                wait_reason = NULL, updated_at = MAX(updated_at + 1, ?2)
+             WHERE message_id = ?3 AND (
+                status IN (?4, ?5, ?6)
+                OR (status = ?7 AND wait_reason = ?8)
+             )
+             RETURNING {DELIVERY_COLUMNS}"
+        );
+        let mut stmt = tx
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    cancelled,
+                    now,
+                    message_id,
+                    queued,
+                    waiting,
+                    debouncing,
+                    dispatched,
+                    AWAITING_DISPATCH_START,
+                ],
+                row_to_delivery,
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut updated = Vec::new();
+        for row in rows {
+            updated.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        drop(stmt);
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(updated))
+    }
+
     pub fn get_idle_sleep_minutes(&self) -> Result<u32> {
         let conn = self.lock_conn()?;
         let val: Option<String> = conn
@@ -1681,6 +1856,145 @@ impl FlockStore {
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn list_deliveries_for_message(&self, message_id: &str) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS} FROM deliveries
+             WHERE message_id = ?1 ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![message_id], row_to_delivery)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_message_op(
+        &self,
+        sender: &str,
+        op_id: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let conn = self.lock_conn()?;
+        let key = message_op_key(sender, op_id);
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&value)
+            .map_err(|e| FlockError::Storage(format!("invalid message op metadata: {e}")))?;
+        Ok(Some((
+            parsed
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| FlockError::Storage("message op metadata missing message_id".into()))?
+                .to_string(),
+            parsed
+                .get("room_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| FlockError::Storage("message op metadata missing room_id".into()))?
+                .to_string(),
+            parsed
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| FlockError::Storage("message op metadata missing fingerprint".into()))?
+                .to_string(),
+        )))
+    }
+
+    pub fn insert_message_and_deliveries_idempotent(
+        &self,
+        msg: &ChatMessage,
+        deliveries: &[DeliveryRecord],
+        sender: &str,
+        op_id: &str,
+        fingerprint: &str,
+    ) -> Result<(bool, ChatMessage, Vec<DeliveryRecord>)> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let key = message_op_key(sender, op_id);
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if let Some(value) = existing {
+            let parsed: serde_json::Value = serde_json::from_str(&value)
+                .map_err(|e| FlockError::Storage(format!("invalid message op metadata: {e}")))?;
+            let prior_fingerprint = parsed
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if prior_fingerprint != fingerprint {
+                return Err(FlockError::InvalidRequest(
+                    "op_id was already used for a different human message".into(),
+                ));
+            }
+            let message_id = parsed
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| FlockError::Storage("message op metadata missing message_id".into()))?;
+            let message_sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
+            let existing_message = tx
+                .query_row(&message_sql, params![message_id], row_to_message)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let deliveries_sql = format!(
+                "SELECT {DELIVERY_COLUMNS} FROM deliveries
+                 WHERE message_id = ?1 ORDER BY created_at ASC, rowid ASC"
+            );
+            let mut stmt = tx
+                .prepare(&deliveries_sql)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![message_id], row_to_delivery)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            let mut existing_deliveries = Vec::new();
+            for row in rows {
+                existing_deliveries.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+            }
+            drop(stmt);
+            tx.commit()
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            return Ok((false, existing_message, existing_deliveries));
+        }
+
+        Self::insert_message_on(&tx, msg)?;
+        for delivery in deliveries {
+            Self::insert_delivery_on(&tx, delivery, None)?;
+        }
+        let metadata = serde_json::json!({
+            "message_id": msg.id,
+            "room_id": msg.room_id,
+            "fingerprint": fingerprint,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, metadata],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok((true, msg.clone(), deliveries.to_vec()))
     }
 
     fn insert_message_on(conn: &Connection, msg: &ChatMessage) -> Result<()> {
@@ -2631,6 +2945,10 @@ impl FlockStore {
                AND target_session IS ?5 AND wait_reason IS ?6
                AND (NOT ?16 OR NOT EXISTS (
                     SELECT 1 FROM meta WHERE key = 'global_paused' AND value IN ('1','true')))
+               AND (NOT ?16 OR NOT EXISTS (
+                    SELECT 1 FROM meta WHERE key = 'room_pause:' || ?17))
+               AND (NOT ?16 OR NOT EXISTS (
+                    SELECT 1 FROM meta WHERE key = 'stop_request:' || ?18))
              RETURNING {DELIVERY_COLUMNS}"
         );
         conn.query_row(
@@ -2652,6 +2970,8 @@ impl FlockStore {
                 next.delivered_at,
                 now_unix_ms(),
                 require_unpaused,
+                expected.room_id,
+                expected.message_id,
             ],
             row_to_delivery,
         )
@@ -2668,6 +2988,9 @@ impl FlockStore {
             "SELECT {DELIVERY_COLUMNS}
              FROM deliveries
              WHERE status IN (?1, ?2, ?3)
+               AND NOT EXISTS (
+                 SELECT 1 FROM meta WHERE key = 'stop_request:' || deliveries.message_id
+               )
              ORDER BY created_at ASC, rowid ASC"
         );
         let mut stmt = conn
