@@ -54,7 +54,7 @@ pub(super) fn valid_workspace(workspace: &str) -> bool {
 }
 
 impl Config {
-    pub(super) fn history_enabled(&self) -> bool {
+    pub(crate) fn history_enabled(&self) -> bool {
         self.all_history_workspaces || !self.history_workspaces.is_empty()
     }
 
@@ -74,20 +74,20 @@ pub fn history_progress(store: &VaultStore) -> HistoryProgress {
     let Ok(Some(cfg)) = Config::load(store.root()) else {
         return HistoryProgress::default();
     };
-    counts(store, &cfg, &cfg.generation())
+    counts(store, &cfg, &cfg.progress_generation(), cfg.dimensions)
 }
 
 pub fn history_progress_with_backend(
     store: &VaultStore,
     backend: &dyn VectorBackend,
 ) -> HistoryProgress {
-    let Ok(Some(cfg)) = Config::read(store.root()) else {
+    let Ok(Some(cfg)) = Config::load(store.root()) else {
         return HistoryProgress::default();
     };
-    counts(store, &cfg, &backend.generation_key())
+    counts(store, &cfg, &backend.generation_key(), backend.dimensions())
 }
 
-pub(super) fn counts(store: &VaultStore, cfg: &Config, generation: &str) -> HistoryProgress {
+pub(super) fn counts(store: &VaultStore, cfg: &Config, generation: &str, dimensions: usize) -> HistoryProgress {
     let mut progress = HistoryProgress {
         enabled: cfg.history_enabled(),
         workspaces_mode: if cfg.all_history_workspaces {
@@ -114,7 +114,7 @@ pub(super) fn counts(store: &VaultStore, cfg: &Config, generation: &str) -> Hist
     else {
         return progress;
     };
-    let known = known(store.root(), &cfg.history_generation(generation)).unwrap_or_default();
+    let known = known_vectors(store.root(), &cfg.history_generation(generation), Some(dimensions)).unwrap_or_default();
     let scan = || -> rusqlite::Result<_> {
         let mut stmt = index.prepare(
             "SELECT id,workspace,digest_text FROM session_digest
@@ -166,6 +166,29 @@ fn digest_key(workspace: &str, id: i64) -> String {
 }
 fn partition(workspace: &str) -> String {
     blake3::hash(workspace.as_bytes()).to_hex().to_string()
+}
+
+pub(super) fn has_current_vectors(
+    cache: &Connection, store: &VaultStore, generation: &str, workspace: &str, dimensions: usize,
+) -> bool {
+    let Some(index) = store.index_path().and_then(|p| flock_sessiongraph::query::open_index(p).ok())
+    else { return false };
+    let probe = || -> rusqlite::Result<bool> {
+        let mut stmt = usable_vectors(cache,
+            "SELECT note_key,etag FROM usable WHERE generation=?2 AND note_key GLOB ?3",
+        )?;
+        let mut rows = stmt.query(params![dimensions, generation, format!("{}:*", partition(workspace))])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if let Some(id) = key.split_once(':').and_then(|(_, id)| id.parse().ok())
+                && current(&index, workspace, id, &row.get::<_, String>(1)?)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    probe().unwrap_or(false)
 }
 fn fingerprint(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
@@ -249,6 +272,7 @@ fn select(
     cache: &Connection,
     cfg: &Config,
     generation: &str,
+    dimensions: usize,
     passage_prefix: &str,
     sensitive: fn(&str) -> bool,
 ) -> rusqlite::Result<Batch> {
@@ -284,7 +308,7 @@ fn select(
         json!(cfg.history_workspaces).to_string()
     ])?;
     let mut known =
-        cache.prepare("SELECT 1 FROM vector WHERE generation=?1 AND note_key=?2 AND etag=?3")?;
+        usable_vectors(cache, "SELECT 1 FROM usable WHERE generation=?2 AND note_key=?3 AND etag=?4")?;
     let mut batch = Batch::default();
     for _ in 0..256 {
         let Some(r) = rows.next()? else {
@@ -300,7 +324,7 @@ fn select(
         }
         let key = digest_key(&workspace, id);
         let tag = fingerprint(&raw);
-        if known.exists(params![generation, key, tag])? || raw.trim().is_empty() || sensitive(&raw)
+        if known.exists(params![dimensions, generation, key, tag])? || raw.trim().is_empty() || sensitive(&raw)
         {
             continue;
         }
@@ -328,6 +352,7 @@ pub(super) async fn backfill(
 ) -> Result<Value, String> {
     let cfg = engine.cfg.clone();
     let passage_prefix = engine.passage_prefix();
+    let dimensions = engine.backend.dimensions();
     if !cfg.history_enabled() {
         return Err(
             "set history_workspaces or all_history_workspaces before embedding historical digests"
@@ -352,6 +377,7 @@ pub(super) async fn backfill(
                 &cache(&root, true)?,
                 &cfg,
                 &generation,
+                dimensions,
                 &passage_prefix,
                 sensitive,
             )
@@ -361,6 +387,7 @@ pub(super) async fn backfill(
     })
     .await
     .map_err(|_| "could not read digest batch")??;
+    engine.check_generation(&root, Some(&generation))?;
     let vectors = if batch.items.is_empty() {
         vec![]
     } else {
@@ -419,43 +446,45 @@ impl QueryVector {
         index: &Connection,
         workspace: &str,
     ) -> Option<Vec<(i64, f64)>> {
+        let cfg = self.config.as_ref()?;
         if !valid_workspace(workspace)
-            || (!self.all_history_workspaces && !self.workspaces.iter().any(|w| w == workspace))
+            || (!cfg.all_history_workspaces && !cfg.history_workspaces.iter().any(|w| w == workspace))
+            || !self.settings_current()
         {
             return None;
         }
         let db = cache(&self.root, false).ok()?;
-        let mut stmt = db.prepare(
-            "SELECT note_key,etag,blob,norm FROM vector WHERE generation=?1 AND note_key GLOB ?2",
+        let mut stmt = usable_vectors(&db,
+            "SELECT note_key,etag,blob,norm FROM usable WHERE generation=?2 AND note_key GLOB ?3",
         ).ok()?;
         let mut rows = stmt
             .query(params![
-                self.history_generation,
+                self.values.len(), self.history_generation,
                 format!("{}:*", partition(workspace))
             ])
             .ok()?;
         let mut hits = Vec::new();
-        let mut present = false;
+        let mut current_below_threshold = false;
         while let Some(row) = rows.next().ok()? {
-            present = true;
             let blob: Vec<u8> = row.get(2).ok()?;
-            if blob.len() != self.values.len() {
+            let Some(score) = self.cached_similarity(&blob, row.get(3).ok()?) else {
+                continue;
+            };
+            // Verify ranked hits in score order below. For non-hits we only
+            // need one current digest to distinguish no matches from no cache.
+            if score < self.minimum_cosine && current_below_threshold {
                 continue;
             }
-            let score = cosine_similarity_quantized(&self.values, &blob, row.get(3).ok()?);
-            if score.is_finite() && score >= self.minimum_cosine {
-                let id = row
-                    .get::<_, String>(0)
-                    .ok()?
-                    .split_once(':')?
-                    .1
-                    .parse::<i64>()
-                    .ok()?;
-                hits.push((id, score, row.get::<_, String>(1).ok()?));
+            let key: String = row.get(0).ok()?;
+            let Some(id) = key.split_once(':').and_then(|(_, id)| id.parse::<i64>().ok()) else {
+                continue;
+            };
+            let tag = row.get::<_, String>(1).ok()?;
+            if score >= self.minimum_cosine {
+                hits.push((id, score, tag));
+            } else {
+                current_below_threshold = current(index, workspace, id, &tag).ok()?;
             }
-        }
-        if !present {
-            return None;
         }
         hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut verified = vec![];
@@ -467,7 +496,7 @@ impl QueryVector {
                 break;
             }
         }
-        Some(verified)
+        (current_below_threshold || !verified.is_empty()).then_some(verified)
     }
 }
 
@@ -568,8 +597,13 @@ mod tests {
         assert_eq!(query.history_scores(&db, "/two").unwrap().len(), 10);
         assert_eq!(query.history_scores(&db, "/one").unwrap().len(), 10);
         assert!(query.history_scores(&db, "relative").is_none());
+        let (below_threshold, _) = query_with_backend(root, Some("unrelated"), mock.clone()).await;
+        let below_threshold = below_threshold.unwrap();
+        assert_eq!(below_threshold.history_scores(&db, "/two"), Some(vec![]));
         db.execute("DELETE FROM session_digest WHERE workspace='/two'", [])
             .unwrap();
+        assert!(query.history_scores(&db, "/two").is_none());
+        assert!(below_threshold.history_scores(&db, "/two").is_none());
         db.execute(
             "UPDATE session_digest SET digest_text='changed' WHERE id=1",
             [],
@@ -674,6 +708,8 @@ mod tests {
         let vector = vector.unwrap();
         assert_eq!(vector.history_scores(&db, "/one").unwrap().len(), 1);
         assert!(vector.history_scores(&db, "/two").is_none());
+        configure(&store, false, vec!["/two"]);
+        assert!(vector.history_scores(&db, "/one").is_none());
     }
 
     #[tokio::test]
@@ -684,9 +720,7 @@ mod tests {
         insert(&db, 1, "/one", 2, &long);
         insert(&db, 2, "/two", 1, "safe");
         let mock = Arc::new(Mock::default());
-        let engine = Vectorizer::load(store.root(), Some(mock.clone()))
-            .unwrap()
-            .unwrap();
+        let engine = Vectorizer::load(store.root(), mock.clone()).unwrap();
         let result = backfill(store, engine, |s| s.contains("omit this line"))
             .await
             .unwrap();

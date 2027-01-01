@@ -993,18 +993,36 @@ async fn log_tagged_tool_requests(
     const MAX_LOG_REQ_BYTES: usize = 8 * 1024 * 1024;
     const MAX_LOG_RESP_BYTES: usize = 16 * 1024 * 1024;
 
-    let (parts, body) = req.into_parts();
-    let query_str = parts.uri.query().unwrap_or("").to_string();
-    let req_bytes = to_bytes(body, MAX_LOG_REQ_BYTES).await.unwrap_or_default();
-    let args_summary = if !req_bytes.is_empty() {
-        String::from_utf8_lossy(&req_bytes).to_string()
-    } else if !query_str.is_empty() {
-        format!("?{query_str}")
+    // Match the MCP Memory policy: keep the audit event, but never persist
+    // credentials, note text, search queries or generated previews in logs.
+    let path = req.uri().path();
+    let private = tool_name == "flock_memory"
+        || path.starts_with("/api/v1/memory/")
+        || path.starts_with("/api/v1/sessiongraph/vault")
+        || matches!(
+            path,
+            "/api/v1/sessiongraph/context"
+                | "/api/v1/sessiongraph/conflicts"
+                | "/api/v1/sessiongraph/learning"
+        );
+    let (args_summary, rebuilt) = if private {
+        (String::new(), req)
     } else {
-        String::new()
+        let (parts, body) = req.into_parts();
+        let query_str = parts.uri.query().unwrap_or("").to_string();
+        let req_bytes = to_bytes(body, MAX_LOG_REQ_BYTES).await.unwrap_or_default();
+        let args_summary = if !req_bytes.is_empty() {
+            String::from_utf8_lossy(&req_bytes).to_string()
+        } else if !query_str.is_empty() {
+            format!("?{query_str}")
+        } else {
+            String::new()
+        };
+        (
+            args_summary,
+            Request::from_parts(parts, Body::from(req_bytes)),
+        )
     };
-
-    let rebuilt = Request::from_parts(parts, Body::from(req_bytes));
     let resp = next.run(rebuilt).await;
     let status = resp.status();
     let ok = status.is_success();
@@ -1015,7 +1033,9 @@ async fn log_tagged_tool_requests(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok());
 
-    let (resp_out, resp_rebuilt) = if content_len.is_some_and(|n| n > MAX_LOG_RESP_BYTES) {
+    let (resp_out, resp_rebuilt) = if private {
+        (String::new(), resp)
+    } else if content_len.is_some_and(|n| n > MAX_LOG_RESP_BYTES) {
         ("[response > 16 MiB omitted]".to_string(), resp)
     } else {
         let (resp_parts, resp_body) = resp.into_parts();

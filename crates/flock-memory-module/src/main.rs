@@ -7,7 +7,7 @@ use flock_memory_module::embed::{
 use flock_memory_module::refiner::{
     FlockAgentConfig, LocalModelConfig, MemoryRefiner, RefinerConfigUpdate, RefinerMode,
 };
-use flock_memory_module::semantic::{self, VectorBackend};
+use flock_memory_module::semantic;
 use flock_memory_module::MODULE_VERSION;
 use flock_memory_module::server::{ServeConfig, serve};
 use flock_memory_module::vault::conflicts::{Action as ReviewAction, ReviewRequest};
@@ -128,6 +128,9 @@ enum Commands {
     },
     /// View or update embedding configuration.
     EmbedConfig {
+        /// Pause or resume inference while retaining settings and cached vectors.
+        #[arg(long)]
+        enabled: Option<bool>,
         #[arg(long)]
         provider: Option<String>,
         #[arg(long)]
@@ -142,10 +145,19 @@ enum Commands {
         local_dir: Option<PathBuf>,
         #[arg(long)]
         minimum_cosine: Option<f64>,
+        /// Use symmetric Chinese/English E5 vectors. Switching requires a backfill.
+        #[arg(long)]
+        bilingual_calibration: Option<bool>,
         #[arg(long)]
         context_minimum_cosine: Option<f64>,
-        #[arg(long)]
+        /// Disable semantic startup injection without affecting search.
+        #[arg(long, conflicts_with = "context_minimum_cosine")]
+        disable_context: bool,
+        #[arg(long, conflicts_with_all = ["history_workspaces","disable_history"])]
         all_history_workspaces: bool,
+        /// Stop using historical digests for embedding and retrieval.
+        #[arg(long, conflicts_with = "history_workspaces")]
+        disable_history: bool,
         #[arg(long = "history-workspace")]
         history_workspaces: Vec<String>,
         #[arg(long)]
@@ -356,55 +368,18 @@ fn inference_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| e.to_string())
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct CliEmbeddingStatus {
     config: embed::EmbeddingConfig,
-    has_api_key: bool,
-    api_key_hint: Option<String>,
-    degraded: bool,
-    degraded_reason: Option<String>,
-    download: embed::DownloadProgress,
-    vault: semantic::VaultProgress,
-    history: semantic::HistoryProgress,
+    #[serde(flatten)]
+    status: semantic::RuntimeStatus,
 }
 
-fn embedding_status(home: &std::path::Path, memory_dir: &std::path::Path) -> Result<CliEmbeddingStatus, String> {
-    let config = embed::load_config(memory_dir).map_err(|e| e.to_string())?;
-    let (has_api_key, api_key_hint) = if config.provider == EmbeddingProviderKind::Http {
-        embed::http::credential_status(home, &config).map_err(|e| e.to_string())?
-    } else {
-        (false, None)
-    };
-    let runtime = inference_runtime()?;
-    let backend = runtime.block_on(semantic::EmbedProviderBackend::load(home, &config));
-    let (degraded, degraded_reason, vault, history) = match backend {
-        Ok(backend) => {
-            let progress = semantic::embedding_progress_with_backend(
-                &VaultStore::new(memory_dir),
-                backend.as_ref(),
-            );
-            (
-                backend.degraded_reason().is_some(),
-                backend.degraded_reason().map(str::to_owned),
-                progress.vault,
-                progress.history,
-            )
-        }
-        Err(error) => {
-            let progress = semantic::embedding_progress(&VaultStore::new(memory_dir));
-            (true, Some(error), progress.vault, progress.history)
-        }
-    };
-    Ok(CliEmbeddingStatus {
-        config,
-        has_api_key,
-        api_key_hint,
-        degraded,
-        degraded_reason,
-        download: ModelManager::new(home).progress(),
-        vault,
-        history,
-    })
+fn embedding_status(home: &std::path::Path, store: &VaultStore) -> Result<CliEmbeddingStatus, String> {
+    let (config, status) = inference_runtime()?.block_on(semantic::runtime_status(
+        home, store.clone(), &ModelManager::new(home), &Default::default()
+    ))?;
+    Ok(CliEmbeddingStatus {config, status})
 }
 
 fn parse_embedding_provider(value: &str) -> Result<EmbeddingProviderKind, String> {
@@ -414,20 +389,6 @@ fn parse_embedding_provider(value: &str) -> Result<EmbeddingProviderKind, String
         "http" => Ok(EmbeddingProviderKind::Http),
         _ => Err("provider must be hash, onnx or http".into()),
     }
-}
-
-fn cli_refiner(memory_dir: &std::path::Path) -> MemoryRefiner {
-    let refiner = MemoryRefiner::new(memory_dir.to_owned(), memory_dir.to_owned());
-    let Some(raw) = std::env::var_os("FLOCK_ADDR") else {
-        return refiner;
-    };
-    let raw = raw.to_string_lossy();
-    let base = if raw.contains("://") {
-        raw.into_owned()
-    } else {
-        format!("http://{raw}")
-    };
-    refiner.clone().with_flockd_url(&base).unwrap_or(refiner)
 }
 
 fn parse_refiner_mode(value: &str) -> Result<RefinerMode, String> {
@@ -457,15 +418,13 @@ fn set_refiner_feature(
 fn run(cli: Cli) -> Result<(), String> {
     let home = resolve_home(&cli);
     let memory_dir = resolve_memory_dir(&cli, &home);
-    let sessiongraph_db = cli.sessiongraph_db;
-    // Only the home Vault has an implicit association with the home index.
+    // Never associate a custom Vault with another Vault's history by default.
+    let default_vault = memory_dir == home.join("memory");
+    let explicit_index = cli.sessiongraph_db.is_some();
+    let sessiongraph_db = cli.sessiongraph_db.or_else(|| default_vault.then(|| home.join("sessiongraph.db")));
     let review_store = || {
-        let default_vault = memory_dir == home.join("memory");
-        let db = sessiongraph_db
-            .clone()
-            .or_else(|| default_vault.then(|| home.join("sessiongraph.db")))
-            .filter(|path| path.is_file());
-        let skipped = db.is_none() && (!default_vault || sessiongraph_db.is_some());
+        let db = sessiongraph_db.clone().filter(|path| path.is_file());
+        let skipped = db.is_none() && (!default_vault || explicit_index);
         (
             VaultStore::with_root_and_index(memory_dir.clone(), db),
             skipped,
@@ -503,27 +462,29 @@ fn run(cli: Cli) -> Result<(), String> {
             let (store, _) = review_store();
             print_json(
                 &inference_runtime()?
-                    .block_on(flock_memory_module::semantic::backfill(store, history))?,
+                    .block_on(semantic::backfill_in(&home, store, history))?,
             )
         }
         Commands::EmbedStatus { json } => {
-            let status = embedding_status(&home, &memory_dir)?;
+            let status = embedding_status(&home, &review_store().0)?;
             if json {
                 print_json(&status)?;
             } else {
+                let config = status.config;
+                let status = status.status;
                 println!(
                     "provider={:?} model={} dimensions={} ready={} degraded={}",
-                    status.config.provider,
-                    status.config.model,
-                    status.config.dimensions,
-                    !status.degraded,
+                    config.provider,
+                    config.model,
+                    config.dimensions,
+                    status.ready,
                     status.degraded
                 );
                 println!(
                     "api_key={} vault={}/{} history={}/{}",
                     if status.has_api_key { "configured" } else { "missing" },
-                    status.vault.embedded,
-                    status.vault.total,
+                    status.vault.progress.embedded,
+                    status.vault.progress.total,
                     status.history.embedded,
                     status.history.total
                 );
@@ -582,6 +543,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::EmbedConfig {
+            enabled,
             provider,
             model,
             dimensions,
@@ -589,7 +551,10 @@ fn run(cli: Cli) -> Result<(), String> {
             mirror_url,
             local_dir,
             minimum_cosine,
+            bilingual_calibration,
             context_minimum_cosine,
+            disable_context,
+            disable_history,
             all_history_workspaces,
             history_workspaces,
             background,
@@ -597,7 +562,6 @@ fn run(cli: Cli) -> Result<(), String> {
             api_key_env,
             json,
         } => {
-            let current = embed::load_config(&memory_dir).map_err(|e| e.to_string())?;
             let api_key = match api_key_env {
                 Some(name) => Some(
                     std::env::var(&name)
@@ -606,6 +570,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 None => None,
             };
             let update = EmbeddingConfigUpdate {
+                enabled,
                 provider: provider
                     .as_deref()
                     .map(parse_embedding_provider)
@@ -616,25 +581,28 @@ fn run(cli: Cli) -> Result<(), String> {
                 mirror_url,
                 local_model_dir: local_dir,
                 minimum_cosine,
-                context_minimum_cosine,
+                bilingual_calibration,
+                context_minimum_cosine: if disable_context { Some(None) } else { context_minimum_cosine.map(Some) },
                 all_history_workspaces: all_history_workspaces.then_some(true),
-                history_workspaces: (!history_workspaces.is_empty()).then_some(history_workspaces),
+                history_workspaces: (disable_history || !history_workspaces.is_empty()).then_some(history_workspaces),
                 background,
                 api_key,
                 clear_api_key,
                 ..Default::default()
             };
-            let next = current
-                .updated(&update, &ModelCatalog::default())
-                .map_err(|e| e.to_string())?;
-            embed::http::update_credentials(&home, &next, &update)
-                .map_err(|e| e.to_string())?;
-            embed::save_config(&memory_dir, &next).map_err(|e| e.to_string())?;
-            let status = embedding_status(&home, &memory_dir)?;
+            let changed = update != EmbeddingConfigUpdate::default();
+            if changed {
+                embed::apply_update(&home, &memory_dir, &update).map_err(|e| e.to_string())?;
+            }
+            let status = embedding_status(&home, &review_store().0)?;
             if json {
                 print_json(&status)
             } else {
-                println!("Embedding configuration saved for {:?}/{}", next.provider, next.model);
+                if !status.status.configured {
+                    println!("Embeddings are not configured");
+                } else {
+                    println!("{}: {:?}/{}", if changed { "Saved" } else { "Configured" }, status.config.provider, status.config.model);
+                }
                 Ok(())
             }
         }
@@ -647,7 +615,7 @@ fn run(cli: Cli) -> Result<(), String> {
             peer_id,
             json,
         } => {
-            let refiner = cli_refiner(&memory_dir);
+            let refiner = MemoryRefiner::for_runtime(&home, &memory_dir);
             let runtime = inference_runtime()?;
             let current = runtime
                 .block_on(refiner.load_config())
@@ -677,7 +645,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         local_model: LocalModelConfig {
                             endpoint: endpoint.unwrap_or(current.local_model.endpoint),
                             model: model.unwrap_or(current.local_model.model),
-                            timeout_secs: 30,
+                            timeout_secs: current.local_model.timeout_secs,
                         },
                         flock_agent: FlockAgentConfig {
                             peer_id: peer_id.unwrap_or(current.flock_agent.peer_id),
@@ -704,7 +672,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::RefinerTest { json } => {
-            let result = inference_runtime()?.block_on(cli_refiner(&memory_dir).test_connection());
+            let result = inference_runtime()?.block_on(MemoryRefiner::for_runtime(&home, &memory_dir).test_connection());
             if json {
                 print_json(&result)
             } else {
@@ -720,23 +688,13 @@ fn run(cli: Cli) -> Result<(), String> {
             limit,
         } => {
             let (store, _) = review_store();
-            let semantic = inference_runtime()?.block_on(flock_memory_module::semantic::query(
-                store.root(),
-                Some(&query),
-            ));
+            let q = ContextQuery { workspace, agent, limit, query: Some(query), max_tokens: None };
+            let (semantic, retrieval) = inference_runtime()?
+                .block_on(store.search_vector(&home, &q, history))
+                .map_err(|e| e.to_string())?;
             print_json(
                 &store
-                    .search_ranked(
-                        &ContextQuery {
-                            workspace,
-                            agent,
-                            limit,
-                            query: Some(query),
-                            max_tokens: None,
-                        },
-                        semantic.as_ref(),
-                        history,
-                    )
+                    .search_cli(&q, semantic.as_ref(), &retrieval, history)
                     .map_err(|e| e.to_string())?,
             )
         }
@@ -797,8 +755,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 (None, None) if if_match.is_none() => (Action::Preview, None),
                 _ => return Err("use --if-match with exactly one review action".into()),
             };
-            let db = sessiongraph_db.unwrap_or_else(|| home.join("sessiongraph.db"));
-            let store = VaultStore::with_root_and_index(memory_dir, Some(db));
+            let store = VaultStore::with_root_and_index(memory_dir, sessiongraph_db);
             let req = LearningRequest {
                 source_workspace,
                 workspace,
@@ -1014,26 +971,15 @@ fn run(cli: Cli) -> Result<(), String> {
             json,
         } => {
             let store = cli_store(memory_dir, None);
+            let q = ContextQuery { workspace, agent, query, limit, max_tokens };
             let semantic = if adaptive {
-                inference_runtime()?.block_on(flock_memory_module::semantic::context_query(
-                    store.root(),
-                    query.as_deref(),
-                ))
+                inference_runtime()?.block_on(store.context_vector(&home, &q))
+                    .map_err(|e| e.to_string())?
             } else {
                 None
             };
             let ctx = store
-                .context_ranked(
-                    &ContextQuery {
-                        workspace,
-                        agent,
-                        query,
-                        limit,
-                        max_tokens,
-                    },
-                    adaptive,
-                    semantic.as_ref(),
-                )
+                .context_ranked(&q, adaptive, semantic.as_ref())
                 .map_err(|e| e.to_string())?;
             if json {
                 print_json(&ctx)?;
@@ -1050,13 +996,12 @@ fn run(cli: Cli) -> Result<(), String> {
                         .to_owned(),
                 );
             }
-            let db_path = sessiongraph_db.unwrap_or_else(|| home.join("sessiongraph.db"));
             let cfg = ServeConfig {
                 port,
                 token,
                 flock_home: home,
                 memory_dir,
-                sessiongraph_db: db_path,
+                sessiongraph_db,
             };
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

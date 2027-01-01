@@ -1,251 +1,96 @@
 //! Optional embedding inference. An index entry is usable only for a current, visible note.
 mod history;
+mod jobs;
+mod status;
+pub use status::{RuntimeStatus, runtime_status};
+pub use jobs::BackfillJobs;
+pub(crate) use jobs::worker;
 use crate::{
     embed::{self, EmbedPurpose, EmbedProvider, EmbeddingConfig, ModelCatalog},
-    vault::{VaultNote, VaultStore},
+    vault::{ContextQuery, VaultNote, VaultStore},
 };
 use flock_sessiongraph::embed::{cosine_similarity_quantized, quantize_i8};
 use flock_sessiongraph::vault::{check_vault_path, scan_for_secrets};
 pub use history::{
     HistoryProgress, HistoryWorkspacesMode, history_progress, history_progress_with_backend,
 };
-use reqwest::{Client, Url};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
+#[cfg(test)]
+use std::fs;
+#[cfg(test)]
 const CONFIG: &str = "embedding.json";
 const CACHE: &str = ".embedding-v1.sqlite3";
 const BATCH: usize = 16;
-const DEFAULT_MINIMUM_COSINE: f64 = 0.5;
-const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+// A single on-disk contract for the CLI, background worker and HTTP server.
+type Config = EmbeddingConfig;
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    endpoint: Option<String>,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    revision: String,
-    #[serde(default)]
-    dimensions: usize,
-    #[serde(default)]
-    minimum_cosine: Option<f64>,
-    #[serde(default)]
-    history_workspaces: Vec<String>,
-    #[serde(default)]
-    all_history_workspaces: bool,
-    #[serde(default)]
-    background: bool,
-    #[serde(default)]
-    context_minimum_cosine: Option<f64>,
-    #[serde(default)]
-    query_prefix: Option<String>,
-    #[serde(default)]
-    passage_prefix: Option<String>,
-    #[serde(default)]
-    mirror_url: Option<String>,
-    #[serde(default)]
-    local_model_dir: Option<PathBuf>,
-}
-impl Config {
+impl EmbeddingConfig {
+    fn load(root: &Path) -> Result<Option<Self>, String> {
+        embed::load_optional_config(root).map_err(|e| e.to_string())
+    }
+
     fn resolved_query_prefix(&self) -> String {
-        self.query_prefix
-            .clone()
-            .unwrap_or_else(|| catalog_prefix(&self.model, true))
+        self.query_prefix.clone().unwrap_or_else(|| catalog_prefix(&self.model, true))
     }
 
     fn resolved_passage_prefix(&self) -> String {
-        self.passage_prefix
-            .clone()
-            .unwrap_or_else(|| catalog_prefix(&self.model, false))
+        self.passage_prefix.clone().unwrap_or_else(|| catalog_prefix(&self.model, self.bilingual_calibration))
     }
 
-    fn load(root: &Path) -> Result<Option<Self>, String> {
-        let Some(config) = Self::read(root)? else {
-            return Ok(None);
-        };
-        if config.provider.as_deref().unwrap_or("http") == "http" {
-            config.url()?;
-        }
-        if config.model.trim().is_empty()
-            || config.revision.trim().is_empty()
-            || config.minimum_cosine.is_none()
-            || !(1..=4096).contains(&config.dimensions)
-        {
-            return Err("invalid embedding model, dimensions or minimum_cosine".into());
-        }
-        Ok(Some(config))
+    fn onnx_generation(&self, fingerprint: &str) -> String {
+        blake3::hash(format!("{}:{fingerprint}", self.generation()).as_bytes()).to_hex().to_string()
     }
 
-    fn read(root: &Path) -> Result<Option<Self>, String> {
-        let path = root.join(CONFIG);
-        check_vault_path(root, &path).map_err(|e| e.to_string())?;
-        let meta = match fs::metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        };
-        if !meta.is_file() || meta.len() > 16384 {
-            return Err("invalid embedding.json file".into());
+    fn catalog_generation(&self) -> Option<String> {
+        if self.provider != embed::EmbeddingProviderKind::Onnx {
+            return None;
         }
-        let mut config: Self = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|_| "invalid embedding.json fields")?;
-        if config.all_history_workspaces {
-            config.history_workspaces.clear();
-        } else {
-            config.history_workspaces.sort();
-            config.history_workspaces.dedup();
-            if !config
-                .history_workspaces
-                .iter()
-                .all(|w| history::valid_workspace(w))
-            {
-                return Err("history_workspaces requires exact absolute paths".into());
-            }
+        let catalog = ModelCatalog::default();
+        let spec = catalog.resolve(&self.model).ok()?;
+        if self.dimensions != spec.dimensions {
+            return None;
         }
-        let minimum = config.minimum_cosine.unwrap_or(DEFAULT_MINIMUM_COSINE);
-        if !(0.0..1.0).contains(&minimum)
-            || config
-                .context_minimum_cosine
-                .is_some_and(|x| x < minimum || x >= 1.0)
-            || config.query_prefix.as_ref().is_some_and(|p| p.len() > 128)
-            || config.passage_prefix.as_ref().is_some_and(|p| p.len() > 128)
-        {
-            return Err("invalid embedding prefixes or minimum_cosine".into());
-        }
-        Ok(Some(config))
+        Some(self.onnx_generation(&embed::onnx::catalog_fingerprint(spec)?))
     }
-    fn url(&self) -> Result<Url, String> {
-        let endpoint = self.endpoint.as_deref().ok_or("missing embedding endpoint")?;
-        let url = Url::parse(endpoint).map_err(|_| "invalid embedding endpoint URL")?;
-        // URL parsing normalizes dot segments and discards empty userinfo.
-        let authority = self
-            .endpoint
-            .as_deref()
-            .unwrap_or_default()
-            .split_once("://")
-            .and_then(|(_, rest)| rest.strip_suffix("/v1/embeddings"));
-        if self.provider.as_deref().is_some_and(|p| p != "http")
-            || authority.is_none_or(|a| {
-                a.is_empty() || a.contains(['@', '/', '\\']) || a.contains(char::is_whitespace)
-            })
-            || !(url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.path() != "/v1/embeddings"
-        {
-            return Err("expected HTTPS or loopback HTTP at /v1/embeddings".into());
-        }
-        Ok(url)
+
+    fn progress_generation(&self) -> String {
+        self.catalog_generation().unwrap_or_else(|| self.generation())
     }
+
+    fn hash_generation(dimensions: usize) -> String {
+        Self { dimensions, ..Default::default() }.generation()
+    }
+
     fn generation(&self) -> String {
-        blake3::hash(
-            json!([
-                1,
-                self.endpoint,
-                self.model,
-                self.revision,
-                self.dimensions,
-                self.resolved_query_prefix(),
-                self.resolved_passage_prefix(),
-                self.mirror_url,
-                self.local_model_dir
-            ])
-            .to_string()
-            .as_bytes(),
-        )
-        .to_hex()
-        .to_string()
-    }
-    async fn embed(&self, inputs: Vec<String>, timeout: Duration) -> Result<Vec<Vec<f32>>, String> {
-        let url = self.url()?;
-        if !is_loopback(&url) && inputs.iter().any(|input| scan_for_secrets(input)) {
-            return Err("embedding input filtered".into());
-        }
-        let len = inputs.len();
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .connect_timeout(Duration::from_millis(250))
-            .build()
-            .map_err(|_| "could not build embedding client")?;
-        let mut response = client
-            .post(url)
-            .json(&json!({"model":self.model,"input":inputs,"encoding_format":"float"}))
-            .send()
-            .await
-            .map_err(|_| "embedding service unavailable")?
-            .error_for_status()
-            .map_err(|_| "embedding request failed")?;
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_RESPONSE as u64)
-        {
-            return Err("embedding response too large".into());
-        }
-        let mut raw = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "incomplete embedding response")?
-        {
-            if raw.len() + chunk.len() > MAX_RESPONSE {
-                return Err("embedding response too large".into());
-            }
-            raw.extend_from_slice(&chunk);
-        }
-        let response: EmbeddingResponse =
-            serde_json::from_slice(&raw).map_err(|_| "invalid embedding response")?;
-        if response.data.len() != len || response.model != self.model {
-            return Err("embedding response model or count mismatch".into());
-        }
-        let mut vectors = vec![None; len];
-        for item in response.data {
-            if item.index >= len
-                || vectors[item.index].is_some()
-                || !valid_embedding(&item.embedding, self.dimensions)
-            {
-                return Err("invalid embedding dimensions, index or values".into());
-            }
-            vectors[item.index] = Some(item.embedding);
-        }
-        Ok(vectors.into_iter().flatten().collect())
+        // Preserve the pre-ONNX HTTP cache contract, including the resolved prefixes.
+        let key = match self.provider {
+            embed::EmbeddingProviderKind::Http => json!([
+                1, self.endpoint, self.model, self.revision, self.dimensions,
+                self.resolved_query_prefix(), self.resolved_passage_prefix()
+            ]),
+            embed::EmbeddingProviderKind::Hash => json!(["hash-v2", self.dimensions]),
+            embed::EmbeddingProviderKind::Onnx => json!([
+                if self.bilingual_calibration { "onnx-e5-zh-en-v1" } else { "onnx-v1" }, self.model, self.revision, self.dimensions,
+                self.resolved_query_prefix(), self.resolved_passage_prefix()
+            ]),
+        };
+        blake3::hash(key.to_string().as_bytes()).to_hex().to_string()
     }
 }
+
 fn valid_embedding(vector: &[f32], dimensions: usize) -> bool {
     vector.len() == dimensions
         && vector.iter().all(|x| x.is_finite())
         && vector.iter().any(|x| x.abs() > 1e-12)
-}
-
-fn is_loopback(url: &Url) -> bool {
-    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-}
-
-#[derive(Deserialize)]
-struct EmbeddingResponse {
-    model: String,
-    data: Vec<Embedding>,
-}
-#[derive(Deserialize)]
-struct Embedding {
-    index: usize,
-    embedding: Vec<f32>,
 }
 
 const INTERACTIVE_TIMEOUT: Duration = Duration::from_millis(600);
@@ -264,6 +109,7 @@ pub trait VectorBackend: Send + Sync {
     fn embed_query(&self, inputs: Vec<String>, timeout: Duration) -> EmbeddingFuture<'_> {
         self.embed(inputs, timeout)
     }
+    fn configuration(&self) -> Option<&EmbeddingConfig> { None }
     fn applies_prefixes(&self) -> bool {
         false
     }
@@ -272,33 +118,8 @@ pub trait VectorBackend: Send + Sync {
     }
 }
 
-pub struct HttpConfigBackend(Config);
-
-impl HttpConfigBackend {
-    pub fn load(root: &Path) -> Result<Option<Self>, String> {
-        Config::load(root).map(|cfg| cfg.map(Self))
-    }
-}
-
-impl VectorBackend for HttpConfigBackend {
-    fn provider_name(&self) -> &str {
-        "http"
-    }
-    fn model_id(&self) -> &str {
-        &self.0.model
-    }
-    fn dimensions(&self) -> usize {
-        self.0.dimensions
-    }
-    fn generation_key(&self) -> String {
-        self.0.generation()
-    }
-    fn embed(&self, inputs: Vec<String>, timeout: Duration) -> EmbeddingFuture<'_> {
-        Box::pin(self.0.embed(inputs, timeout))
-    }
-}
-
 pub struct EmbedProviderBackend {
+    config: EmbeddingConfig,
     provider: EmbedProvider,
     provider_name: String,
     model_id: String,
@@ -315,44 +136,24 @@ impl EmbedProviderBackend {
         let resolved = embed::resolve_provider(flock_home, config)
             .await
             .map_err(|err| err.to_string())?;
-        let provider_name = match config.provider {
-            embed::EmbeddingProviderKind::Hash => "hash",
-            embed::EmbeddingProviderKind::Onnx => "onnx",
-            embed::EmbeddingProviderKind::Http => "http",
+        let provider = resolved.provider;
+        // A degraded model and the requested model occupy different vector spaces,
+        // even when both output the same number of dimensions.
+        let (provider_name, generation) = match &provider {
+            EmbedProvider::Hash(_) => ("hash", Config::hash_generation(provider.dim())),
+            EmbedProvider::Http(_) => ("http", config.generation()),
+            EmbedProvider::Onnx(model) => ("onnx", config.onnx_generation(model.fingerprint())),
         };
         Ok(Arc::new(Self {
-            provider: resolved.provider,
+            config: config.clone(),
+            model_id: provider.model_id().to_owned(),
+            dimensions: provider.dim(),
+            provider,
             provider_name: provider_name.into(),
-            model_id: config.model.clone(),
-            dimensions: config.dimensions,
-            generation: backend_generation(config),
+            generation,
             degraded_reason: resolved.degraded_reason,
         }))
     }
-}
-
-fn backend_generation(config: &EmbeddingConfig) -> String {
-    blake3::hash(
-        json!([
-            1,
-            config.endpoint,
-            config.model,
-            config.revision,
-            config.dimensions,
-            config
-                .query_prefix
-                .clone()
-                .unwrap_or_else(|| catalog_prefix(&config.model, true)),
-            config
-                .passage_prefix
-                .clone()
-                .unwrap_or_else(|| catalog_prefix(&config.model, false))
-        ])
-        .to_string()
-        .as_bytes(),
-    )
-    .to_hex()
-    .to_string()
 }
 
 fn catalog_prefix(model: &str, query: bool) -> String {
@@ -360,6 +161,7 @@ fn catalog_prefix(model: &str, query: bool) -> String {
 }
 
 impl VectorBackend for EmbedProviderBackend {
+    fn configuration(&self) -> Option<&EmbeddingConfig> { Some(&self.config) }
     fn provider_name(&self) -> &str { &self.provider_name }
     fn model_id(&self) -> &str { &self.model_id }
     fn dimensions(&self) -> usize { self.dimensions }
@@ -390,7 +192,7 @@ pub async fn runtime_backend(
     flock_home: &Path,
     memory_dir: &Path,
 ) -> Result<Arc<EmbedProviderBackend>, String> {
-    let config = embed::load_config(memory_dir).map_err(|err| err.to_string())?;
+    let config = Config::load(memory_dir)?.filter(|cfg| cfg.enabled).ok_or("Embeddings are disabled or unconfigured")?;
     EmbedProviderBackend::load(flock_home, &config).await
 }
 
@@ -398,7 +200,7 @@ struct Vectorizer {
     cfg: Config,
     backend: Arc<dyn VectorBackend>,
     generation: String,
-    managed: bool,
+    present: bool,
 }
 
 impl Vectorizer {
@@ -420,41 +222,28 @@ impl Vectorizer {
 }
 
 impl Vectorizer {
-    fn http(cfg: Config) -> Self {
-        let generation = cfg.generation();
-        Self {
-            backend: Arc::new(HttpConfigBackend(cfg.clone())),
-            cfg,
-            generation,
-            managed: true,
+    fn load(root: &Path, backend: Arc<dyn VectorBackend>) -> Result<Self, String> {
+        let config = Config::load(root)?;
+        let present = config.is_some();
+        let cfg = config.unwrap_or_default();
+        if backend.configuration().is_some_and(|snapshot| !present || snapshot != &cfg) {
+            return Err("embedding configuration changed before inference".into());
         }
-    }
-
-    fn load(root: &Path, backend: Option<Arc<dyn VectorBackend>>) -> Result<Option<Self>, String> {
-        let Some(backend) = backend else {
-            return Config::load(root).map(|cfg| cfg.map(Self::http));
-        };
-        let cfg = Config::read(root)?.unwrap_or_default();
+        if !cfg.enabled {
+            return Err("Embeddings are disabled".into());
+        }
         let generation = backend.generation_key();
         if generation.is_empty() || !(1..=4096).contains(&backend.dimensions()) {
             return Err("invalid embedding backend".into());
         }
-        Ok(Some(Self {
-            cfg,
-            backend,
-            generation,
-            managed: false,
-        }))
+        Ok(Self { cfg, backend, generation, present })
     }
 
     fn check_generation(&self, root: &Path, history: Option<&str>) -> Result<(), String> {
-        let current = if self.managed {
-            Config::load(root)?.ok_or("embedding configuration removed during inference")?
-        } else {
-            Config::read(root)?.unwrap_or_default()
-        };
-        if current.generation() != self.cfg.generation()
-            || history.is_some_and(|key| current.history_generation(&self.generation) != key)
+        let current = Config::load(root)?;
+        if current.is_some() != self.present
+            || current.unwrap_or_default() != self.cfg
+            || history.is_some_and(|key| self.cfg.history_generation(&self.generation) != key)
         {
             return Err("embedding configuration changed during inference".into());
         }
@@ -568,15 +357,38 @@ fn cache_exists(root: &Path) -> Result<bool, String> {
     path.try_exists().map_err(|e| e.to_string())
 }
 
+// Keep eligibility identical for progress, backfill and inference. SQLite
+// can read the blob length without copying the vector into the application.
+// Parameter 1 is the expected i8 dimension. Only raw cache cleanup omits it.
+pub(crate) fn usable_vectors<'db>(
+    db: &'db Connection,
+    select: &'static str,
+) -> rusqlite::Result<rusqlite::Statement<'db>> {
+    // Each signed byte has magnitude <= 127. Bound the squared norm
+    // using the dimension so an infinite or oversized norm is never usable.
+    db.prepare(&format!(
+        "WITH usable AS (SELECT * FROM vector WHERE ?1 IS NULL OR
+            (typeof(blob)='blob' AND length(blob)=?1 AND norm>1e-12
+             AND norm*norm <= 127*127*?1 + 1e-6))
+         {select}"
+    ))
+}
+
+#[cfg(test)]
 fn known(root: &Path, generation: &str) -> Result<HashMap<String, String>, String> {
+    known_vectors(root, generation, None)
+}
+
+fn known_vectors(
+    root: &Path, generation: &str, dimensions: Option<usize>,
+) -> Result<HashMap<String, String>, String> {
     if !cache_exists(root)? {
         return Ok(HashMap::new());
     }
     let db = cache(root, false)?;
-    let mut s = db
-        .prepare("SELECT note_key,etag FROM vector WHERE generation=?1")
+    let mut s = usable_vectors(&db, "SELECT note_key,etag FROM usable WHERE generation=?2")
         .map_err(|e| e.to_string())?;
-    s.query_map([generation], |r| Ok((r.get(0)?, r.get(1)?)))
+    s.query_map(params![dimensions, generation], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| e.to_string())
@@ -621,10 +433,15 @@ async fn sync_note(
     // Bound the entire hook, including contention for a Vault snapshot. A backend
     // failure or panic is isolated from the already successful Markdown write.
     let mut task = tokio::spawn(async move {
+        let backend = match backend {
+            Some(backend) => backend,
+            None => match configured_backend(default_home(store.root()), store.root()).await? {
+                Some(backend) => backend,
+                None => return Ok(SyncOutcome::Skipped),
+            }
+        };
         let prepared = tokio::task::spawn_blocking(move || {
-            let Some(engine) = Vectorizer::load(store.root(), backend)? else {
-                return Ok(None);
-            };
+            let engine = Vectorizer::load(store.root(), backend)?;
             let item = store
                 .with_published_notes(|notes| {
                     Ok(notes
@@ -640,6 +457,7 @@ async fn sync_note(
         let Some((store, engine, item)) = prepared else {
             return Ok(SyncOutcome::Skipped);
         };
+        engine.check_generation(store.root(), None)?;
         let vectors = engine
             .embed(vec![item.text.clone()], INTERACTIVE_TIMEOUT)
             .await?;
@@ -687,10 +505,11 @@ struct VaultScan {
 fn scan_vault(
     store: &VaultStore,
     generation: Option<&str>,
+    dimensions: Option<usize>,
     prefix: Option<&str>,
 ) -> Result<VaultScan, String> {
     let mut stale = generation
-        .map(|g| known(store.root(), g))
+        .map(|g| known_vectors(store.root(), g, dimensions))
         .transpose()?
         .unwrap_or_default();
     store
@@ -759,7 +578,7 @@ pub fn prune_stale_vectors(store: &VaultStore, generation: &str) -> Result<usize
     if !cache_exists(store.root())? {
         return Ok(0);
     }
-    let scan = scan_vault(store, Some(generation), None)?;
+    let scan = scan_vault(store, Some(generation), None, None)?;
     remove_stale(store.root(), generation, scan.stale)
 }
 
@@ -767,20 +586,21 @@ pub fn vault_progress(store: &VaultStore) -> VaultProgress {
     let generation = Config::load(store.root())
         .ok()
         .flatten()
-        .map(|c| c.generation());
-    vault_counts(store, generation.as_deref())
+        .map(|c| (c.progress_generation(), c.dimensions));
+    vault_counts(store, generation.as_ref().map(|(key, dim)| (key.as_str(), *dim)))
 }
 
 pub fn vault_progress_with_backend(
     store: &VaultStore,
     backend: &dyn VectorBackend,
 ) -> VaultProgress {
-    vault_counts(store, Some(&backend.generation_key()))
+    vault_counts(store, Some((&backend.generation_key(), backend.dimensions())))
 }
 
-fn vault_counts(store: &VaultStore, generation: Option<&str>) -> VaultProgress {
-    scan_vault(store, generation, None)
-        .or_else(|_| scan_vault(store, None, None))
+fn vault_counts(store: &VaultStore, space: Option<(&str, usize)>) -> VaultProgress {
+    let (generation, dimensions) = space.unzip();
+    scan_vault(store, generation, dimensions, None)
+        .or_else(|_| scan_vault(store, None, None, None))
         .map(|s| s.progress)
         .unwrap_or_default()
 }
@@ -792,88 +612,61 @@ pub struct EmbeddingProgress {
 }
 
 pub fn embedding_progress(store: &VaultStore) -> EmbeddingProgress {
-    let Ok(Some(cfg)) = Config::load(store.root()) else {
-        return EmbeddingProgress {
-            vault: vault_counts(store, None),
-            history: HistoryProgress::default(),
-        };
-    };
-    let generation = cfg.generation();
-    EmbeddingProgress {
-        vault: vault_counts(store, Some(&generation)),
-        history: history::counts(store, &cfg, &generation),
-    }
+    let cfg = Config::load(store.root()).ok().flatten();
+    progress_snapshot(store, cfg.as_ref(), None)
 }
 
 pub fn embedding_progress_with_backend(
     store: &VaultStore,
     backend: &dyn VectorBackend,
 ) -> EmbeddingProgress {
+    let cfg = Config::load(store.root()).ok().flatten();
+    progress_snapshot(store, cfg.as_ref(), Some(backend))
+}
+
+fn progress_snapshot(
+    store: &VaultStore,
+    cfg: Option<&Config>,
+    backend: Option<&dyn VectorBackend>,
+) -> EmbeddingProgress {
+    let space = backend
+        .map(|b| (b.generation_key(), b.dimensions()))
+        .or_else(|| cfg.map(|c| (c.progress_generation(), c.dimensions)));
+    let space = space.as_ref().map(|(key, dim)| (key.as_str(), *dim));
     EmbeddingProgress {
-        vault: vault_progress_with_backend(store, backend),
-        history: history_progress_with_backend(store, backend),
+        vault: vault_counts(store, space),
+        history: cfg.zip(space).map_or_else(HistoryProgress::default, |(cfg, (key, dim))| {
+            history::counts(store, cfg, key, dim)
+        }),
     }
 }
 
-/// The sidecar owns a single, cancellable worker. A failed service never
-/// blocks normal writes. The next pass rechecks configuration and revisions.
-pub(crate) async fn worker(store: VaultStore) {
-    let mut retry = 5;
-    let mut next_notes = tokio::time::Instant::now();
-    loop {
-        let mut more = false;
-        let mut failed = false;
-        if let Ok(Some(cfg)) = Config::load(store.root())
-            && cfg.background
-        {
-            if tokio::time::Instant::now() >= next_notes {
-                match batch(store.clone(), Vectorizer::http(cfg), false).await {
-                    Ok(v) => {
-                        more = v["pending"].as_u64().unwrap_or(0) > 0;
-                        if !more {
-                            next_notes = tokio::time::Instant::now() + Duration::from_secs(60);
-                        }
-                    }
-                    Err(_) => failed = true,
-                }
-            }
-            if !failed
-                && !more
-                && let Ok(Some(cfg)) = Config::load(store.root())
-                && cfg.background
-                && cfg.history_enabled()
-                && store.index_path().is_some_and(Path::is_file)
-            {
-                match batch(store.clone(), Vectorizer::http(cfg), true).await {
-                    Ok(v) => more = v["more"] == true,
-                    Err(_) => failed = true,
-                }
-            }
-        }
-        let delay = if failed {
-            tracing::warn!("Embedding batch failed. Retrying in {retry}s");
-            let delay = Duration::from_secs(retry);
-            retry = (retry * 2).min(300);
-            delay
-        } else {
-            retry = 5;
-            if more {
-                Duration::from_millis(250)
-            } else {
-                Duration::from_secs(60)
-            }
-        };
-
-        tokio::time::sleep(delay).await;
+fn default_home(root: &Path) -> &Path {
+    if root.file_name().is_some_and(|name| name == "memory") {
+        root.parent().unwrap_or(root)
+    } else {
+        root
     }
 }
 
-/// Process one batch without retaining any Vault or SQLite lock across inference.
+async fn configured_backend(home: &Path, root: &Path) -> Result<Option<Arc<dyn VectorBackend>>, String> {
+    let Some(config) = Config::load(root)? else { return Ok(None); };
+    if !config.enabled { return Err("Embeddings are disabled".into()); }
+    Ok(Some(EmbedProviderBackend::load(home, &config).await?))
+}
+
+/// Process a single resumable batch. The sidecar drains batches in its own worker.
 pub async fn backfill(store: VaultStore, history: bool) -> Result<Value, String> {
-    let Some(config) = Config::load(store.root())? else {
-        return Err("configure embedding.json in the Vault first".into());
-    };
-    batch(store, Vectorizer::http(config), history).await
+    backfill_in(default_home(store.root()), store.clone(), history).await
+}
+
+pub async fn backfill_in(home: &Path, store: VaultStore, history: bool) -> Result<Value, String> {
+    let backend = configured_backend(home, store.root()).await?
+        .ok_or("configure embedding.json in the Vault first")?;
+    if let Some(reason) = backend.degraded_reason() {
+        return Err(format!("Requested model unavailable: {reason}"));
+    }
+    backfill_with_backend(store, history, backend).await
 }
 
 pub async fn backfill_with_backend(
@@ -881,7 +674,7 @@ pub async fn backfill_with_backend(
     history: bool,
     backend: Arc<dyn VectorBackend>,
 ) -> Result<Value, String> {
-    let engine = Vectorizer::load(store.root(), Some(backend))?.ok_or("missing backend")?;
+    let engine = Vectorizer::load(store.root(), backend)?;
     batch(store, engine, history).await
 }
 
@@ -893,9 +686,10 @@ async fn batch(store: VaultStore, engine: Vectorizer, history: bool) -> Result<V
     let (pending, batch) = tokio::task::spawn_blocking({
         let generation = generation.clone();
         let prefix = engine.passage_prefix();
+        let dimensions = engine.backend.dimensions();
         let store = store.clone();
         move || {
-            let scan = scan_vault(&store, Some(&generation), Some(&prefix))?;
+            let scan = scan_vault(&store, Some(&generation), Some(dimensions), Some(&prefix))?;
             remove_stale(store.root(), &generation, scan.stale)?;
             Ok::<_, String>((scan.progress.pending, scan.batch))
         }
@@ -905,6 +699,7 @@ async fn batch(store: VaultStore, engine: Vectorizer, history: bool) -> Result<V
     if pending == 0 {
         return Ok(json!({"generation":generation,"embedded":0,"pending":0}));
     }
+    engine.check_generation(store.root(), None)?;
     let vectors = engine
         .embed(
             batch.iter().map(|c| c.text.clone()).collect(),
@@ -974,7 +769,7 @@ pub struct RetrievalMeta {
 }
 
 impl RetrievalMeta {
-    fn fallback(
+    pub(crate) fn fallback(
         provider: impl Into<String>,
         model_id: impl Into<String>,
         reason: Option<String>,
@@ -1046,12 +841,11 @@ pub fn lexical_fallback_result<'a>(
 pub struct QueryVector {
     root: PathBuf,
     history_generation: String,
-    workspaces: Vec<String>,
-    all_history_workspaces: bool,
+    config: Option<Config>,
     generation: String,
     values: Vec<f32>,
     minimum_cosine: f64,
-    retrieval: RetrievalMeta,
+    pub(crate) retrieval: RetrievalMeta,
 }
 
 pub async fn query(root: &Path, text: Option<&str>) -> Option<QueryVector> {
@@ -1064,13 +858,13 @@ pub async fn query_with_meta(
     root: &Path,
     text: Option<&str>,
 ) -> (Option<QueryVector>, RetrievalMeta) {
-    query_with_mode(root, text, false, None).await
+    query_in(default_home(root), root, text, false).await
 }
 pub async fn context_query_with_meta(
     root: &Path,
     text: Option<&str>,
 ) -> (Option<QueryVector>, RetrievalMeta) {
-    query_with_mode(root, text, true, None).await
+    query_in(default_home(root), root, text, true).await
 }
 /// Injected providers default to a minimum cosine of 0.5 when omitted from embedding.json.
 /// Context retrieval still requires explicit context_minimum_cosine.
@@ -1079,36 +873,139 @@ pub async fn query_with_backend(
     text: Option<&str>,
     backend: Arc<dyn VectorBackend>,
 ) -> (Option<QueryVector>, RetrievalMeta) {
-    query_with_mode(root, text, false, Some(backend)).await
+    query_with_mode(root, text, false, backend, None).await
 }
 pub async fn context_query_with_backend(
     root: &Path,
     text: Option<&str>,
     backend: Arc<dyn VectorBackend>,
 ) -> (Option<QueryVector>, RetrievalMeta) {
-    query_with_mode(root, text, true, Some(backend)).await
+    query_with_mode(root, text, true, backend, None).await
+}
+
+#[derive(Clone, Copy)]
+struct QueryScope<'a> {
+    store: &'a VaultStore,
+    query: &'a ContextQuery,
+    history_workspace: Option<&'a str>,
+}
+
+impl QueryScope<'_> {
+    /// Probe only partitions the request can use. Never hold a Vault lock
+    /// across inference. Ranking checks visibility and revision again.
+    async fn has_vectors(
+        self, cfg: &Config, generation: &str, dimensions: usize, context: bool, http: bool,
+    ) -> Result<bool, String> {
+        let store = self.store.clone();
+        let query = self.query.clone();
+        let workspace = self.history_workspace.filter(|ws| {
+            cfg.all_history_workspaces || cfg.history_workspaces.iter().any(|w| w == ws)
+        }).map(str::to_owned);
+        let history_generation = cfg.history_generation(generation);
+        let generation = generation.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let db = cache(store.root(), false)?;
+            if let Some(workspace) = workspace
+                && history::has_current_vectors(&db, &store, &history_generation, &workspace, dimensions)
+            {
+                return Ok(true);
+            }
+            // Before sending text to an external provider, also exclude stale
+            // cache entries left by direct edits outside the application.
+            if http {
+                return store.has_visible_vector(&db, &generation, &query, context, dimensions);
+            }
+            let mut cached = usable_vectors(&db,
+                "SELECT 1 FROM usable WHERE generation=?2 AND note_key GLOB ?3 LIMIT 1",
+            ).map_err(|e| e.to_string())?;
+            for prefix in query.vector_prefixes() {
+                let pattern = format!("{}*", prefix.replace('[', "[[]"));
+                if cached.exists(params![dimensions, generation, pattern]).map_err(|e| e.to_string())? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }).await.map_err(|_| "could not check query scope".to_owned())?
+    }
+}
+
+// Catalog file digests determine the native vector space before reading the
+// weights. Include the matching Hash space in case loading the model fails.
+// The resolved provider is checked again after a potentially slow cold start.
+async fn onnx_candidates(
+    scope: QueryScope<'_>, cfg: &Config, generation: &str, context: bool,
+) -> Result<bool, String> {
+    if !cache_exists(scope.store.root())? {
+        return Ok(false);
+    }
+    if scope.has_vectors(cfg, generation, cfg.dimensions, context, false).await? {
+        return Ok(true);
+    }
+    let hash = Config::hash_generation(cfg.dimensions);
+    scope.has_vectors(cfg, &hash, cfg.dimensions, context, false).await
+}
+
+pub(crate) async fn scoped_query(
+    home: &Path, store: &VaultStore, query: &ContextQuery,
+    history_workspace: Option<&str>, context: bool,
+) -> (Option<QueryVector>, RetrievalMeta) {
+    let scope = QueryScope { store, query, history_workspace };
+    configured_query(home, store.root(), query.query.as_deref(), context, Some(scope)).await
+}
+
+pub async fn query_in(
+    home: &Path, root: &Path, text: Option<&str>, context: bool,
+) -> (Option<QueryVector>, RetrievalMeta) {
+    configured_query(home, root, text, context, None).await
+}
+
+async fn configured_query(
+    home: &Path, root: &Path, text: Option<&str>, context: bool, scope: Option<QueryScope<'_>>,
+) -> (Option<QueryVector>, RetrievalMeta) {
+    let fallback = |reason: &str| (None, RetrievalMeta::fallback("none", "", Some(reason.into())));
+    if text.is_none_or(|s| s.trim().is_empty()) {
+        return fallback("empty_query");
+    }
+    let config = match Config::load(root) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return fallback("unconfigured"),
+        Err(_) => return fallback("invalid_config"),
+    };
+    if !config.enabled {
+        return fallback("disabled");
+    }
+    if context && config.context_minimum_cosine.is_none() {
+        return fallback("context_disabled");
+    }
+    if let (Some(scope), Some(generation)) = (scope, config.catalog_generation()) {
+        let skipped = |reason: &str| {
+            (None, RetrievalMeta::fallback("onnx", &config.model, Some(reason.into())))
+        };
+        if text.is_some_and(|s| scan_for_secrets(s.trim())) {
+            return skipped("secret_filtered");
+        }
+        match onnx_candidates(scope, &config, &generation, context).await {
+            Ok(true) => {}
+            Ok(false) => return skipped("no_cached_vectors"),
+            Err(_) => return skipped("cache_unavailable"),
+        }
+    }
+    let Ok(backend) = EmbedProviderBackend::load(home, &config).await else {
+        return fallback("provider_unavailable");
+    };
+    query_with_mode(root, text, context, backend, scope).await
 }
 
 async fn query_with_mode(
     root: &Path,
     text: Option<&str>,
     context: bool,
-    backend: Option<Arc<dyn VectorBackend>>,
+    backend: Arc<dyn VectorBackend>,
+    scope: Option<QueryScope<'_>>,
 ) -> (Option<QueryVector>, RetrievalMeta) {
     let engine = match Vectorizer::load(root, backend) {
-        Ok(Some(engine)) => engine,
-        Ok(None) => {
-            return (
-                None,
-                RetrievalMeta::fallback("none", "", Some("unconfigured".into())),
-            );
-        }
-        Err(_) => {
-            return (
-                None,
-                RetrievalMeta::fallback("none", "", Some("invalid_config".into())),
-            );
-        }
+        Ok(engine) => engine,
+        Err(_) => return (None, RetrievalMeta::fallback("none", "", Some("invalid_config".into()))),
     };
     let provider = engine.backend.provider_name();
     let model_id = engine.backend.model_id();
@@ -1131,7 +1028,7 @@ async fn query_with_mode(
         };
         threshold
     } else {
-        engine.cfg.minimum_cosine.unwrap_or(DEFAULT_MINIMUM_COSINE)
+        engine.cfg.minimum_cosine
     };
     let path = root.join(CACHE);
     if check_vault_path(root, &path).is_err() {
@@ -1142,24 +1039,23 @@ async fn query_with_mode(
     }
     let generation = &engine.generation;
     let history_generation = engine.cfg.history_generation(generation);
-    let present = cache(root, false).and_then(|db| {
-        db.prepare("SELECT 1 FROM vector WHERE generation IN (?1,?2) LIMIT 1")
-            .and_then(|mut s| {
-                s.exists(params![
-                    generation,
-                    if context {
-                        generation
-                    } else {
-                        &history_generation
-                    }
-                ])
-            })
-            .map_err(|e| e.to_string())
-    });
+    let present = match scope {
+        Some(scope) => scope.has_vectors(
+            &engine.cfg, generation, engine.backend.dimensions(), context, provider == "http",
+        ).await,
+        None => cache(root, false).and_then(|db| {
+            usable_vectors(&db, "SELECT 1 FROM usable WHERE generation IN (?2,?3) LIMIT 1")
+                .and_then(|mut s| s.exists(params![engine.backend.dimensions(), generation, if context { generation } else { &history_generation }]))
+                .map_err(|e| e.to_string())
+        }),
+    };
     match present {
         Ok(true) => {}
         Ok(false) => return fallback("no_cached_vectors"),
         Err(_) => return fallback("cache_unavailable"),
+    }
+    if engine.check_generation(root, Some(&history_generation)).is_err() {
+        return fallback("configuration_changed");
     }
     let result = engine
         .embed_query(
@@ -1170,6 +1066,9 @@ async fn query_with_mode(
     let Some(values) = result.ok().and_then(|mut v| v.pop()) else {
         return fallback("provider_unavailable");
     };
+    if engine.check_generation(root, Some(&history_generation)).is_err() {
+        return fallback("configuration_changed");
+    }
     let retrieval = RetrievalMeta {
         mode: RetrievalMode::Hybrid,
         provider: provider.into(),
@@ -1179,8 +1078,7 @@ async fn query_with_mode(
     let vector = QueryVector {
         root: root.to_owned(),
         history_generation,
-        workspaces: engine.cfg.history_workspaces,
-        all_history_workspaces: engine.cfg.all_history_workspaces,
+        config: engine.present.then_some(engine.cfg),
         generation: engine.generation,
         values,
         minimum_cosine,
@@ -1190,6 +1088,24 @@ async fn query_with_mode(
 }
 
 impl QueryVector {
+    // A prepared query can wait for a Vault snapshot while the operator
+    // pauses inference, changes the provider or narrows history access.
+    fn settings_current(&self) -> bool {
+        Config::load(&self.root).is_ok_and(|current| current == self.config)
+    }
+
+    pub(crate) fn belongs_to(&self, root: &Path) -> bool {
+        self.root == root
+    }
+
+    fn cached_similarity(&self, blob: &[u8], norm: f64) -> Option<f64> {
+        if blob.len() != self.values.len() || !norm.is_finite() || norm <= 1e-12 {
+            return None;
+        }
+        let score = cosine_similarity_quantized(&self.values, blob, norm);
+        score.is_finite().then_some(score)
+    }
+
     pub(crate) fn fuse<'a>(
         &self,
         root: &Path,
@@ -1217,16 +1133,25 @@ impl QueryVector {
                 Some(reason.into()),
             )
         };
-        if self.root != root {
+        if !self.belongs_to(root) {
             return fallback(lexical, "root_mismatch");
         }
+        if !self.settings_current() {
+            return fallback(lexical, "configuration_changed");
+        }
         let candidates: HashMap<_, _> = visible.map(|n| (n.key(), n)).collect();
-        let compute = || -> rusqlite::Result<Vec<_>> {
+        let compute = || -> rusqlite::Result<(Vec<_>, bool)> {
             let db = cache(root, false).map_err(|_| rusqlite::Error::InvalidQuery)?;
-            let mut stmt =
-                db.prepare("SELECT note_key,etag,blob,norm FROM vector WHERE generation=?1")?;
-            let mut rows = stmt.query([&self.generation])?;
+            // Probe the composite key for this request instead of reading
+            // every other workspace's vector across the entire generation.
+            let keys = json!(candidates.keys().collect::<Vec<_>>()).to_string();
+            let mut stmt = usable_vectors(&db,
+                "SELECT note_key,etag,blob,norm FROM usable WHERE generation=?2
+                 AND note_key IN (SELECT value FROM json_each(?3))",
+            )?;
+            let mut rows = stmt.query(params![self.values.len(), &self.generation, keys])?;
             let mut hits = Vec::new();
+            let mut compared = false;
             while let Some(row) = rows.next()? {
                 let key: String = row.get(0)?;
                 let Some(note) = candidates.get(&key) else {
@@ -1236,24 +1161,29 @@ impl QueryVector {
                     continue;
                 }
                 let blob: Vec<u8> = row.get(2)?;
-                if blob.len() != self.values.len() {
+                let Some(score) = self.cached_similarity(&blob, row.get(3)?) else {
                     continue;
-                }
-                let score = cosine_similarity_quantized(&self.values, &blob, row.get(3)?);
-                if score.is_finite() && score >= self.minimum_cosine {
+                };
+                compared = true;
+                if score >= self.minimum_cosine {
                     hits.push((*note, score));
                 }
             }
-            Ok(hits)
+            Ok((hits, compared))
         };
-        let Ok(mut hits) = compute() else {
+        let Ok((mut hits, compared)) = compute() else {
             return fallback(lexical, "cache_unavailable");
         };
+        if !compared {
+            return fallback(lexical, "no_cached_vectors");
+        }
         hits.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.key().cmp(&b.key())));
         let mut combined: HashMap<_, _> = lexical_hits(lexical)
             .map(|hit| (hit.note.key(), hit))
             .collect();
-        for (i, (note, score)) in hits.into_iter().take(80).enumerate() {
+        // Search reports the full hit count and applies its limit after fusion.
+        // A shorter vector list silently lost semantic-only matches on later pages.
+        for (i, (note, score)) in hits.into_iter().enumerate() {
             let hit = combined.entry(note.key()).or_insert(FusedNote {
                 note,
                 score_breakdown: ScoreBreakdown {
@@ -1436,10 +1366,7 @@ mod tests {
         let cfg = json!({"endpoint":endpoint,"provider":"http",
             "model":"fixture","revision":"one","dimensions":2,"minimum_cosine":0.8});
         fs::write(root.join(CONFIG), cfg.to_string()).unwrap();
-        HttpConfigBackend::load(root)
-            .unwrap()
-            .unwrap()
-            .generation_key()
+        Config::load(root).unwrap().unwrap().generation()
     }
 
     fn prefix_config_for(model: &str, extra: Value) -> Config {
@@ -1703,8 +1630,10 @@ mod tests {
             2
         );
         let archived = save(&store, "live", "orchard", true);
-        assert_eq!(delete_note_vector(root, &archived.key()).unwrap(), 2);
+        // A standalone Vault has no SessionGraph index. Its own cache must
+        // nevertheless drop both generations as soon as a note becomes a draft.
         assert_eq!(delete_note_vector(root, &archived.key()).unwrap(), 0);
+        assert_eq!(reader.query_row("SELECT count(*) FROM vector", [], |r| r.get::<_, usize>(0)).unwrap(), 2);
         assert!(known(root, &generation).unwrap().is_empty());
         assert!(known(root, &mock.generation_key()).unwrap().is_empty());
         assert_eq!(vault_progress(&store).total, 0);
@@ -1718,14 +1647,17 @@ mod tests {
             .unwrap();
         store.delete("removed", None).unwrap();
         save(&store, "archived", "old", true);
-        save(&store, "live", "new", false);
+        assert_eq!(known(root, &mock.generation_key()).unwrap().len(), 2);
+        // Simulate a direct Markdown edit outside the Memory service.
+        let live = root.join("global/project/live.md");
+        fs::write(&live, fs::read_to_string(&live).unwrap().replace("orchard", "new")).unwrap();
         assert_eq!(
             vault_progress_with_backend(&store, mock.as_ref()).pending,
             1
         );
         assert_eq!(
             prune_stale_vectors(&store, &mock.generation_key()).unwrap(),
-            3
+            1
         );
         assert_eq!(
             known(root, &mock.generation_key()).unwrap(),
@@ -1772,6 +1704,60 @@ mod tests {
         assert_eq!(fallback.notes.len(), 2);
         assert!(std::ptr::eq(fallback.notes[0].note, &b));
         assert_eq!(fallback.notes[1].score_breakdown.rrf_score, 1.0 / 62.0);
+    }
+
+    #[tokio::test]
+    async fn changed_settings_discard_a_prepared_query_before_ranking() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let store = VaultStore::new(root);
+        configure_http(root, "http://localhost/v1/embeddings");
+        let note = save(&store, "tree", "orchard", false);
+        let mock = Arc::new(Mock::default());
+        backfill_with_backend(store, false, mock.clone()).await.unwrap();
+        let (query, _) = query_with_backend(root, Some("fruit"), mock).await;
+        let query = query.unwrap();
+        let mut cfg = Config::load(root).unwrap().unwrap();
+        cfg.enabled = false;
+        embed::save_config(root, &cfg).unwrap();
+        let result = query.fuse_with_explain(root, vec![], [&note].into_iter());
+        assert!(result.notes.is_empty());
+        assert_eq!(result.retrieval.degraded_reason.as_deref(), Some("configuration_changed"));
+    }
+
+    #[tokio::test]
+    async fn semantic_only_results_keep_full_count_and_stable_order_beyond_eighty() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let store = VaultStore::new(root);
+        let backend = Arc::new(Mock::default());
+        for i in 0..97 {
+            save(&store, &format!("tree-{i:02}"), "orchard", false);
+        }
+        for _ in 0..7 {
+            backfill_with_backend(store.clone(), false, backend.clone()).await.unwrap();
+        }
+        let (vector, meta) = query_with_backend(root, Some("fruit"), backend).await;
+        let search = |limit| {
+            let q = ContextQuery {
+                query: Some("fruit".to_owned()),
+                limit: Some(limit),
+                ..Default::default()
+            };
+            store.search_ranked_with_retrieval(&q, vector.as_ref(), &meta, false).unwrap()
+        };
+        let page = search(80);
+        let all = search(200);
+        assert_eq!(page["total"], 97);
+        assert_eq!(page["truncated"], true);
+        assert_eq!(all["total"], 97);
+        assert_eq!(all["truncated"], false);
+        let notes = all["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 97);
+        assert_eq!(page["notes"].as_array().unwrap(), &notes[..80]);
+        assert_eq!(notes[96]["id"], "tree-96");
+        assert!(notes.iter().all(|n| n["score_breakdown"]["lexical_rank"].is_null()
+            && n["score_breakdown"]["semantic_score"] == 1.0));
     }
 
     #[tokio::test]

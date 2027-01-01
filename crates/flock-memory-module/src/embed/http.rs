@@ -90,13 +90,18 @@ fn credential_path(home: &Path, create: bool) -> Result<PathBuf> {
     let exists = check_path(&dir, true)?;
     if create {
         if !exists {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
             }
-            builder.create(&dir)?;
+            if let Err(err) = builder.create(&dir)
+                && (err.kind() != std::io::ErrorKind::AlreadyExists || !check_path(&dir, true)?)
+            {
+                return Err(err.into());
+            }
         }
         #[cfg(unix)]
         {
@@ -192,6 +197,10 @@ pub fn update_credentials(
         }
         let path = credential_path(home, false)?;
         if path.try_exists()? {
+            let _lock = crate::lock_credentials(&home.join("memory"))?;
+            if !path.try_exists()? {
+                return Ok(());
+            }
             let mut credentials = read_credentials(&path)?;
             credentials.remove(EMBED_NAMESPACE);
             credentials.remove("endpoint");
@@ -213,6 +222,7 @@ pub fn update_credentials(
     }
     let endpoint = validate_endpoint(config.endpoint.as_deref().ok_or(EmbedError::Credentials)?)?;
     let path = credential_path(home, true)?;
+    let _lock = crate::lock_credentials(&home.join("memory"))?;
     let mut credentials = if path.try_exists()? {
         read_credentials(&path)?
     } else {

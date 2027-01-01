@@ -14,7 +14,7 @@ use std::{fs, io::Write, path::{Path, PathBuf}};
 use tempfile::NamedTempFile;
 
 const CONFIG_FILE: &str = "embedding.json";
-const MAX_CONFIG_BYTES: u64 = 32 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 32 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EmbedError {
@@ -59,10 +59,13 @@ pub enum EmbeddingProviderKind {
     Http,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EmbeddingConfig {
+    pub enabled: bool,
     pub provider: EmbeddingProviderKind,
+    /// Legacy files without this field keep the original E5 vector space.
+    pub bilingual_calibration: bool,
     pub model: String,
     pub revision: String,
     pub dimensions: usize,
@@ -81,7 +84,9 @@ pub struct EmbeddingConfig {
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             provider: EmbeddingProviderKind::Hash,
+            bilingual_calibration: false,
             model: hashed_char_ngram_model_id(DEFAULT_EMBED_DIM).into(),
             revision: "v2".into(),
             dimensions: DEFAULT_EMBED_DIM,
@@ -99,16 +104,26 @@ impl Default for EmbeddingConfig {
     }
 }
 
+// A missing field leaves the setting alone. An explicit JSON null turns it off.
+fn nullable<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// Only the inbound update accepts credentials. It deliberately has no Debug.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EmbeddingConfigUpdate {
+    pub enabled: Option<bool>,
     pub provider: Option<EmbeddingProviderKind>,
+    pub bilingual_calibration: Option<bool>,
     pub model: Option<String>,
     pub revision: Option<String>,
     pub dimensions: Option<usize>,
     pub minimum_cosine: Option<f64>,
-    pub context_minimum_cosine: Option<f64>,
+    #[serde(deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
+    pub context_minimum_cosine: Option<Option<f64>>,
     pub endpoint: Option<String>,
     #[serde(skip_serializing)]
     pub api_key: Option<String>,
@@ -123,8 +138,24 @@ pub struct EmbeddingConfigUpdate {
 }
 
 impl EmbeddingConfig {
+    fn supports_calibration(&self) -> bool {
+        self.provider == EmbeddingProviderKind::Onnx && self.model == "multilingual-e5-small"
+    }
+
     pub fn validate(&self) -> Result<()> {
-        catalog::validate_component(&self.model)?;
+        if self.bilingual_calibration && !self.supports_calibration() {
+            return Err(EmbedError::Invalid("bilingual calibration requires ONNX multilingual-e5-small"));
+        }
+        if self.provider == EmbeddingProviderKind::Http {
+            // Provider names such as org/model and model:tag are not filesystem paths.
+            if self.model.is_empty() || self.model.len() > 256
+                || self.model.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(EmbedError::Invalid("HTTP model"));
+            }
+        } else {
+            catalog::validate_component(&self.model)?;
+        }
         catalog::validate_component(&self.revision)?;
         if !(1..=flock_sessiongraph::embed::MAX_EMBED_DIM).contains(&self.dimensions) {
             return Err(EmbedError::Invalid("dimensions"));
@@ -175,6 +206,7 @@ impl EmbeddingConfig {
     /// Merge the non-secret fields before making any change to disk.
     pub fn updated(&self, update: &EmbeddingConfigUpdate, catalog: &ModelCatalog) -> Result<Self> {
         let mut next = self.clone();
+        next.enabled = update.enabled.unwrap_or(self.enabled);
         next.provider = update.provider.unwrap_or(self.provider);
         let switching = next.provider != self.provider;
         let changing = switching || update.model.as_ref().is_some_and(|s| s != &self.model);
@@ -227,6 +259,15 @@ impl EmbeddingConfig {
             }
             EmbeddingProviderKind::Http => {}
         }
+        if changing {
+            next.bilingual_calibration = next.supports_calibration();
+        }
+        if let Some(enabled) = update.bilingual_calibration {
+            next.bilingual_calibration = enabled;
+        }
+        if next.bilingual_calibration != self.bilingual_calibration {
+            next.minimum_cosine = if next.bilingual_calibration { 0.36 } else { 0.5 };
+        }
         if let Some(rev) = &update.revision {
             next.revision = rev.clone();
         }
@@ -237,7 +278,7 @@ impl EmbeddingConfig {
             next.minimum_cosine = v;
         }
         if let Some(v) = update.context_minimum_cosine {
-            next.context_minimum_cosine = Some(v);
+            next.context_minimum_cosine = v;
         }
         if let Some(v) = &update.endpoint {
             next.endpoint = (!v.is_empty()).then(|| v.clone());
@@ -256,6 +297,7 @@ impl EmbeddingConfig {
         }
         if let Some(v) = &update.history_workspaces {
             next.history_workspaces = v.clone();
+            next.all_history_workspaces = false;
         }
         if let Some(v) = update.all_history_workspaces {
             next.all_history_workspaces = v;
@@ -268,28 +310,74 @@ impl EmbeddingConfig {
         {
             return Err(EmbedError::Invalid("conflicting credential update"));
         }
+        next.normalize_history();
         next.validate()?;
         Ok(next)
+    }
+
+    fn normalize_history(&mut self) {
+        if self.all_history_workspaces {
+            self.history_workspaces.clear();
+        } else {
+            self.history_workspaces.sort();
+            self.history_workspaces.dedup();
+        }
     }
 }
 
 pub fn load_config(memory_dir: &Path) -> Result<EmbeddingConfig> {
+    Ok(load_optional_config(memory_dir)?.unwrap_or_default())
+}
+
+pub fn load_optional_config(memory_dir: &Path) -> Result<Option<EmbeddingConfig>> {
     let path = memory_dir.join(CONFIG_FILE);
+    flock_sessiongraph::vault::check_vault_path(memory_dir, &path).map_err(|_| EmbedError::UnsafePath)?;
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_CONFIG_BYTES => {
-            let config: EmbeddingConfig = serde_json::from_slice(&fs::read(path)?)
+            let bytes = fs::read(path)?;
+            let mut config: EmbeddingConfig = serde_json::from_slice(&bytes)
                 .map_err(|_| EmbedError::Invalid("embedding configuration"))?;
+            // Before provider selection existed every endpoint meant an HTTP model.
+            // A deliberately selected hash backend still takes precedence.
+            if config.endpoint.is_some() && config.provider == EmbeddingProviderKind::Hash {
+                let raw: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| EmbedError::Invalid("embedding configuration"))?;
+                if raw.get("provider").is_none() {
+                    config.provider = EmbeddingProviderKind::Http;
+                }
+            }
+            config.normalize_history();
             config.validate()?;
-            Ok(config)
+            Ok(Some(config))
         }
         Ok(_) => Err(EmbedError::UnsafePath),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(EmbeddingConfig::default()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
 }
 
+/// Serialize partial updates from the CLI and the sidecar. Stage and verify
+/// the entire public document before changing a shared endpoint credential.
+pub fn apply_update(home: &Path, memory_dir: &Path, update: &EmbeddingConfigUpdate) -> Result<()> {
+    let _writer = crate::lock_settings(memory_dir, ".embedding.lock")?;
+    let next = load_config(memory_dir)?.updated(update, &ModelCatalog::default())?;
+    let file = stage_config(memory_dir, &next)?;
+    http::update_credentials(home, &next, update)?;
+    file.persist(memory_dir.join(CONFIG_FILE)).map_err(|err| err.error)?;
+    Ok(())
+}
+
 pub fn save_config(memory_dir: &Path, config: &EmbeddingConfig) -> Result<()> {
+    let _writer = crate::lock_settings(memory_dir, ".embedding.lock")?;
+    let file = stage_config(memory_dir, config)?;
+    file.persist(memory_dir.join(CONFIG_FILE)).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn stage_config(memory_dir: &Path, config: &EmbeddingConfig) -> Result<NamedTempFile> {
     config.validate()?;
+    flock_sessiongraph::vault::check_vault_path(memory_dir, &memory_dir.join(CONFIG_FILE))
+        .map_err(|_| EmbedError::UnsafePath)?;
     fs::create_dir_all(memory_dir)?;
     #[cfg(unix)]
     {
@@ -301,8 +389,10 @@ pub fn save_config(memory_dir: &Path, config: &EmbeddingConfig) -> Result<()> {
         }
         fs::set_permissions(memory_dir, fs::Permissions::from_mode(0o700))?;
     }
-    let path = memory_dir.join(CONFIG_FILE);
     let data = serde_json::to_vec_pretty(config).map_err(|_| EmbedError::Invalid("embedding configuration"))?;
+    if data.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(EmbedError::Invalid("embedding configuration too large"));
+    }
     let mut file = NamedTempFile::new_in(memory_dir)?;
     #[cfg(unix)]
     {
@@ -311,38 +401,7 @@ pub fn save_config(memory_dir: &Path, config: &EmbeddingConfig) -> Result<()> {
     }
     file.write_all(&data)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|err| err.error)?;
-    Ok(())
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct VaultEmbedProgress {
-    pub total: u64,
-    pub embedded: u64,
-    pub pending: u64,
-    pub failed: u64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct HistoryEmbedProgress {
-    pub total: u64,
-    pub embedded: u64,
-    pub pending: u64,
-    pub failed: u64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct EmbeddingStatus {
-    pub config: EmbeddingConfig,
-    pub has_api_key: bool,
-    pub api_key_hint: Option<String>,
-    pub degraded: bool,
-    pub degraded_reason: Option<String>,
-    pub models: Vec<ModelSpec>,
-    pub mirrors: Vec<MirrorPreset>,
-    pub download: DownloadProgress,
-    pub vault: VaultEmbedProgress,
-    pub history: HistoryEmbedProgress,
+    Ok(file)
 }
 
 fn normalize(mut vector: Vec<f32>, dim: usize) -> Result<Vec<f32>> {

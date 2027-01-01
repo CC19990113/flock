@@ -2,16 +2,22 @@
 
 use super::{
     EmbedError, EmbedPurpose, EmbeddingConfig, ModelSpec, Pooling, Result,
-    model_manager::{model_dir, model_file, verify},
+    model_manager::{checked_file, model_dir, model_file, verify},
     normalize,
 };
 use ort::{session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{path::Path, sync::Arc};
 use tokenizers::{Tokenizer, TruncationParams};
+use tokio::sync::Mutex;
+
+#[path = "calibration.rs"]
+mod calibration;
+use calibration::Calibration;
+
+#[path = "engine_cache.rs"]
+mod engine_cache;
+pub(super) use engine_cache::invalidate;
 
 // The macOS 1.22 static archive includes CoreML objects. ort-sys only
 // declares this framework for its separate provider library layout.
@@ -20,11 +26,18 @@ use tokenizers::{Tokenizer, TruncationParams};
 unsafe extern "C" {}
 
 pub struct OnnxProvider {
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<LoadedEngine>,
+    calibration: Option<Arc<Calibration>>,
     pub(super) model: String,
     pub(super) dimensions: usize,
     query_prefix: String,
     passage_prefix: String,
+}
+
+struct LoadedEngine {
+    session: Arc<Mutex<Engine>>,
+    fingerprint: String,
+    calibration: tokio::sync::OnceCell<Arc<Calibration>>,
 }
 
 struct Engine {
@@ -40,11 +53,7 @@ impl OnnxProvider {
         config: &EmbeddingConfig,
         spec: &ModelSpec,
     ) -> Result<Self> {
-        let dir = match &config.local_model_dir {
-            Some(dir) => dir.clone(),
-            None => model_dir(home, &spec.id)?,
-        };
-        let spec = spec.clone();
+        let engine = engine_cache::load(home, config.local_model_dir.as_deref(), spec).await?;
         let query_prefix = config
             .query_prefix
             .clone()
@@ -52,17 +61,28 @@ impl OnnxProvider {
         let passage_prefix = config
             .passage_prefix
             .clone()
-            .unwrap_or_else(|| spec.passage_prefix.clone());
-        let engine = tokio::task::spawn_blocking(move || Engine::load(&dir, &spec))
-            .await
-            .map_err(|_| EmbedError::Onnx("initialization worker failed"))??;
+            .unwrap_or_else(|| if config.bilingual_calibration { spec.query_prefix.clone() } else { spec.passage_prefix.clone() });
+        let calibration = if config.bilingual_calibration {
+            Some(engine.calibration.get_or_try_init(|| async {
+                let mut session = engine.session.clone().lock_owned().await;
+                tokio::task::spawn_blocking(move || Calibration::fit(&mut session).map(Arc::new))
+                    .await.map_err(|_| EmbedError::Onnx("calibration worker failed"))?
+            }).await?.clone())
+        } else { None };
         Ok(Self {
-            engine: Arc::new(Mutex::new(engine)),
+            engine,
+            calibration,
             model: config.model.clone(),
             dimensions: config.dimensions,
             query_prefix,
             passage_prefix,
         })
+    }
+
+    /// Identity of the bytes actually loaded and their pooling semantics.
+    /// Prefixes are per-provider settings and belong in the caller's generation key.
+    pub fn fingerprint(&self) -> &str {
+        &self.engine.fingerprint
     }
 
     pub async fn embed_batch(
@@ -77,27 +97,59 @@ impl OnnxProvider {
             EmbedPurpose::Query => &self.query_prefix,
             EmbedPurpose::Passage => &self.passage_prefix,
         };
+        // Wait asynchronously before allocating the batch or occupying a blocking worker.
+        let mut engine = self.engine.session.clone().lock_owned().await;
         let inputs: Vec<_> = texts.iter().map(|text| format!("{prefix}{text}")).collect();
-        let engine = self.engine.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut engine = engine
-                .lock()
-                .map_err(|_| EmbedError::Onnx("session unavailable"))?;
-            inputs.iter().map(|s| engine.infer(s)).collect()
-        })
-        .await
-        .map_err(|_| EmbedError::Onnx("inference worker failed"))?
+        let calibration = self.calibration.clone();
+        tokio::task::spawn_blocking(move || inputs.iter().map(|s| {
+            let raw = engine.infer(s)?;
+            match &calibration {
+                Some(profile) => profile.project(&raw),
+                None => Ok(raw),
+            }
+        }).collect())
+            .await
+            .map_err(|_| EmbedError::Onnx("inference worker failed"))?
     }
 }
 
+fn fingerprint_header(spec: &ModelSpec) -> blake3::Hasher {
+        let mut fingerprint = blake3::Hasher::new();
+        fingerprint.update(b"flock-onnx-v1");
+        fingerprint.update(&(spec.dimensions as u64).to_le_bytes());
+        fingerprint.update(&[match spec.pooling {
+            Pooling::Cls => 0,
+            Pooling::Mean => 1,
+        }]);
+    fingerprint
+}
+
+/// Compute the identity of a pinned catalog model for progress reporting
+/// without touching its files or initializing ORT. Inference still verifies
+/// the actual bytes in Engine::load before using any vectors.
+pub(crate) fn catalog_fingerprint(spec: &ModelSpec) -> Option<String> {
+    let mut fingerprint = fingerprint_header(spec);
+    // Same order as the validated reads in Engine::load.
+    for expected in [&spec.config_sha256, &spec.tokenizer_sha256, &spec.sha256] {
+        let hex = expected.as_deref()?;
+        if hex.len() != 64 || !hex.is_ascii() {
+            return None;
+        }
+        let mut digest = [0u8; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        fingerprint.update(&digest);
+    }
+    Some(fingerprint.finalize().to_hex().to_string())
+}
+
 impl Engine {
-    fn load(dir: &Path, spec: &ModelSpec) -> Result<Self> {
-        spec.validate()?;
-        let read = |name: &str, digest: Option<&str>| -> Result<Vec<u8>> {
+    fn load(dir: &Path, spec: &ModelSpec) -> Result<LoadedEngine> {
+        let mut fingerprint = fingerprint_header(spec);
+        let mut read = |name: &str, digest: Option<&str>| -> Result<Vec<u8>> {
             let data = std::fs::read(model_file(dir, name)?)?;
-            if digest.is_some() {
-                verify(Sha256::new().chain_update(&data), digest)?;
-            }
+            fingerprint.update(&verify(Sha256::new().chain_update(&data), digest)?);
             Ok(data)
         };
         #[derive(serde::Deserialize)]
@@ -141,7 +193,11 @@ impl Engine {
         };
         // Fail resolution early for incompatible graphs, including dynamic shapes.
         engine.infer("test")?;
-        Ok(engine)
+        Ok(LoadedEngine {
+            session: Arc::new(Mutex::new(engine)),
+            fingerprint: fingerprint.finalize().to_hex().to_string(),
+            calibration: tokio::sync::OnceCell::new(),
+        })
     }
 
     fn infer(&mut self, text: &str) -> Result<Vec<f32>> {
@@ -233,8 +289,13 @@ fn pool(
 mod tests {
     use super::*;
     use crate::embed::{
-        EmbeddingConfigUpdate, EmbeddingProviderKind, ModelCatalog, resolve_with_catalog,
+        EmbeddingConfigUpdate, EmbeddingProviderKind, ModelCatalog, ModelManager,
+        resolve_with_catalog,
     };
+
+    // The LRU is process-wide. Keep independent fixtures from evicting one
+    // another while asserting identity, but resolve concurrently within a test.
+    static MODELS: Mutex<()> = Mutex::const_new(());
 
     // A tiny opset-11 graph produces [token_id, attention_mask] for each
     // token. Encode just the protobuf fields used here to keep the fixture
@@ -338,6 +399,7 @@ mod tests {
     #[tokio::test]
     async fn empty_batch_is_ready_without_waiting_for_the_session() {
         use std::task::{Context, Poll, Waker};
+        let _models = MODELS.lock().await;
         let home = tempfile::tempdir().unwrap();
         let (catalog, config) = tiny_config();
         write_tiny_model(&home.path().join("models/tiny"));
@@ -345,7 +407,7 @@ mod tests {
             .await
             .unwrap();
         // Even a busy session must not make an empty batch wait for an inference worker.
-        let _busy = provider.engine.lock().unwrap();
+        let _busy = provider.engine.session.lock().await;
         let mut batch = std::pin::pin!(provider.embed_batch(&[], EmbedPurpose::Query));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(batch.as_mut().poll(&mut cx),Poll::Ready(Ok(v)) if v.is_empty()));
@@ -371,6 +433,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_ort_tokenization_prefixes_and_degraded_fallback() {
+        let _models = MODELS.lock().await;
         let home = tempfile::tempdir().unwrap();
         let (catalog, config) = tiny_config();
         let resolve = || resolve_with_catalog(home.path(), &config, &catalog);
@@ -399,6 +462,127 @@ mod tests {
         assert_eq!(p, normalize(vec![2.5, 1.0], 2).unwrap());
         std::fs::write(dir.join("tokenizer.json"), b"invalid tokenizer").unwrap();
         assert!(resolve().await.unwrap().degraded);
+    }
+
+    #[tokio::test]
+    async fn concurrent_resolves_share_one_session_across_requests_and_prefixes() {
+        let _models = MODELS.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let (catalog, config) = tiny_config();
+        let spec = catalog.resolve("tiny").unwrap();
+        write_tiny_model(&home.path().join("models/tiny"));
+        let mut alternate = config.clone();
+        alternate.query_prefix = Some("three ".to_owned());
+        let (first, second) = tokio::try_join!(
+            OnnxProvider::load(home.path(), &config, spec),
+            OnnxProvider::load(home.path(), &alternate, spec),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&first.engine, &second.engine));
+        let (a, b) = tokio::try_join!(
+            first.embed_batch(&["two"], EmbedPurpose::Query),
+            second.embed_batch(&["two"], EmbedPurpose::Query)
+        )
+        .unwrap();
+        assert_eq!(a[0], normalize(vec![1.5, 1.0], 2).unwrap());
+        assert_eq!(b[0], normalize(vec![2.5, 1.0], 2).unwrap());
+        let original = Arc::downgrade(&first.engine);
+        drop((first, second));
+        let next = OnnxProvider::load(home.path(), &config, spec)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&original.upgrade().unwrap(), &next.engine));
+
+        let mut pinned = spec.clone();
+        pinned.sha256 = Some("0".repeat(64));
+        assert!(matches!(
+            OnnxProvider::load(home.path(), &config, &pinned).await,
+            Err(EmbedError::Checksum)
+        ));
+        let recovered = OnnxProvider::load(home.path(), &config, spec)
+            .await
+            .unwrap();
+        assert_eq!(recovered.fingerprint(), next.fingerprint());
+    }
+
+    #[tokio::test]
+    async fn cache_evicts_the_least_recent_session_and_releases_missing_files() {
+        let _models = MODELS.lock().await;
+        let (catalog, config) = tiny_config();
+        let spec = catalog.resolve("tiny").unwrap();
+        let homes = std::array::from_fn::<_, 3, _>(|_| {
+            let home = tempfile::tempdir().unwrap();
+            write_tiny_model(&home.path().join("models/tiny"));
+            home
+        });
+        let load = |i: usize| OnnxProvider::load(homes[i].path(), &config, spec);
+        let first = Arc::downgrade(&load(0).await.unwrap().engine);
+        let second = Arc::downgrade(&load(1).await.unwrap().engine);
+        drop(load(0).await.unwrap());
+        drop(load(2).await.unwrap());
+        assert!(first.upgrade().is_some());
+        assert!(second.upgrade().is_none());
+        std::fs::remove_file(homes[0].path().join("models/tiny/model.onnx")).unwrap();
+        assert!(load(0).await.is_err());
+        assert!(first.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_files_and_reinstalled_models_have_independent_lifetimes() {
+        let _models = MODELS.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let (catalog, config) = tiny_config();
+        let spec = catalog.resolve("tiny").unwrap();
+        let manager = ModelManager::new(home.path());
+        write_tiny_model(local.path());
+        manager.import_local_dir(spec, local.path()).unwrap();
+        let local_config = EmbeddingConfig {
+            local_model_dir: Some(local.path().into()),
+            ..config.clone()
+        };
+        let managed = OnnxProvider::load(home.path(), &config, spec)
+            .await
+            .unwrap();
+        let external = OnnxProvider::load(home.path(), &local_config, spec)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&managed.engine, &external.engine));
+        assert_eq!(managed.fingerprint(), external.fingerprint());
+        manager.delete_model("tiny").unwrap();
+        assert!(
+            OnnxProvider::load(home.path(), &config, spec)
+                .await
+                .is_err()
+        );
+        let current = OnnxProvider::load(home.path(), &local_config, spec)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&current.engine, &external.engine));
+        manager.import_local_dir(spec, local.path()).unwrap();
+        let reinstalled = OnnxProvider::load(home.path(), &config, spec)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&managed.engine, &reinstalled.engine));
+        assert_eq!(managed.fingerprint(), reinstalled.fingerprint());
+
+        let path = local.path().join("config.json");
+        std::fs::write(&path, br#"{"hidden_size":2,"max_position_embeddings":16}"#).unwrap();
+        let changed = OnnxProvider::load(home.path(), &local_config, spec)
+            .await
+            .unwrap();
+        assert_ne!(changed.fingerprint(), external.fingerprint());
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            OnnxProvider::load(home.path(), &local_config, spec)
+                .await
+                .is_err()
+        );
+        write_tiny_model(local.path());
+        let restored = OnnxProvider::load(home.path(), &local_config, spec)
+            .await
+            .unwrap();
+        assert_eq!(restored.fingerprint(), external.fingerprint());
     }
 
     #[test]

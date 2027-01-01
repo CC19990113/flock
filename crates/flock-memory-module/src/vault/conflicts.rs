@@ -345,31 +345,28 @@ pub(super) async fn handler(
     payload: Payload<ReviewRequest>,
 ) -> Result<Response> {
     let Json(req) = payload.map_err(invalid_json)?;
+    let preview = matches!(req.action, Action::Preview);
     let tag = condition(&headers)?;
     let store_state = Arc::clone(&state);
-    let report =
-        blocking(move || VaultStore::from_state(&store_state).review_conflicts(req, tag.as_deref()))
-            .await?;
+    let report = blocking(move || {
+        VaultStore::from_state(&store_state).review_conflicts(req, tag.as_deref())
+    })
+    .await?;
+    if !preview || report.conflicts.is_empty() {
+        return Ok(tagged(&report.etag, &report));
+    }
+    // A workspace note can appear in both a title group and a topic group.
+    let mut seen = BTreeSet::new();
     let notes = report
         .conflicts
         .iter()
         .flatten()
+        .filter(|note| seen.insert(&note.id))
         .map(|note| refiner::RefineNote {
             id: note.id.clone(),
             content: note.content.clone(),
         })
         .collect();
-    let outcome = super::refiner_for(&state)
-        .refine_conflicts(
-            &refiner::ConflictsRefineInput { notes },
-            refiner::ConflictAdviceResponse::default,
-        )
-        .await;
-    let mut body = serde_json::to_value(&report)
-        .map_err(|_| MemoryError::internal("could not serialize conflict report"))?;
-    if let Some(advisory) = super::keep_refiner_advisory(outcome) {
-        body["refiner"] = serde_json::to_value(advisory)
-            .map_err(|_| MemoryError::internal("could not serialize refiner advice"))?;
-    }
-    Ok(tagged(&report.etag, &body))
+    let input = refiner::ConflictsRefineInput { notes };
+    Ok(refinement::preview(&state, &report.etag, &report, input).await)
 }

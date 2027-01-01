@@ -87,6 +87,7 @@ pub struct AvailablePeer {
 pub struct LocalModelView {
     pub endpoint: String,
     pub model: String,
+    pub timeout_secs: u64,
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,
 }
@@ -173,7 +174,7 @@ impl Config {
         let agent = &self.flock_agent;
         if !(1..=120).contains(&agent.timeout_secs)
             || ((self.mode == RefinerMode::FlockAgent || !agent.peer_id.is_empty())
-                && !valid_id(&agent.peer_id))
+                && !valid_peer(&agent.peer_id))
         {
             return Err(RefinerError::InvalidConfig);
         }
@@ -187,6 +188,7 @@ impl Config {
             local_model: LocalModelView {
                 endpoint: self.local_model.endpoint,
                 model: self.local_model.model,
+                timeout_secs: self.local_model.timeout_secs,
                 has_api_key: key.is_some(),
                 api_key_hint: key.map(|k| {
                     // Keys are validated as printable ASCII before use.
@@ -240,6 +242,10 @@ pub(super) fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+pub(super) fn valid_peer(value: &str) -> bool {
+    valid_id(value) && !value.eq_ignore_ascii_case("human") && !value.eq_ignore_ascii_case("all")
 }
 
 impl LocalModelConfig {
@@ -308,17 +314,21 @@ impl LocalModelConfig {
         credentials: &'a Credentials,
     ) -> Result<Option<&'a str>, RefinerError> {
         // A vault config edit must never forward the old credential to another host.
-        let namespace = credentials.get(NAMESPACE).and_then(Value::as_object);
-        let endpoint = namespace
-            .and_then(|fields| fields.get(KEY_ENDPOINT).and_then(Value::as_str))
-            .or_else(|| credentials.get(LEGACY_KEY_ENDPOINT).and_then(Value::as_str));
-        if endpoint != Some(&self.endpoint) {
+        // Endpoint and key must come from the same generation of the file.
+        let (endpoint, key) = match credentials.get(NAMESPACE) {
+            Some(namespace) => {
+                let fields = namespace.as_object().ok_or(RefinerError::Storage)?;
+                (fields.get(KEY_ENDPOINT), fields.get(KEY))
+            }
+            None => (
+                credentials.get(LEGACY_KEY_ENDPOINT),
+                credentials.get(LEGACY_KEY),
+            ),
+        };
+        if endpoint.and_then(Value::as_str) != Some(self.endpoint.as_str()) {
             return Ok(None);
         }
-        namespace
-            .and_then(|fields| fields.get(KEY))
-            .or_else(|| credentials.get(LEGACY_KEY))
-            .map(|value| checked_key(value.as_str().ok_or(RefinerError::InvalidConfig)?))
+        key.map(|value| checked_key(value.as_str().ok_or(RefinerError::InvalidConfig)?))
             .transpose()
     }
 
@@ -343,6 +353,7 @@ fn stage_json(
     check_vault_path(root, &path).map_err(|_| RefinerError::Storage)?;
     fs::create_dir_all(root).map_err(|_| RefinerError::Storage)?;
     checked_file_exists(root, &path, limit)?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
@@ -374,10 +385,29 @@ pub(super) fn save(
         flock_agent: update.flock_agent,
     };
     config.validate()?;
-    let mut credentials = read_credentials(memory_dir)?;
+    let new_key = update
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    let absent_clear = update.clear_api_key
+        && !checked_file_exists(memory_dir, &memory_dir.join(CREDENTIALS), MAX_CREDENTIALS)?;
+    let _credentials_lock = if !absent_clear && (update.clear_api_key || new_key.is_some()) {
+        Some(crate::lock_credentials(memory_dir).map_err(|_| RefinerError::Storage)?)
+    } else {
+        None
+    };
+    let mut credentials = if absent_clear {
+        Credentials::new()
+    } else {
+        read_credentials(memory_dir)?
+    };
     let changed = if update.clear_api_key {
         let mut removed = false;
-        if let Some(namespace) = credentials.get_mut(NAMESPACE).and_then(Value::as_object_mut) {
+        if let Some(namespace) = credentials
+            .get_mut(NAMESPACE)
+            .and_then(Value::as_object_mut)
+        {
             removed |= namespace.remove(KEY).is_some();
             removed |= namespace.remove(KEY_ENDPOINT).is_some();
             if namespace.is_empty() {
@@ -387,12 +417,7 @@ pub(super) fn save(
         removed |= credentials.remove(LEGACY_KEY).is_some();
         removed |= credentials.remove(LEGACY_KEY_ENDPOINT).is_some();
         removed
-    } else if let Some(key) = update
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-    {
+    } else if let Some(key) = new_key {
         config.local_model.url()?;
         let namespace = credentials
             .entry(NAMESPACE)

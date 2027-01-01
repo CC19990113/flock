@@ -2,6 +2,9 @@ use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
 use serde_json::{Value, json};
 use std::{fs, process::Command};
 
+#[path = "semantic_cli/sidecar.rs"]
+mod sidecar;
+
 fn cli(home: &std::path::Path, args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_flock-memory"))
         .env_remove("FLOCK_MEMORY_DIR")
@@ -42,6 +45,131 @@ fn fixture() -> tempfile::TempDir {
     fs::create_dir_all(home.path().join("memory")).unwrap();
     home
 }
+
+#[test]
+fn onnx_search_skips_cold_start_outside_cached_partitions_but_keeps_hash_fallback() {
+    let home = fixture();
+    let run = |args: &[&str]| cli(home.path(), args);
+    let settings = home.path().join("memory/embedding.json");
+    // The model is deliberately absent. Resolving it would switch to Hash,
+    // so the reported provider lets us check the fast path without a timer.
+    let onnx = json!({
+        "provider": "onnx", "model": "multilingual-e5-small", "dimensions": 384,
+        "history_workspaces": ["/one/app"], "background": false
+    });
+    let search = |ws: &str, history: bool| {
+        let mut args = vec!["search", "orchard", "--workspace", ws];
+        if history {
+            args.push("--history");
+        }
+        run(&args)
+    };
+    let no_vectors = |result: Value| {
+        assert_eq!(result["retrieval_meta"]["provider"], "onnx", "{result}");
+        assert_eq!(result["retrieval_meta"]["degraded_reason"], "no_cached_vectors");
+        assert_eq!(result["retrieval"], "lexical");
+    };
+    fs::write(&settings, onnx.to_string()).unwrap();
+    no_vectors(search("/one/app", true));
+    assert!(!home.path().join("memory/.embedding-v1.sqlite3").exists());
+
+    run(&["embed-config", "--provider", "hash", "--dimensions", "384", "--json"]);
+    assert_eq!(run(&["embed-backfill", "--history"])["embedded"], 1);
+    fs::write(&settings, onnx.to_string()).unwrap();
+    no_vectors(search("/two/app", true));
+    no_vectors(search("/one/app", false));
+    let combined = search("/one/app", true);
+    assert_eq!(combined["history"]["retrieval"], "hybrid", "{combined}");
+    assert_eq!(combined["retrieval_meta"]["provider"], "hash");
+
+    run(&["embed-config", "--provider", "hash", "--dimensions", "384", "--json"]);
+    run(&[
+        "save", "--scope", "workspace", "--workspace", "/one/app", "--type", "project",
+        "--id", "trees", "--content", "orchard", "--json",
+    ]);
+    assert_eq!(run(&["embed-backfill"])["embedded"], 1);
+    fs::write(&settings, onnx.to_string()).unwrap();
+    no_vectors(search("/two/app", false));
+    let matched = search("/one/app", false);
+    assert_eq!(matched["retrieval"], "hybrid", "{matched}");
+    assert_eq!(matched["retrieval_meta"]["provider"], "hash");
+    assert_eq!(matched["notes"][0]["id"], "trees");
+}
+
+#[test]
+fn hash_backfill_respects_explicit_opt_in_and_the_associated_history_index() {
+    let home = fixture();
+    let run = |args: &[&str]| cli(home.path(), args);
+    let status = || run(&["embed-status", "--json"]);
+    for current in [status(), run(&["embed-config", "--json"])] {
+        assert_eq!(current["configured"], false, "{current}");
+        assert_eq!(current["ready"], false);
+    }
+    assert!(!home.path().join("memory/embedding.json").exists());
+    let search = || run(&["search", "orchard", "--workspace", "/one/app", "--history"]);
+    assert_eq!(
+        search()["retrieval_meta"]["degraded_reason"],
+        "unconfigured"
+    );
+    run(&[
+        "save",
+        "--scope",
+        "workspace",
+        "--workspace",
+        "/one/app",
+        "--type",
+        "project",
+        "--id",
+        "trees",
+        "--content",
+        "orchard",
+        "--json",
+    ]);
+    let selected = run(&[
+        "embed-config",
+        "--provider",
+        "hash",
+        "--history-workspace",
+        "/one/app",
+        "--history-workspace",
+        "/one/app",
+        "--json",
+    ]);
+    assert_eq!(selected["configured"], true);
+    assert_eq!(selected["ready"], true);
+    assert_eq!(selected["config"]["provider"], "hash");
+    assert!(selected["config"]["endpoint"].is_null());
+    assert_eq!(selected["vault"]["pending"], 1);
+    assert_eq!(selected["history"]["pending"], 1);
+    assert_eq!(selected["history"]["workspaces"], json!(["/one/app"]));
+    assert_eq!(run(&["embed-backfill"])["embedded"], 1);
+    assert_eq!(run(&["embed-backfill", "--history"])["embedded"], 1);
+    let after = status();
+    for layer in ["vault", "history"] {
+        assert_eq!(after[layer]["embedded"], 1);
+        assert_eq!(after[layer]["pending"], 0);
+    }
+    let result = search();
+    assert_eq!(result["retrieval"], "hybrid");
+    assert_eq!(result["retrieval_meta"]["provider"], "hash");
+    assert_eq!(result["notes"][0]["id"], "trees");
+    assert_eq!(result["history"]["retrieval"], "hybrid");
+
+    let all = run(&["embed-config", "--all-history-workspaces", "--json"]);
+    assert_eq!(all["history"]["workspaces_mode"], "all");
+    assert_eq!(all["history"]["total"], 2);
+    assert_eq!(run(&["embed-backfill", "--history"])["embedded"], 2);
+    let one = run(&["embed-config", "--history-workspace", "/two/app", "--json"]);
+    assert_eq!(one["history"]["workspaces_mode"], "selected");
+    assert_eq!(one["history"]["workspaces"], json!(["/two/app"]));
+    assert_eq!(search()["history"]["retrieval"], "default");
+    let off = run(&["embed-config", "--disable-history", "--json"]);
+    assert_eq!(off["history"]["enabled"], false);
+    assert_eq!(off["history"]["total"], 0);
+    assert_eq!(off["vault"]["embedded"], 1);
+    assert_eq!(search()["history"]["retrieval"], "default");
+}
+
 #[test]
 fn combined_search_keeps_history_scoped_and_out_of_startup() {
     let home = fixture();
@@ -207,6 +335,10 @@ fn vectors_respect_revision_visibility_and_context_opt_in() {
     let home = fixture();
     let rx = model(home.path());
     let run = |args: &[&str]| cli(home.path(), args);
+    // The legacy config fixture deliberately has an endpoint and no provider field.
+    let status = run(&["embed-status", "--json"]);
+    assert_eq!(status["config"]["provider"], "http");
+    assert!(rx.try_recv().is_err(), "status must not trigger inference");
     let save = |id: &str, scope: &str, body: &str, draft: bool| {
         let mut args = vec![
             "save",
@@ -248,11 +380,24 @@ fn vectors_respect_revision_visibility_and_context_opt_in() {
     };
     assert_eq!(search()["notes"].as_array().unwrap().len(), 1);
     assert_eq!(context()["context"], "");
+    run(&[
+        "embed-config",
+        "--minimum-cosine",
+        "1",
+        "--context-minimum-cosine",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(context()["note_ids"], json!(["live"]));
+    run(&["embed-config", "--disable-context", "--json"]);
+    assert_eq!(context()["context"], "");
+    assert_eq!(
+        search()["notes"][0]["score_breakdown"]["semantic_score"],
+        1.0
+    );
     let path = home.path().join("memory/embedding.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    config["context_minimum_cosine"] = json!(0.95);
-    fs::write(&path, config.to_string()).unwrap();
-    assert_eq!(context()["note_ids"], json!(["live"]));
+    config["context_minimum_cosine"] = json!(1.0);
     config["revision"] = json!("two");
     fs::write(&path, config.to_string()).unwrap();
     assert_eq!(search()["retrieval"], "lexical");
@@ -298,6 +443,12 @@ fn disconnected_model_preserves_cache_and_falls_back_to_local_search() {
     drop(rx);
     let search = run(&["search", "SQLite", "--workspace", "/one/app"]);
     assert_eq!(search["retrieval"], "lexical");
+    assert_eq!(
+        search["retrieval_meta"]["degraded_reason"],
+        "provider_unavailable"
+    );
+    assert_eq!(search["retrieval_meta"]["provider"], "http");
+    assert_eq!(search["notes"][0]["score_breakdown"]["lexical_rank"], 1);
     assert_eq!(search["notes"][0]["id"], "db");
     let result = run(&["search", "orchard", "--workspace", "/one/app", "--history"]);
     assert_eq!(result["history"]["retrieval"], "default");
