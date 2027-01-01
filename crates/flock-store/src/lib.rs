@@ -7,6 +7,7 @@ pub mod github;
 mod goals;
 mod projection;
 mod room_approvals;
+mod room_channels;
 mod schedules;
 mod webhooks;
 mod worktrees;
@@ -15,6 +16,7 @@ pub use command_log::*;
 pub use diagnostics::*;
 pub use diagnostic_sink::*;
 pub use projection::ProjectionLockLease;
+pub use room_channels::RoomChannelRole;
 pub use webhooks::WEBHOOKS_SCHEMA_VERSION;
 
 use flock_core::{
@@ -214,6 +216,7 @@ impl FlockStore {
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL,
                 token_usage_json TEXT,
+                channel_id TEXT NOT NULL DEFAULT 'main',
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
 
@@ -548,6 +551,7 @@ impl FlockStore {
         github::init(&conn)?;
         webhooks::init_webhooks_schema(&conn)?;
         room_approvals::init_room_approvals_schema(&conn)?;
+        room_channels::init_room_channels_schema(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",
@@ -1667,6 +1671,14 @@ impl FlockStore {
     }
 
     fn insert_message_on(conn: &Connection, msg: &ChatMessage) -> Result<()> {
+        Self::insert_message_in_channel_on(conn, msg, flock_core::MAIN_CHANNEL_ID)
+    }
+
+    fn insert_message_in_channel_on(
+        conn: &Connection,
+        msg: &ChatMessage,
+        channel_id: &str,
+    ) -> Result<()> {
         let attachments_json = serde_json::to_string(&msg.attachments)?;
         let token_usage_json = msg
             .token_usage
@@ -1675,8 +1687,8 @@ impl FlockStore {
             .transpose()?;
         conn.execute(
             &format!(
-                "INSERT INTO messages ({MESSAGE_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+                "INSERT INTO messages ({MESSAGE_COLUMNS}, channel_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
             ),
             params![
                 msg.id,
@@ -1688,7 +1700,8 @@ impl FlockStore {
                 msg.hop_count,
                 attachments_json,
                 msg.created_at,
-                token_usage_json
+                token_usage_json,
+                channel_id
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1905,17 +1918,26 @@ impl FlockStore {
         Ok(out)
     }
 
+    /// Room-wide history across all channels, retained for existing callers.
     pub fn list_room_messages(&self, room_id: &str, limit: usize) -> Result<Vec<ChatMessage>> {
-        let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS}
              FROM messages WHERE room_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2"
         );
+        self.recent_messages(&sql, params![room_id, limit as i64])
+    }
+
+    fn recent_messages(
+        &self,
+        sql: &str,
+        bindings: impl rusqlite::Params,
+    ) -> Result<Vec<ChatMessage>> {
+        let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(&sql)
+            .prepare(sql)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![room_id, limit as i64], row_to_message)
+            .query_map(bindings, row_to_message)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
