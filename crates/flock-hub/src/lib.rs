@@ -420,6 +420,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(routes::post_human_message),
         )
         .route(
+            "/api/v1/rooms/{id}/ai-handoff",
+            get(routes::get_room_ai_handoff).put(routes::put_room_ai_handoff),
+        )
+        .route(
             "/api/v1/rooms/{id}/pause",
             post(routes::pause_room),
         )
