@@ -83,6 +83,14 @@ pub struct HandoffSnapshot<'a> {
     pub in_flight: std::collections::HashMap<String, u32>,
 }
 
+/// A direct answer can have no local delivery when its requester lives on
+/// another Hub. An already dispatched mention has no delivery either, but
+/// its transcript must never be promoted to a direct answer.
+pub enum NativeReplyRoute<'a> {
+    Direct(Option<&'a DeliveryRecord>),
+    Handoff,
+}
+
 const DEPRECATED_PEER_IDS: [&str; 15] = [
     "workbuddy",
     "workbuddy_ai",
@@ -1895,8 +1903,12 @@ impl FlockStore {
         return_delivery: Option<&DeliveryRecord>,
         decide: impl FnOnce(&HandoffSnapshot) -> (Vec<DeliveryRecord>, Option<ChatMessage>),
     ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
+        let route = match return_delivery {
+            Some(back) => NativeReplyRoute::Direct(Some(back)),
+            None => NativeReplyRoute::Handoff,
+        };
         self.publish_handoff_reply_with_updates(
-            reply, started_at, local_node_id, return_delivery, &mut Vec::new(), decide,
+            reply, started_at, local_node_id, route, &mut Vec::new(), decide,
         )
     }
 
@@ -1905,7 +1917,7 @@ impl FlockStore {
         reply: &ChatMessage,
         started_at: i64,
         local_node_id: &str,
-        return_delivery: Option<&DeliveryRecord>,
+        route: NativeReplyRoute<'_>,
         refreshed: &mut Vec<String>,
         decide: impl FnOnce(&HandoffSnapshot) -> (Vec<DeliveryRecord>, Option<ChatMessage>),
     ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
@@ -1930,6 +1942,10 @@ impl FlockStore {
         };
         let enabled = Self::room_ai_handoff_enabled_on(&tx, &reply.room_id)?;
         let source = room_handoffs::HandoffSource::resolve(&tx, reply, &Default::default())?;
+        let return_delivery = match route {
+            NativeReplyRoute::Direct(back) => back,
+            NativeReplyRoute::Handoff => None,
+        };
         let same_result = Self::matching_return_on(
             &tx,
             reply,
@@ -1996,9 +2012,13 @@ impl FlockStore {
                 Self::insert_delivery_on(&tx, delivery, None)?;
             }
             deliveries = Self::deliveries_for_message_on(&tx, &reply.id)?;
+            // Keep a suppressed mention visible without turning a tool
+            // echo or a blocked handoff into the coordinator's answer.
+            let transcript = deliveries.is_empty() && matches!(route, NativeReplyRoute::Handoff);
             room_requests::record_request_on(
                 &tx, reply, &channel_id, &deliveries, &room_requests::RequestOrigin {
                     local_node_id: (!local_node_id.is_empty()).then_some(local_node_id),
+                    purpose: transcript.then_some("message"),
                     ..Default::default()
                 },
             )?;

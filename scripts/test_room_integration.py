@@ -65,6 +65,7 @@ REQUIRED = {
     "store": ["independent_sqlite_connections_converge_under_concurrent_ab_ba_creation",
               "t01_unknown_history_never_gains_ownership_or_runs_an_automatic_handoff",
               "t10_concurrent_explicit_and_native_replies_have_one_result_and_one_receipt",
+              "t16_cross_channel_tool_and_body_share_a_turn_but_independent_quotes_do_not",
               "t17_opposite_live_transfers_share_one_round_but_not_another_topic_or_request",
               "t18_concurrent_retry_and_proposal_check_source_and_persist_clear_authority",
               "legacy_rooms_migrate_idempotently_and_keep_the_revision_after_reopening",
@@ -78,6 +79,7 @@ REQUIRED = {
     "default": ["t02_confirm_scoped_targets_revalidate_members_and_replay_once",
                 "rc03_only_s2_claims_in_either_listener_order",
                 "t03_ack_requires_the_readers_store_session_channel_and_attempt",
+                "t03_tail_or_foreign_waiter_does_not_block_older_push",
                 "t04_same_millisecond_requests_keep_deadlines_models_workspaces_and_parents",
                 "member_removed_before_final_gate_check_leaves_no_channel_message_or_delivery",
                 "concurrent_first_sends_use_publication_order_for_channel_cursor_and_hops",
@@ -87,14 +89,22 @@ REQUIRED = {
                 "t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance",
                 "t06_second_insert_rolls_back_everything_and_same_confirmed_operation_can_retry",
                 "t07_201_unread_in_order_across_restarts_without_replaying_taken_items",
+                "t07_room_wait_from_tail_does_not_starve_older_pull",
                 "t08_pull_keeps_bound_session_across_both_pause_orders_and_reboot",
+                "t08_same_timestamp_resume_releases_old_pull_and_dropped_reader_wakes_new_pull",
                 "t09_pause_cancel_and_stop_between_reservation_and_runtime_receipt",
+                "t09_room_ack_cannot_reclaim_started_or_uncertain_push",
                 "t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usage_once",
                 "t12_rest_and_mcp_distinguish_receipts_from_history_beyond_1000_deliveries",
                 "t13_realtime_history_supplement_stop_and_independent_quote",
                 "t15_channel_search_source_jump_and_tied_history_pages_after_main_flood",
                 "t16_body_then_late_tool_same_turn_starts_beta_once",
                 "t17_two_http_senders_converge_on_one_channel_round_and_verified_summary_source",
+                "t17_review_return_mixed_resumes_a_new_turn_for_later_mentions",
+                "t17_review_return_does_not_restart_already_finished_coordinator",
+                "t17_review_return_mixed_reopens_without_replaying_or_sharing_late_attachments",
+                "t17_review_return_for_explicit_request_with_automatic_mentions_off",
+                "t17_review_return_mixed_and_standalone_cannot_both_be_confirmed",
                 "t18_http_mcp_omitted_round_fields_cannot_bypass_the_coordinator_or_revive_a_clear",
                 "t19_request_goal_replay_partial_retry_review_and_result_survive_reopen",
                 "t20_t21_paired_hubs_reconnect_and_replay_once",
@@ -123,6 +133,16 @@ def check_demo(text, folder):
         raise ValueError("missing real Desktop component result")
     local = {e["event"]: e["data"] for e in trace["events"]}
     final = local["final_delivery"]
+    messages = [e["data"] for e in trace["events"] if e["event"] == "ws_history"]
+    answers = [m["id"] for m in messages if m["request_id"] == final["request_id"]
+               and m["purpose"] in ("answer", "final")]
+    starts = [e["data"] for e in trace["events"] if e["event"] == "start"]
+    finishes = [e["data"]["delivery_id"] for e in trace["events"] if e["event"] == "finish"]
+    if (answers != [trace["result"]] or local["summary"]["source_message_id"] != trace["review"]
+            or len(starts) != sum(trace["starts"].values()) or len(set(finishes)) != len(starts)
+            or sorted(s["delivery_id"] for s in starts) != sorted(finishes)
+            or any(s["attempt"] != 1 or s["cwd"] != "project-" + s["room"] for s in starts)):
+        raise ValueError("inconsistent message, session or execution records")
     if (trace["starts"] != {"Claude-R": 5, "Claude-S": 1, "C1": 0, "C2": 2, "pi": 0, "dsh": 0}
             or local["observers"]["claimed"] or final["count"] != 1
             or final["message_id"] != trace["result"] or final["source_message_id"] != trace["review"]
@@ -137,6 +157,9 @@ def check_demo(text, folder):
     if (fed["starts"] != {"worker:dsh/D2": 1, "worker:dsh/D3": 0, "dsh/D1": 1}
             or fed["cloud_claims"] != 2 or events["capabilities"]["wrong_deliveries"] != 0
             or events["reconnected"]["deliveries"] != 1 or events["progress"]["human_receipts"] != 0
+            or events["inject_prompt"]["remote_delivery_id"] != events["submit"]["remote_delivery_id"]
+            or events["reconnected"]["remote_delivery_id"] != events["submit"]["remote_delivery_id"]
+            or events["final"]["turn_id"] != events["submit"]["delivery_id"]
             or events["final"]["count"] != 1 or events["final"]["status"] != "delivered"
             or events["final"]["reply_to"] != events["submit"]["message_id"]
             or statuses != {"cloud-test": "delivered", "dsh": "failed", "worker:dsh": "remote_waiting"}

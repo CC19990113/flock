@@ -17,7 +17,9 @@ use flock_core::{
     SendMessageResponse, SessionRef, SessionStrategy, TargetRoute, TokenUsage, WsAdapterTransport,
     WsUiEvent, is_new_session_key, now_unix_ms, now_unix_secs,
 };
-use flock_store::{AWAITING_DISPATCH_START, LOCAL_HANDOFF_PREFIX, LOCAL_PULL_PENDING};
+use flock_store::{
+    AWAITING_DISPATCH_START, LOCAL_HANDOFF_PREFIX, LOCAL_PULL_PENDING, NativeReplyRoute,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -3864,7 +3866,7 @@ fn publish_handoff(
     reply: &ChatMessage,
     started_at: i64,
     local_node_id: &str,
-    back: Option<&DeliveryRecord>,
+    route: NativeReplyRoute<'_>,
     mut targets: Vec<HandoffTarget>,
 ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
     let publication = state.hub_inbox.publication(&reply.room_id);
@@ -3896,7 +3898,7 @@ fn publish_handoff(
         reply,
         started_at,
         local_node_id,
-        back,
+        route,
         &mut refreshed,
         |snapshot| {
             // The query scopes this set to the same author, session and dispatch.
@@ -4134,20 +4136,27 @@ async fn publish_native_reply(
     let node = state.federation.config_snapshot().await.node_id;
     // A directed handoff is a question. Its answer must resume the
     // requesting session, not turn the question itself into a final return.
-    let back = if targets.is_empty() {
-        direct_return_route(state, &reply_msg).await?
+    let back;
+    let route = if targets.is_empty() {
+        back = direct_return_route(state, &reply_msg).await?;
+        NativeReplyRoute::Direct(back.as_ref())
     } else {
-        None
+        NativeReplyRoute::Handoff
     };
+    let directed_handoff = matches!(route, NativeReplyRoute::Handoff);
     let (published, deliveries, notice) = publish_handoff(
         state,
         &reply_msg,
         dispatch_started_at,
         &node,
-        back.as_ref(),
+        route,
         targets,
     )?;
-    let local_only = deliveries.iter().any(|d| d.target_peer != "human") || notice.is_some();
+    // A tool may already have dispatched all mentions. Never mirror the
+    // remaining transcript as a second PeerReply to a linked Hub.
+    let local_only = directed_handoff
+        || deliveries.iter().any(|d| d.target_peer != "human")
+        || notice.is_some();
     if published {
         state.broadcast_message_created(reply_msg.clone());
     }

@@ -282,6 +282,7 @@ impl Hub {
             "reply_to",
             "request_id",
             "root_request_id",
+            "purpose",
             "parent_turn_id",
             "turn_id",
             "return_peer",

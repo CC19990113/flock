@@ -188,7 +188,10 @@ async fn success(h: &mut Hub, audit: &mut Trace) -> (String, String) {
     audit.end(&h.finish(first, Ok(MENTION)).await, Some(MENTION));
     let mention = h.message("R", MENTION);
     assert!(h.deliveries(&mention.id).is_empty());
-    audit.message(&h.check_message("R", &mention.id).await);
+    let echoed = h.check_message("R", &mention.id).await;
+    assert_eq!(echoed["purpose"], "message");
+    assert_eq!(echoed["targets"], json!([]));
+    audit.message(&echoed);
     let turn = h.next().await;
     audit.start(&turn, "C2", qid);
     assert_eq!(turn.req.messages[0].hop_count, 1);
@@ -253,13 +256,12 @@ async fn success(h: &mut Hub, audit: &mut Trace) -> (String, String) {
         .unwrap()
         .iter()
         .filter(|m| {
-            m["request_id"] == root
-                && m["targets"] == json!(["human"])
-                && matches!(m["purpose"].as_str(), Some("answer" | "final"))
+            m["request_id"] == root && matches!(m["purpose"].as_str(), Some("answer" | "final"))
         })
         .collect();
     assert_eq!(finals.len(), 1, "{page}");
     assert_eq!(finals[0]["id"], result.id);
+    assert_eq!(finals[0]["targets"], json!(["human"]));
     assert_eq!(finals[0]["deliveries"][0]["status"], "delivered");
     audit.message(&row);
     audit.event(

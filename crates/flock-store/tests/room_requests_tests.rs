@@ -521,6 +521,27 @@ fn t16_cross_channel_tool_and_body_share_a_turn_but_independent_quotes_do_not() 
             (vec![], None)
         })
         .unwrap();
+    let transcript = store.room_request("r", "fallback").unwrap().unwrap();
+    assert_eq!(transcript.purpose.as_deref(), Some("message"));
+    assert_eq!(transcript.root_request_id, "root");
+    // A real answer may still have no local route, e.g. a remote
+    // requester. Prior handoffs alone cannot decide its purpose.
+    let direct = message("remote-answer", "claude", Some("root"));
+    store
+        .publish_handoff_reply_with_updates(
+            &direct,
+            42,
+            "local",
+            flock_store::NativeReplyRoute::Direct(None),
+            &mut Vec::new(),
+            |snapshot| {
+                assert_eq!(snapshot.previous, ["codex"]);
+                (vec![], None)
+            },
+        )
+        .unwrap();
+    let answer = store.room_request("r", "remote-answer").unwrap().unwrap();
+    assert_eq!(answer.purpose.as_deref(), Some("answer"));
     let quoted = message("quote", "human", Some("root"));
     publish(
         &store,
