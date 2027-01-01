@@ -1,6 +1,11 @@
 import { Badge } from "@/components/ui/badge";
 import type { MemoryRetrieval, MemoryScoreBreakdown } from "./memoryModelApi";
 
+export function hasRenderableScoreBreakdown(score?: MemoryScoreBreakdown) {
+  return Boolean(score && [score.lexical_rank, score.semantic_score, score.rrf_score]
+    .some(value => value != null && Number.isFinite(value)));
+}
+
 export function RetrievalBadge({ retrieval }: { retrieval?: MemoryRetrieval }) {
   if (!retrieval || !["hybrid", "lexical_fallback"].includes(retrieval.mode)
     || typeof retrieval.provider !== "string" || typeof retrieval.model_id !== "string") return null;
@@ -22,7 +27,7 @@ export function ScoreBreakdownPill({ score, locale = "zh" }: {
   score?: MemoryScoreBreakdown;
   locale?: "zh" | "en";
 }) {
-  if (!score) return null;
+  if (!score || !hasRenderableScoreBreakdown(score)) return null;
   const { lexical_rank: rank, semantic_score: semantic, rrf_score: rrf } = score;
   const parts = [];
   if (rank != null && Number.isFinite(rank)) parts.push((locale === "zh" ? "词法 #" : "Lexical #") + rank);

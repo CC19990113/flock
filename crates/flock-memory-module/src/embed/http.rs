@@ -1,7 +1,8 @@
 //! OpenAI-compatible embedding client and private credential storage.
 
 use super::{
-    EmbedError, EmbedPurpose, EmbeddingConfig, EmbeddingConfigUpdate, EmbeddingProviderKind,
+    catalog::ModelCatalog, EmbedError, EmbedPurpose, EmbeddingConfig, EmbeddingConfigUpdate,
+    EmbeddingProviderKind,
     Result, model_manager::check_path, normalize,
 };
 use flock_sessiongraph::vault::scan_for_secrets;
@@ -26,6 +27,22 @@ pub(super) fn client_builder() -> reqwest::ClientBuilder {
         )
         .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+}
+
+fn catalog_prefix(model: &str, query: bool) -> String {
+    let catalog = ModelCatalog::default();
+    catalog
+        .entries()
+        .iter()
+        .find(|spec| spec.id == model)
+        .map(|spec| {
+            if query {
+                spec.query_prefix.clone()
+            } else {
+                spec.passage_prefix.clone()
+            }
+        })
+        .unwrap_or_default()
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -307,8 +324,14 @@ impl HttpProvider {
             endpoint,
             model: config.model.clone(),
             dimensions: config.dimensions,
-            query_prefix: config.query_prefix.clone().unwrap_or_default(),
-            passage_prefix: config.passage_prefix.clone().unwrap_or_default(),
+            query_prefix: config
+                .query_prefix
+                .clone()
+                .unwrap_or_else(|| catalog_prefix(&config.model, true)),
+            passage_prefix: config
+                .passage_prefix
+                .clone()
+                .unwrap_or_else(|| catalog_prefix(&config.model, false)),
         })
     }
 
@@ -531,6 +554,30 @@ mod tests {
         ] {
             assert!(validate_endpoint(&format!("https://example.org{suffix}")).is_err());
         }
+    }
+
+    #[test]
+    fn http_provider_resolves_catalog_prefixes_but_preserves_explicit_empty_values() {
+        let home = tempfile::tempdir().unwrap();
+        let config = EmbeddingConfig {
+            provider: EmbeddingProviderKind::Http,
+            endpoint: Some("https://embedding.example/v1/embeddings".into()),
+            model: "multilingual-e5-small".into(),
+            dimensions: 384,
+            ..Default::default()
+        };
+        let provider = HttpProvider::new(home.path(), &config).unwrap();
+        assert_eq!(provider.query_prefix, "query: ");
+        assert_eq!(provider.passage_prefix, "passage: ");
+
+        let explicit_empty = EmbeddingConfig {
+            query_prefix: Some(String::new()),
+            passage_prefix: Some(String::new()),
+            ..config
+        };
+        let provider = HttpProvider::new(home.path(), &explicit_empty).unwrap();
+        assert_eq!(provider.query_prefix, "");
+        assert_eq!(provider.passage_prefix, "");
     }
 
     #[cfg(unix)]

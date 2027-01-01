@@ -1,10 +1,35 @@
+import type { ComponentProps, ReactNode } from "react";
 import { RetrievalBadge, ScoreBreakdownPill } from "../../src/components/memory/MemoryRetrievalBadges";
+import { MemoryFeed } from "../../src/components/memory/MemoryFeed";
 import { MemoryVaultPanel } from "../../src/components/memory/MemoryVaultPanel";
 import { keyboardHost } from "./shared/keyboardHost";
 import { renderToStaticMarkup } from "react-dom/server";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { readFeedPage } from "../../src/features/sessiongraph/query/model/feed";
-import type { SessionGraphSearchResponse } from "../../src/types";
+import type { SessionGraphRecallResponse, SessionGraphSearchResponse, SessionGraphStatusResponse } from "../../src/types";
+
+vi.mock("../../src/PreferencesContext", () => {
+  const sessiongraph = new Proxy({
+    quickQueries: [],
+    signalBm25: "OLD_BM25",
+    signalVec: "OLD_VEC",
+    signalExactAnd: "OLD_EXACT",
+    signalCoverage: "OLD_COVERAGE",
+  }, {
+    get: (target, key: string | symbol) => key in target ? target[key as keyof typeof target] : String(key),
+  });
+  return {
+    usePreferences: () => ({
+      t: { sessiongraph },
+      resolvedLocale: "zh-CN",
+      reducedMotion: true,
+    }),
+  };
+});
+
+vi.mock("../../src/components/ui/Tooltip", () => ({
+  UiTooltip: ({ children }: { children: ReactNode }) => children,
+}));
 
 const retrieval = { mode: "hybrid", provider: "onnx", model_id: "group/model" } as const;
 const score = { lexical_rank: 0, semantic_score: 0.84, rrf_score: 0.0321 };
@@ -58,6 +83,71 @@ it("shows provider, fallback reason and only finite scores, including zero", () 
   for (const part of ["Lexical #0", "Semantic 0.84", "RRF 0.0321"]) expect(pill).toContain(part);
   expect(render(<ScoreBreakdownPill score={{ semantic_score: 0 }} />)).toContain("语义 0");
   expect(render(<ScoreBreakdownPill score={{ rrf_score: 0.00001 }} />)).toContain("RRF 0.00001");
+});
+
+it("hides legacy match signal pills when a finite score breakdown is rendered", () => {
+  const response: SessionGraphRecallResponse = {
+    operation: "recall", total: 1, truncated: false, totalChars: 8, estimatedTokens: 2,
+    cards: [{
+      source: "local", sessionId: "one", workspace: "project", time: 7, chunkIdx: 1,
+      startSeq: 1, endSeq: 3, digest: "a result", files: [], score: 0.4,
+      matchSignals: { bm25Rank: 1, vecScore: 0.87, exactAnd: false, termCoverage: 0.5 },
+      score_breakdown: { lexical_rank: 1, semantic_score: 0.87 },
+    }],
+  };
+  const props: ComponentProps<typeof MemoryFeed> = {
+    online: true,
+    status: { indexed: true } as SessionGraphStatusResponse,
+    searchMode: "recall",
+    activeQuery: "result",
+    sourceFilter: "",
+    workspaceFilter: "",
+    recentSearches: [],
+    sourceStats: [],
+    totalSourceSessions: 1,
+    topWorkspaces: [],
+    errorMsg: null,
+    continuationError: null,
+    onRetry: () => {},
+    onRetryNode: () => {},
+    searching: false,
+    loadingMoreResults: false,
+    selected: null,
+    copiedKey: null,
+    onQuickQuery: () => {},
+    onClearHistory: () => {},
+    onSourceChange: () => {},
+    onWorkspaceChange: () => {},
+    onSelectRecent: () => {},
+    onSelectRecallCard: () => {},
+    onSelectHit: () => {},
+    onSelectSessionById: () => {},
+    onLoadMoreResults: () => {},
+    onTraceFile: () => {},
+    onCopyText: () => {},
+    onShareMemory: () => {},
+    sourceLabel: source => source,
+    entryKindLabel: kind => kind,
+  };
+
+  const withBreakdown = renderToStaticMarkup(
+    <MemoryFeed {...props} feed={readFeedPage(response, 0)} />
+  );
+  expect(withBreakdown).toContain("词法 #1");
+  expect(withBreakdown).not.toContain("OLD_BM25");
+  expect(withBreakdown).not.toContain("OLD_VEC");
+
+  const withoutBreakdown = renderToStaticMarkup(
+    <MemoryFeed {...props} feed={readFeedPage({
+      ...response,
+      cards: [{ ...response.cards[0], score_breakdown: { lexical_rank: NaN, semantic_score: undefined } }],
+    }, 0)} />
+  );
+  expect(renderToStaticMarkup(
+    <ScoreBreakdownPill score={{ lexical_rank: NaN, semantic_score: undefined }} />
+  )).toBe("");
+  expect(withoutBreakdown).toContain("OLD_BM25 #1");
+  expect(withoutBreakdown).toContain("OLD_VEC 0.87");
 });
 
 it("binds Vault badges to its own notes and switches to recall evidence offline", async () => {

@@ -9,9 +9,11 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
+    net::IpAddr,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
+use reqwest::Url;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -134,6 +136,76 @@ fn check_size(name: &str, n: u64) -> Result<()> {
         return Err(EmbedError::Download("invalid file size"));
     }
     Ok(())
+}
+
+fn download_client_builder() -> reqwest::ClientBuilder {
+    // Model downloads must honor the process proxy environment. Embedding and
+    // refiner clients keep using their separate no-proxy builder.
+    reqwest::Client::builder()
+}
+
+fn domain_or_subdomain(host: &str, domain: &str) -> bool {
+    if host.ends_with('.') {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    let domain = domain.to_ascii_lowercase();
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(&domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+fn restricted_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let Ok(ip) = host.parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(|ip| {
+                    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+                })
+        }
+    }
+}
+
+fn redirect_host_allowed(target: &Url, base: &Url) -> bool {
+    let Some(host) = target.host_str() else {
+        return false;
+    };
+    if restricted_host(host) {
+        return false;
+    }
+    let base_host = base.host_str().unwrap_or_default();
+    domain_or_subdomain(host, "huggingface.co")
+        || domain_or_subdomain(host, "hf-mirror.com")
+        || domain_or_subdomain(host, "hf.co")
+        || domain_or_subdomain(host, "cdn.hf.co")
+        || (!base_host.is_empty() && domain_or_subdomain(host, base_host))
+}
+
+fn redirect_allowed(target: &Url, base: &Url, hops: usize) -> bool {
+    target.scheme() == "https"
+        && matches!(target.port(), None | Some(443))
+        && target.username().is_empty()
+        && target.password().is_none()
+        && target.fragment().is_none()
+        && hops <= 6
+        && redirect_host_allowed(target, base)
 }
 
 pub(super) fn verify(hash: Sha256, expected: Option<&str>) -> Result<()> {
@@ -318,47 +390,22 @@ impl ModelManager {
     async fn fetch_files(&self, spec: &ModelSpec, mirror_url: Option<&str>) -> Result<PathBuf> {
         use super::{
             catalog::HUGGING_FACE,
-            http::{client_builder, validate_mirror_url},
+            http::validate_mirror_url,
         };
         use std::time::Duration;
         use tokio::io::AsyncWriteExt;
         let base = validate_mirror_url(mirror_url.unwrap_or(HUGGING_FACE))?;
-        let mut builder = client_builder()
+        let mut builder = download_client_builder()
             .timeout(Duration::from_secs(1800))
             .read_timeout(Duration::from_secs(60));
-        // The two presets use a first-party resolve cache or signed LFS/Xet URLs.
-        // Never follow redirects from arbitrary mirrors.
-        if matches!(
-            base.as_str(),
-            "https://huggingface.co/" | "https://hf-mirror.com/"
-        ) {
-            builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let url = attempt.url();
-                if attempt.previous().len() <= 4
-                    && url.scheme() == "https"
-                    && url.port().is_none()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.fragment().is_none()
-                    && matches!(
-                        url.host_str(),
-                        Some(
-                            "huggingface.co"
-                                | "hf-mirror.com"
-                                | "cdn-lfs.huggingface.co"
-                                | "cdn-lfs.hf.co"
-                                | "cdn-lfs-us-1.hf.co"
-                                | "cdn-lfs-eu-1.hf.co"
-                                | "cas-bridge.xethub.hf.co"
-                        )
-                    )
-                {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }));
-        }
+        let redirect_base = base.clone();
+        builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if redirect_allowed(attempt.url(), &redirect_base, attempt.previous().len()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }));
         let client = builder
             .build()
             .map_err(|_| EmbedError::Download("client initialization"))?;
@@ -587,5 +634,56 @@ mod tests {
         assert_eq!(manager.progress().total_bytes, Some(6));
         assert_eq!(fs::read(dir.join("model.onnx")).unwrap(), b"{}");
         server.abort();
+    }
+
+    fn url(raw: &str) -> reqwest::Url {
+        reqwest::Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn redirect_allowlist_accepts_hugging_face_cdn_and_mirror_subdomains() {
+        let hf = url("https://huggingface.co/");
+        for target in [
+            "https://us.gcp.cdn.hf.co/file",
+            "https://cas-bridge.xethub.hf.co/file",
+            "https://cdn-lfs-us-1.hf.co/file",
+        ] {
+            assert!(redirect_allowed(&url(target), &hf, 6), "{target}");
+        }
+
+        let mirror = url("https://mirror.example.test/models/");
+        assert!(redirect_allowed(
+            &url("https://cdn.mirror.example.test/file"),
+            &mirror,
+            0
+        ));
+    }
+
+    #[test]
+    fn redirect_allowlist_rejects_unsafe_targets_and_excessive_hops() {
+        let base = url("https://huggingface.co/");
+        for target in [
+            "http://huggingface.co/file",
+            "https://10.0.0.1/file",
+            "https://127.0.0.1/file",
+            "https://169.254.1.1/file",
+            "https://0.0.0.0/file",
+            "https://huggingface.co:444/file",
+            "https://[::1]/file",
+            "https://[::ffff:127.0.0.1]/file",
+            "https://localhost/file",
+            "https://huggingface.co./file",
+            "https://u:p@huggingface.co/file",
+            "https://huggingface.co/file#fragment",
+            "https://evil-hf.co/file",
+            "https://unrelated.example/file",
+        ] {
+            assert!(!redirect_allowed(&url(target), &base, 0), "{target}");
+        }
+        assert!(!redirect_allowed(
+            &url("https://huggingface.co/file"),
+            &base,
+            7
+        ));
     }
 }

@@ -32,7 +32,7 @@ import type {
 } from "../../types";
 import { feedKey, validFile, type FeedPage } from "../../features/sessiongraph/query/model/feed";
 import { MemoryWarnings } from "./MemoryDashboard";
-import { RetrievalBadge, ScoreBreakdownPill } from "./MemoryRetrievalBadges";
+import { hasRenderableScoreBreakdown, RetrievalBadge, ScoreBreakdownPill } from "./MemoryRetrievalBadges";
 import { HighlightedSnippet } from "./MarkdownLite";
 import {
   buildCardDigestMarkdown,
@@ -682,6 +682,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   typeof card.matchSignals?.termCoverage === "number" && Number.isFinite(card.matchSignals.termCoverage)
                     ? Math.round(card.matchSignals.termCoverage * 100)
                     : null;
+                const hasScoreBreakdown = hasRenderableScoreBreakdown(card.score_breakdown);
 
                 return (
                   <article
@@ -792,14 +793,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                         <span className="rounded-md bg-secondary/80 px-1.5 py-0.5 font-mono text-muted-foreground">
                           {`seq ${card.startSeq}..${card.endSeq}`}
                         </span>
-                        {exactAnd && (
+                        {!hasScoreBreakdown && exactAnd && (
                           <UiTooltip content={t.sessiongraph.signalExactAndTooltip}>
                             <span className="rounded-md bg-emerald-500/14 px-1.5 py-0.5 font-medium text-emerald-800 dark:bg-emerald-400/18 dark:text-emerald-200">
                               {t.sessiongraph.signalExactAnd}
                             </span>
                           </UiTooltip>
                         )}
-                        {termCoverage !== null && termCoverage > 0 && !exactAnd && (
+                        {!hasScoreBreakdown && termCoverage !== null && termCoverage > 0 && !exactAnd && (
                           <UiTooltip
                             content={fmt(t.sessiongraph.signalCoverageTooltip, {
                               pct: termCoverage,
@@ -810,7 +811,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                             </span>
                           </UiTooltip>
                         )}
-                        {bm25Rank != null && (
+                        {!hasScoreBreakdown && bm25Rank != null && (
                           <UiTooltip
                             content={fmt(t.sessiongraph.signalBm25Tooltip, {
                               rank: bm25Rank,
@@ -821,7 +822,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                             </span>
                           </UiTooltip>
                         )}
-                        {vecScore != null && (
+                        {!hasScoreBreakdown && vecScore != null && (
                           <UiTooltip
                             content={fmt(t.sessiongraph.signalVecTooltip, {
                               score: vecScore.toFixed(2),

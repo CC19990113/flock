@@ -1,6 +1,9 @@
 //! Optional embedding inference. An index entry is usable only for a current, visible note.
 mod history;
-use crate::{embed::{self, EmbedPurpose, EmbedProvider, EmbeddingConfig}, vault::{VaultNote, VaultStore}};
+use crate::{
+    embed::{self, EmbedPurpose, EmbedProvider, EmbeddingConfig, ModelCatalog},
+    vault::{VaultNote, VaultStore},
+};
 use flock_sessiongraph::embed::{cosine_similarity_quantized, quantize_i8};
 use flock_sessiongraph::vault::{check_vault_path, scan_for_secrets};
 pub use history::{
@@ -23,12 +26,6 @@ const CACHE: &str = ".embedding-v1.sqlite3";
 const BATCH: usize = 16;
 const DEFAULT_MINIMUM_COSINE: f64 = 0.5;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
-
-fn null_to_empty_string<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
-}
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,16 +50,28 @@ struct Config {
     background: bool,
     #[serde(default)]
     context_minimum_cosine: Option<f64>,
-    #[serde(default, deserialize_with = "null_to_empty_string")]
-    query_prefix: String,
-    #[serde(default, deserialize_with = "null_to_empty_string")]
-    passage_prefix: String,
+    #[serde(default)]
+    query_prefix: Option<String>,
+    #[serde(default)]
+    passage_prefix: Option<String>,
     #[serde(default)]
     mirror_url: Option<String>,
     #[serde(default)]
     local_model_dir: Option<PathBuf>,
 }
 impl Config {
+    fn resolved_query_prefix(&self) -> String {
+        self.query_prefix
+            .clone()
+            .unwrap_or_else(|| catalog_prefix(&self.model, true))
+    }
+
+    fn resolved_passage_prefix(&self) -> String {
+        self.passage_prefix
+            .clone()
+            .unwrap_or_else(|| catalog_prefix(&self.model, false))
+    }
+
     fn load(root: &Path) -> Result<Option<Self>, String> {
         let Some(config) = Self::read(root)? else {
             return Ok(None);
@@ -111,8 +120,8 @@ impl Config {
             || config
                 .context_minimum_cosine
                 .is_some_and(|x| x < minimum || x >= 1.0)
-            || config.query_prefix.len() > 128
-            || config.passage_prefix.len() > 128
+            || config.query_prefix.as_ref().is_some_and(|p| p.len() > 128)
+            || config.passage_prefix.as_ref().is_some_and(|p| p.len() > 128)
         {
             return Err("invalid embedding prefixes or minimum_cosine".into());
         }
@@ -151,8 +160,8 @@ impl Config {
                 self.model,
                 self.revision,
                 self.dimensions,
-                self.query_prefix,
-                self.passage_prefix,
+                self.resolved_query_prefix(),
+                self.resolved_passage_prefix(),
                 self.mirror_url,
                 self.local_model_dir
             ])
@@ -255,6 +264,9 @@ pub trait VectorBackend: Send + Sync {
     fn embed_query(&self, inputs: Vec<String>, timeout: Duration) -> EmbeddingFuture<'_> {
         self.embed(inputs, timeout)
     }
+    fn applies_prefixes(&self) -> bool {
+        false
+    }
     fn degraded_reason(&self) -> Option<&str> {
         None
     }
@@ -327,8 +339,14 @@ fn backend_generation(config: &EmbeddingConfig) -> String {
             config.model,
             config.revision,
             config.dimensions,
-            config.query_prefix,
-            config.passage_prefix
+            config
+                .query_prefix
+                .clone()
+                .unwrap_or_else(|| catalog_prefix(&config.model, true)),
+            config
+                .passage_prefix
+                .clone()
+                .unwrap_or_else(|| catalog_prefix(&config.model, false))
         ])
         .to_string()
         .as_bytes(),
@@ -337,11 +355,28 @@ fn backend_generation(config: &EmbeddingConfig) -> String {
     .to_string()
 }
 
+fn catalog_prefix(model: &str, query: bool) -> String {
+    let catalog = ModelCatalog::default();
+    catalog
+        .entries()
+        .iter()
+        .find(|spec| spec.id == model)
+        .map(|spec| {
+            if query {
+                spec.query_prefix.clone()
+            } else {
+                spec.passage_prefix.clone()
+            }
+        })
+        .unwrap_or_default()
+}
+
 impl VectorBackend for EmbedProviderBackend {
     fn provider_name(&self) -> &str { &self.provider_name }
     fn model_id(&self) -> &str { &self.model_id }
     fn dimensions(&self) -> usize { self.dimensions }
     fn generation_key(&self) -> String { self.generation.clone() }
+    fn applies_prefixes(&self) -> bool { true }
     fn embed(&self, inputs: Vec<String>, _timeout: Duration) -> EmbeddingFuture<'_> {
         Box::pin(async move {
             let refs = inputs.iter().map(String::as_str).collect::<Vec<_>>();
@@ -376,6 +411,24 @@ struct Vectorizer {
     backend: Arc<dyn VectorBackend>,
     generation: String,
     managed: bool,
+}
+
+impl Vectorizer {
+    fn passage_prefix(&self) -> String {
+        if self.backend.applies_prefixes() {
+            String::new()
+        } else {
+            self.cfg.resolved_passage_prefix()
+        }
+    }
+
+    fn query_prefix(&self) -> String {
+        if self.backend.applies_prefixes() {
+            String::new()
+        } else {
+            self.cfg.resolved_query_prefix()
+        }
+    }
 }
 
 impl Vectorizer {
@@ -589,7 +642,7 @@ async fn sync_note(
                     Ok(notes
                         .get(&key)
                         .filter(|n| n.etag == tag && eligible(n, sensitive))
-                        .map(|n| candidate(n, &engine.cfg.passage_prefix)))
+                        .map(|n| candidate(n, &engine.passage_prefix())))
                 })
                 .map_err(|e| e.to_string())?;
             Ok::<_, String>(item.map(|item| (store, engine, item)))
@@ -851,7 +904,7 @@ async fn batch(store: VaultStore, engine: Vectorizer, history: bool) -> Result<V
     let generation = engine.generation.clone();
     let (pending, batch) = tokio::task::spawn_blocking({
         let generation = generation.clone();
-        let prefix = engine.cfg.passage_prefix.clone();
+        let prefix = engine.passage_prefix();
         let store = store.clone();
         move || {
             let scan = scan_vault(&store, Some(&generation), Some(&prefix))?;
@@ -1122,7 +1175,7 @@ async fn query_with_mode(
     }
     let result = engine
         .embed_query(
-            vec![bounded(&engine.cfg.query_prefix, text)],
+            vec![bounded(&engine.query_prefix(), text)],
             INTERACTIVE_TIMEOUT,
         )
         .await;
@@ -1285,6 +1338,7 @@ mod tests {
         pub stall: bool,
         pub rotate: bool,
         pub malformed: bool,
+        pub applies_prefixes: bool,
     }
 
     impl VectorBackend for Mock {
@@ -1302,6 +1356,9 @@ mod tests {
                 return "fixture-v2".into();
             }
             "fixture-v1".into()
+        }
+        fn applies_prefixes(&self) -> bool {
+            self.applies_prefixes
         }
         fn embed(&self, inputs: Vec<String>, _: Duration) -> EmbeddingFuture<'_> {
             Box::pin(async move {
@@ -1395,6 +1452,57 @@ mod tests {
             .unwrap()
             .unwrap()
             .generation_key()
+    }
+
+    fn prefix_config_for(model: &str, extra: Value) -> Config {
+        let mut value = json!({
+            "endpoint": "http://localhost/v1/embeddings",
+            "provider": "http",
+            "model": model,
+            "revision": "one",
+            "dimensions": 384,
+            "minimum_cosine": 0.8
+        });
+        if let (Some(base), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+            base.extend(extra.clone());
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn prefix_config(extra: Value) -> Config {
+        prefix_config_for("multilingual-e5-small", extra)
+    }
+
+    #[test]
+    fn config_prefixes_resolve_catalog_defaults_but_preserve_explicit_values() {
+        let omitted = prefix_config(json!({}));
+        let nulls = prefix_config(json!({"query_prefix": null, "passage_prefix": null}));
+        let empty = prefix_config(json!({"query_prefix": "", "passage_prefix": ""}));
+        let custom = prefix_config(json!({"query_prefix": "q: ", "passage_prefix": "p: "}));
+
+        for config in [omitted, nulls] {
+            assert_eq!(config.resolved_query_prefix(), "query: ");
+            assert_eq!(config.resolved_passage_prefix(), "passage: ");
+        }
+        assert_eq!(empty.resolved_query_prefix(), "");
+        assert_eq!(empty.resolved_passage_prefix(), "");
+        assert_eq!(custom.resolved_query_prefix(), "q: ");
+        assert_eq!(custom.resolved_passage_prefix(), "p: ");
+
+        let bge = prefix_config_for("bge-small-zh-v1.5", json!({}));
+        assert_eq!(bge.resolved_query_prefix(), "为这个句子生成表示以用于检索相关文章：");
+        assert_eq!(bge.resolved_passage_prefix(), "");
+
+        let unknown = prefix_config_for("unknown-model", json!({}));
+        assert_eq!(unknown.resolved_query_prefix(), "");
+        assert_eq!(unknown.resolved_passage_prefix(), "");
+    }
+
+    #[test]
+    fn generation_changes_when_implicit_catalog_prefixes_replace_explicit_empty_values() {
+        let implicit = prefix_config(json!({}));
+        let explicit = prefix_config(json!({"query_prefix": "", "passage_prefix": ""}));
+        assert_ne!(implicit.generation(), explicit.generation());
     }
 
     #[cfg(unix)]

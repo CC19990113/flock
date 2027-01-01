@@ -249,6 +249,7 @@ fn select(
     cache: &Connection,
     cfg: &Config,
     generation: &str,
+    passage_prefix: &str,
     sensitive: fn(&str) -> bool,
 ) -> rusqlite::Result<Batch> {
     cache.execute_batch(
@@ -308,7 +309,7 @@ fn select(
             workspace,
             key,
             tag,
-            text: bounded(&cfg.passage_prefix, &raw),
+            text: bounded(passage_prefix, &raw),
         });
         if batch.items.len() == BATCH {
             break;
@@ -326,6 +327,7 @@ pub(super) async fn backfill(
     sensitive: fn(&str) -> bool,
 ) -> Result<Value, String> {
     let cfg = engine.cfg.clone();
+    let passage_prefix = engine.passage_prefix();
     if !cfg.history_enabled() {
         return Err(
             "set history_workspaces or all_history_workspaces before embedding historical digests"
@@ -345,7 +347,14 @@ pub(super) async fn backfill(
         let path = path.clone();
         move || {
             let db = flock_sessiongraph::query::open_index(&path).map_err(|e| e.to_string())?;
-            let batch = select(&db, &cache(&root, true)?, &cfg, &generation, sensitive)
+            let batch = select(
+                &db,
+                &cache(&root, true)?,
+                &cfg,
+                &generation,
+                &passage_prefix,
+                sensitive,
+            )
                 .map_err(|e| e.to_string())?;
             Ok::<_, String>(batch)
         }
