@@ -29,22 +29,6 @@ pub(super) fn client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-fn catalog_prefix(model: &str, query: bool) -> String {
-    let catalog = ModelCatalog::default();
-    catalog
-        .entries()
-        .iter()
-        .find(|spec| spec.id == model)
-        .map(|spec| {
-            if query {
-                spec.query_prefix.clone()
-            } else {
-                spec.passage_prefix.clone()
-            }
-        })
-        .unwrap_or_default()
-}
-
 fn is_loopback(url: &Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
@@ -327,11 +311,11 @@ impl HttpProvider {
             query_prefix: config
                 .query_prefix
                 .clone()
-                .unwrap_or_else(|| catalog_prefix(&config.model, true)),
+                .unwrap_or_else(|| ModelCatalog::default().default_prefix(&config.model, true).into()),
             passage_prefix: config
                 .passage_prefix
                 .clone()
-                .unwrap_or_else(|| catalog_prefix(&config.model, false)),
+                .unwrap_or_else(|| ModelCatalog::default().default_prefix(&config.model, false).into()),
         })
     }
 

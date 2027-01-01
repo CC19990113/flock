@@ -356,19 +356,7 @@ fn backend_generation(config: &EmbeddingConfig) -> String {
 }
 
 fn catalog_prefix(model: &str, query: bool) -> String {
-    let catalog = ModelCatalog::default();
-    catalog
-        .entries()
-        .iter()
-        .find(|spec| spec.id == model)
-        .map(|spec| {
-            if query {
-                spec.query_prefix.clone()
-            } else {
-                spec.passage_prefix.clone()
-            }
-        })
-        .unwrap_or_default()
+    ModelCatalog::default().default_prefix(model, query).into()
 }
 
 impl VectorBackend for EmbedProviderBackend {
@@ -1503,6 +1491,101 @@ mod tests {
         let implicit = prefix_config(json!({}));
         let explicit = prefix_config(json!({"query_prefix": "", "passage_prefix": ""}));
         assert_ne!(implicit.generation(), explicit.generation());
+    }
+
+    #[tokio::test]
+    async fn embed_provider_backend_applies_catalog_prefixes_once_without_double_prefixing() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let store = VaultStore::new(root);
+        let note = save(&store, "live", "orchard", false);
+
+        // When a backend declares `applies_prefixes() == true`, semantic must not prepend again.
+        let cfg = json!({
+            "endpoint": "http://localhost/v1/embeddings",
+            "provider": "http",
+            "model": "multilingual-e5-small",
+            "revision": "one",
+            "dimensions": 2,
+            "minimum_cosine": 0.5
+        });
+        fs::write(root.join(CONFIG), cfg.to_string()).unwrap();
+        let mock = Arc::new(Mock {
+            applies_prefixes: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            sync_note_vector_with_backend(root, &note, mock.clone()).await,
+            SyncOutcome::Embedded
+        );
+        assert!(query_with_backend(root, Some("fruit"), mock.clone()).await.0.is_some());
+        assert_eq!(*mock.inputs.lock().unwrap(), ["live\norchard", "fruit"]);
+
+        // End-to-end EmbedProviderBackend + HttpProvider applies catalog prefixes exactly once.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path();
+        let store2 = VaultStore::new(root2);
+        let note2 = save(&store2, "live", "orchard", false);
+        let received = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen = received.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let inputs = body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect();
+                    seen.lock().unwrap().push(inputs);
+                    (
+                        StatusCode::OK,
+                        Json(json!({"model": "multilingual-e5-small", "data": [{"index": 0, "embedding": [1.0, 0.0]}]})),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let embed_cfg = embed::EmbeddingConfig {
+            provider: embed::EmbeddingProviderKind::Http,
+            endpoint: Some(endpoint.clone()),
+            model: "multilingual-e5-small".into(),
+            dimensions: 2,
+            ..Default::default()
+        };
+        fs::write(
+            root2.join(CONFIG),
+            json!({
+                "endpoint": endpoint,
+                "provider": "http",
+                "model": "multilingual-e5-small",
+                "revision": embed_cfg.revision,
+                "dimensions": 2,
+                "minimum_cosine": 0.5
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let backend = EmbedProviderBackend::load(root2, &embed_cfg).await.unwrap();
+        assert_eq!(
+            sync_note_vector_with_backend(root2, &note2, backend.clone()).await,
+            SyncOutcome::Embedded
+        );
+        assert!(query_with_backend(root2, Some("fruit"), backend).await.0.is_some());
+        server.abort();
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                vec!["passage: live\norchard".to_owned()],
+                vec!["query: fruit".to_owned()],
+            ]
+        );
     }
 
     #[cfg(unix)]

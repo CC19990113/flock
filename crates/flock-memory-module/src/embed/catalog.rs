@@ -217,6 +217,20 @@ impl ModelCatalog {
     pub fn entries(&self) -> &[ModelSpec] {
         &self.0
     }
+
+    pub fn default_prefix(&self, id: &str, query: bool) -> &str {
+        self.0
+            .iter()
+            .find(|m| m.id == id)
+            .map(|spec| {
+                if query {
+                    spec.query_prefix.as_str()
+                } else {
+                    spec.passage_prefix.as_str()
+                }
+            })
+            .unwrap_or("")
+    }
 }
 
 #[cfg(test)]
