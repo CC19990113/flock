@@ -1,18 +1,168 @@
-//! Optional, resumable local inference for explicitly selected historical digests.
+//! Optional, resumable inference for selected workspaces or all valid historical digests.
 //! The SessionGraph database remains read-only. A digest ID can be reused on rebuild.
 use super::*;
 use rusqlite::OptionalExtension;
+use std::{
+    collections::BTreeSet,
+    sync::{LazyLock, Mutex},
+};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryWorkspacesMode {
+    #[default]
+    Selected,
+    All,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryProgress {
+    pub enabled: bool,
+    pub workspaces_mode: HistoryWorkspacesMode,
+    pub workspaces: Vec<String>,
+    pub total: usize,
+    pub embedded: usize,
+    pub pending: usize,
+    pub running: bool,
+}
+
+// Count concurrent passes per Vault, including failures and cancelled futures.
+static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
+struct Pass(PathBuf);
+
+impl Pass {
+    fn start(root: &Path) -> Self {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        *active.entry(root.to_owned()).or_default() += 1;
+        Self(root.to_owned())
+    }
+}
+impl Drop for Pass {
+    fn drop(&mut self) {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = active.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.0);
+            }
+        }
+    }
+}
+
+pub(super) fn valid_workspace(workspace: &str) -> bool {
+    !workspace.ends_with(['/', '\\']) && flock_sessiongraph::vault::project_id(workspace).is_some()
+}
 
 impl Config {
-    pub(super) fn history_generation(&self) -> String {
-        blake3::hash(
-            json!(["history-v1", self.generation(), self.history_workspaces])
-                .to_string()
-                .as_bytes(),
-        )
-        .to_hex()
-        .to_string()
+    pub(super) fn history_enabled(&self) -> bool {
+        self.all_history_workspaces || !self.history_workspaces.is_empty()
     }
+
+    pub(super) fn history_generation(&self, generation: &str) -> String {
+        // Preserve the existing selected-mode cache. All mode is independent of
+        // today's workspace inventory so deleted partitions can still be swept.
+        let key = if self.all_history_workspaces {
+            json!(["history-v1", generation, "all"])
+        } else {
+            json!(["history-v1", generation, self.history_workspaces])
+        };
+        fingerprint(&key.to_string())
+    }
+}
+
+pub fn history_progress(store: &VaultStore) -> HistoryProgress {
+    let Ok(Some(cfg)) = Config::load(store.root()) else {
+        return HistoryProgress::default();
+    };
+    counts(store, &cfg, &cfg.generation())
+}
+
+pub fn history_progress_with_backend(
+    store: &VaultStore,
+    backend: &dyn VectorBackend,
+) -> HistoryProgress {
+    let Ok(Some(cfg)) = Config::read(store.root()) else {
+        return HistoryProgress::default();
+    };
+    counts(store, &cfg, &backend.generation_key())
+}
+
+pub(super) fn counts(store: &VaultStore, cfg: &Config, generation: &str) -> HistoryProgress {
+    let mut progress = HistoryProgress {
+        enabled: cfg.history_enabled(),
+        workspaces_mode: if cfg.all_history_workspaces {
+            HistoryWorkspacesMode::All
+        } else {
+            HistoryWorkspacesMode::Selected
+        },
+        workspaces: cfg.history_workspaces.clone(),
+        ..HistoryProgress::default()
+    };
+    let running = || {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(store.root())
+    };
+    progress.running = running();
+    if !progress.enabled {
+        return progress;
+    }
+    let Some(index) = store
+        .index_path()
+        .and_then(|p| flock_sessiongraph::query::open_index(p).ok())
+    else {
+        return progress;
+    };
+    let known = known(store.root(), &cfg.history_generation(generation)).unwrap_or_default();
+    let scan = || -> rusqlite::Result<_> {
+        let mut stmt = index.prepare(
+            "SELECT id,workspace,digest_text FROM session_digest
+             WHERE ?1 OR workspace IN (SELECT value FROM json_each(?2))",
+        )?;
+        let mut rows = stmt.query(params![
+            cfg.all_history_workspaces,
+            json!(cfg.history_workspaces).to_string()
+        ])?;
+        let mut workspaces = BTreeSet::new();
+        let (mut total, mut embedded) = (0, 0);
+        while let Some(r) = rows.next()? {
+            let workspace: String = r.get(1)?;
+            if cfg.all_history_workspaces && !workspaces.contains(&workspace) {
+                if !valid_workspace(&workspace) {
+                    continue;
+                }
+                workspaces.insert(workspace.clone());
+            }
+            let raw: String = r.get(2)?;
+            if raw.trim().is_empty() || scan_for_secrets(&raw) {
+                continue;
+            }
+            total += 1;
+            let id: i64 = r.get(0)?;
+            if known
+                .get(&digest_key(&workspace, id))
+                .is_some_and(|tag| *tag == fingerprint(&raw))
+            {
+                embedded += 1;
+            }
+        }
+        Ok((workspaces, total, embedded))
+    };
+    if let Ok((workspaces, total, embedded)) = scan() {
+        if cfg.all_history_workspaces {
+            progress.workspaces = workspaces.into_iter().collect();
+        }
+        progress.total = total;
+        progress.embedded = embedded;
+        progress.pending = total - embedded;
+    }
+    progress.running = running();
+    progress
+}
+
+fn digest_key(workspace: &str, id: i64) -> String {
+    format!("{}:{id}", partition(workspace))
 }
 fn partition(workspace: &str) -> String {
     blake3::hash(workspace.as_bytes()).to_hex().to_string()
@@ -43,17 +193,7 @@ struct Batch {
 
 // Removed digests are absent from the backfill scan. Walk the cache independently
 // in bounded pages, and never hold a cache write lock while reading SessionGraph.
-fn prune_page(
-    index: &Connection,
-    cache: &Connection,
-    cfg: &Config,
-    generation: &str,
-) -> rusqlite::Result<bool> {
-    let partitions: HashMap<_, _> = cfg
-        .history_workspaces
-        .iter()
-        .map(|ws| (partition(ws), ws))
-        .collect();
+fn prune_page(index: &Connection, cache: &Connection, generation: &str) -> rusqlite::Result<bool> {
     let mut stmt = cache.prepare(
         "SELECT note_key,etag FROM vector WHERE generation=?1
         AND note_key > COALESCE((SELECT cursor FROM history_gc WHERE generation=?1),'')
@@ -64,17 +204,27 @@ fn prune_page(
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Resolve the globally unique id, then verify the hashed workspace. This
+    // also handles removed workspaces and ids reused by a different partition.
+    let mut lookup =
+        index.prepare("SELECT workspace,digest_text FROM session_digest WHERE id=?1")?;
     let mut stale = Vec::new();
     for (key, tag) in &page {
         if let Some((prefix, id)) = key.split_once(':')
-            && let Some(ws) = partitions.get(prefix)
-            && let Ok(id) = id.parse()
-            && current(index, ws, id, tag)?
+            && let Ok(id) = id.parse::<i64>()
+            && lookup
+                .query_row([id], |r| {
+                    Ok(partition(&r.get::<_, String>(0)?) == prefix
+                        && fingerprint(&r.get::<_, String>(1)?) == *tag)
+                })
+                .optional()?
+                .unwrap_or(false)
         {
             continue;
         }
         stale.push((key, tag));
     }
+    drop(lookup);
     let tx = cache.unchecked_transaction()?;
     for (key, tag) in stale {
         tx.execute(
@@ -99,6 +249,7 @@ fn select(
     cache: &Connection,
     cfg: &Config,
     generation: &str,
+    sensitive: fn(&str) -> bool,
 ) -> rusqlite::Result<Batch> {
     cache.execute_batch(
         "CREATE TABLE IF NOT EXISTS history_progress(
@@ -122,10 +273,15 @@ fn select(
         .unwrap_or((i64::MAX, i64::MAX));
     let mut stmt = index.prepare(
         "SELECT id,workspace,digest_text,end_time FROM session_digest
-        WHERE (end_time,id)<(?1,?2) AND workspace IN (SELECT value FROM json_each(?3))
+        WHERE (end_time,id)<(?1,?2) AND (?3 OR workspace IN (SELECT value FROM json_each(?4)))
         ORDER BY end_time DESC,id DESC LIMIT 257",
     )?;
-    let mut rows = stmt.query(params![time, id, json!(cfg.history_workspaces).to_string()])?;
+    let mut rows = stmt.query(params![
+        time,
+        id,
+        cfg.all_history_workspaces,
+        json!(cfg.history_workspaces).to_string()
+    ])?;
     let mut known =
         cache.prepare("SELECT 1 FROM vector WHERE generation=?1 AND note_key=?2 AND etag=?3")?;
     let mut batch = Batch::default();
@@ -138,11 +294,12 @@ fn select(
         let workspace: String = r.get(1)?;
         let raw: String = r.get(2)?;
         batch.cursor = Some((r.get(3)?, id));
-        let key = format!("{}:{id}", partition(&workspace));
+        if cfg.all_history_workspaces && !valid_workspace(&workspace) {
+            continue;
+        }
+        let key = digest_key(&workspace, id);
         let tag = fingerprint(&raw);
-        if known.exists(params![generation, key, tag])?
-            || raw.trim().is_empty()
-            || scan_for_secrets(&raw)
+        if known.exists(params![generation, key, tag])? || raw.trim().is_empty() || sensitive(&raw)
         {
             continue;
         }
@@ -163,25 +320,34 @@ fn select(
     Ok(batch)
 }
 
-pub(super) async fn backfill(store: VaultStore, cfg: Config) -> Result<Value, String> {
-    if cfg.history_workspaces.is_empty() {
-        return Err("set history_workspaces before embedding historical digests".into());
+pub(super) async fn backfill(
+    store: VaultStore,
+    engine: Vectorizer,
+    sensitive: fn(&str) -> bool,
+) -> Result<Value, String> {
+    let cfg = engine.cfg.clone();
+    if !cfg.history_enabled() {
+        return Err(
+            "set history_workspaces or all_history_workspaces before embedding historical digests"
+                .into(),
+        );
     }
     let path = store
         .index_path()
         .ok_or("no associated SessionGraph index")?
         .to_owned();
     let root = store.root().to_owned();
-    let generation = cfg.history_generation();
-    let (cfg, batch) = tokio::task::spawn_blocking({
+    let generation = cfg.history_generation(&engine.generation);
+    let _pass = Pass::start(&root);
+    let batch = tokio::task::spawn_blocking({
         let root = root.clone();
         let generation = generation.clone();
         let path = path.clone();
         move || {
             let db = flock_sessiongraph::query::open_index(&path).map_err(|e| e.to_string())?;
-            let batch =
-                select(&db, &cache(&root, true)?, &cfg, &generation).map_err(|e| e.to_string())?;
-            Ok::<_, String>((cfg, batch))
+            let batch = select(&db, &cache(&root, true)?, &cfg, &generation, sensitive)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(batch)
         }
     })
     .await
@@ -189,31 +355,31 @@ pub(super) async fn backfill(store: VaultStore, cfg: Config) -> Result<Value, St
     let vectors = if batch.items.is_empty() {
         vec![]
     } else {
-        cfg.embed(
-            batch.items.iter().map(|d| d.text.clone()).collect(),
-            Duration::from_secs(25),
-        )
-        .await?
+        engine
+            .embed(
+                batch.items.iter().map(|d| d.text.clone()).collect(),
+                BATCH_TIMEOUT,
+            )
+            .await?
     };
     tokio::task::spawn_blocking(move || {
-        if Config::load(&root)?.is_none_or(|c| c.history_generation() != generation) {
-            return Err("embedding configuration changed during inference".into());
-        }
+        engine.check_generation(&root, Some(&generation))?;
         let db = flock_sessiongraph::query::open_index(&path).map_err(|e| e.to_string())?;
         let cache = cache(&root, true)?;
         let save = || -> rusqlite::Result<usize> {
-            let tx = cache.unchecked_transaction()?;
-            let mut embedded = 0;
+            let mut verified = Vec::new();
             for (d, v) in batch.items.into_iter().zip(vectors) {
-                if !current(&db, &d.workspace, d.id, &d.tag)? {
-                    continue;
+                if current(&db, &d.workspace, d.id, &d.tag)? {
+                    verified.push((d, quantize_i8(&v)));
                 }
-                let (blob, norm) = quantize_i8(&v);
+            }
+            let embedded = verified.len();
+            let tx = cache.unchecked_transaction()?;
+            for (d, (blob, norm)) in verified {
                 tx.execute(
                     "INSERT OR REPLACE INTO vector VALUES(?1,?2,?3,?4,?5)",
                     params![generation, d.key, d.tag, blob, norm],
                 )?;
-                embedded += 1;
             }
             if let Some((time, id)) = batch.cursor {
                 tx.execute(
@@ -231,7 +397,7 @@ pub(super) async fn backfill(store: VaultStore, cfg: Config) -> Result<Value, St
         };
         let embedded = save().map_err(|e| e.to_string())?;
         let more = batch.cursor.is_some()
-            || prune_page(&db, &cache, &cfg, &generation).map_err(|e| e.to_string())?;
+            || prune_page(&db, &cache, &generation).map_err(|e| e.to_string())?;
         Ok(json!({"generation":generation,"embedded":embedded,"more":more}))
     })
     .await
@@ -244,7 +410,9 @@ impl QueryVector {
         index: &Connection,
         workspace: &str,
     ) -> Option<Vec<(i64, f64)>> {
-        if !self.workspaces.iter().any(|w| w == workspace) {
+        if !valid_workspace(workspace)
+            || (!self.all_history_workspaces && !self.workspaces.iter().any(|w| w == workspace))
+        {
             return None;
         }
         let db = cache(&self.root, false).ok()?;
@@ -262,8 +430,11 @@ impl QueryVector {
         while let Some(row) = rows.next().ok()? {
             present = true;
             let blob: Vec<u8> = row.get(2).ok()?;
+            if blob.len() != self.values.len() {
+                continue;
+            }
             let score = cosine_similarity_quantized(&self.values, &blob, row.get(3).ok()?);
-            if score >= self.minimum_cosine {
+            if score.is_finite() && score >= self.minimum_cosine {
                 let id = row
                     .get::<_, String>(0)
                     .ok()?
@@ -288,5 +459,257 @@ impl QueryVector {
             }
         }
         Some(verified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic::tests::Mock;
+    use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
+
+    fn fixture() -> (tempfile::TempDir, VaultStore, Connection) {
+        let home = tempfile::tempdir().unwrap();
+        let store = VaultStore::from_home(home.path());
+        fs::create_dir_all(store.root()).unwrap();
+        let path = store.index_path().unwrap();
+        SessionGraphEngine::new(SessionGraphConfig::isolated(path))
+            .index(Default::default())
+            .unwrap();
+        let index = Connection::open(path).unwrap();
+        (home, store, index)
+    }
+
+    fn configure(store: &VaultStore, all: bool, selected: Vec<&str>) -> Config {
+        let cfg = json!({
+            "endpoint":"http://localhost/v1/embeddings","model":"fixture","revision":"one",
+            "dimensions":2,"minimum_cosine":0.8,"all_history_workspaces":all,
+            "history_workspaces":selected
+        });
+        fs::write(store.root().join(CONFIG), cfg.to_string()).unwrap();
+        Config::load(store.root()).unwrap().unwrap()
+    }
+
+    fn insert(db: &Connection, id: i64, workspace: &str, time: i64, text: &str) {
+        db.execute(
+            "INSERT INTO session_digest(id,source,session_id,chunk_idx,workspace,start_seq,
+             end_seq,start_time,end_time,digest_text,vec_blob)
+             VALUES(?1,'codex',?2,0,?3,1,2,0,?4,?5,X'')",
+            params![id, format!("session{id}"), workspace, time, text],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn all_history_resumes_newest_first_and_sweeps_disappearing_workspaces() {
+        let (_home, store, db) = fixture();
+        let mock = Arc::new(Mock::default());
+        let root = store.root();
+        let cfg = configure(&store, true, vec!["ignored"]);
+        let generation = cfg.history_generation(&mock.generation_key());
+        for id in 1..=18 {
+            let ws = if id % 2 == 0 { "/two" } else { "/one" };
+            insert(&db, id, ws, id / 2, &format!("digest {id}"));
+        }
+        insert(&db, 19, "relative", 100, "invalid");
+        insert(&db, 20, "/one", 100, "   ");
+        insert(&db, 21, "/one", 1, "last tie");
+        let progress = || history_progress_with_backend(&store, mock.as_ref());
+        let pass = || backfill_with_backend(store.clone(), true, mock.clone());
+        let before = embedding_progress(&store);
+        assert_eq!(
+            before.history,
+            HistoryProgress {
+                enabled: true,
+                workspaces_mode: HistoryWorkspacesMode::All,
+                workspaces: vec!["/one".into(), "/two".into()],
+                total: 19,
+                embedded: 0,
+                pending: 19,
+                running: false
+            }
+        );
+        assert_eq!(json!(before)["history"]["workspaces_mode"], "all");
+        assert_eq!(
+            json!(before)["vault"],
+            json!({"total":0,"embedded":0,"pending":0})
+        );
+        let first = pass().await.unwrap();
+        assert_eq!(first["embedded"], 16);
+        assert_eq!(first["more"], true);
+        assert_eq!(progress().pending, 3);
+        let expected: Vec<_> = (4..=18)
+            .rev()
+            .map(|i| format!("digest {i}"))
+            .chain(["last tie".into()])
+            .collect();
+        assert_eq!(*mock.inputs.lock().unwrap(), expected);
+        insert(&db, 22, "/two", 200, "arrived later");
+        let second = pass().await.unwrap();
+        assert_eq!(second["embedded"], 3);
+        assert_eq!(second["more"], false);
+        assert_eq!(
+            &mock.inputs.lock().unwrap()[16..],
+            ["digest 3", "digest 2", "digest 1"]
+        );
+        assert_eq!(progress().pending, 1);
+        assert_eq!(pass().await.unwrap()["embedded"], 1);
+        let (query, _) = query_with_backend(root, Some("fruit"), mock.clone()).await;
+        let query = query.unwrap();
+        assert_eq!(query.history_scores(&db, "/two").unwrap().len(), 10);
+        assert_eq!(query.history_scores(&db, "/one").unwrap().len(), 10);
+        assert!(query.history_scores(&db, "relative").is_none());
+        db.execute("DELETE FROM session_digest WHERE workspace='/two'", [])
+            .unwrap();
+        db.execute(
+            "UPDATE session_digest SET digest_text='changed' WHERE id=1",
+            [],
+        )
+        .unwrap();
+        db.execute("UPDATE session_digest SET digest_text='' WHERE id=3", [])
+            .unwrap();
+        assert_eq!(query.history_scores(&db, "/one").unwrap().len(), 8);
+        assert_eq!(progress().workspaces, ["/one"]);
+        assert_eq!(progress().pending, 1);
+        assert_eq!(pass().await.unwrap()["embedded"], 1);
+        assert_eq!(known(root, &generation).unwrap().len(), 9);
+        assert_eq!(progress().embedded, 9);
+        assert!(query.history_scores(&db, "/two").is_none());
+        db.execute("DELETE FROM session_digest", []).unwrap();
+        cache(root,true).unwrap().execute_batch(
+            "WITH RECURSIVE n(x) AS (VALUES(100) UNION ALL SELECT x+1 FROM n WHERE x<400)
+             INSERT OR IGNORE INTO vector SELECT generation,substr(note_key,1,65)||n.x,etag,blob,norm FROM vector,n;").unwrap();
+        assert_eq!(pass().await.unwrap()["more"], true);
+        assert_eq!(pass().await.unwrap()["more"], false);
+        assert!(known(root, &generation).unwrap().is_empty());
+        assert_eq!(progress().total, 0);
+        assert!(progress().workspaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn selected_workspaces_are_exact_and_failed_pass_clears_running() {
+        let (_home, store, db) = fixture();
+        let path = store.root().join(CONFIG);
+        configure(&store, false, vec!["/two", "/one", "/one"]);
+        assert_eq!(history_progress(&store).workspaces, ["/one", "/two"]);
+        insert(&db, 1, "/one", 1, "eligible");
+        let offline = Arc::new(Mock {
+            unavailable: true,
+            ..Default::default()
+        });
+        let result = backfill_with_backend(store.clone(), true, offline.clone()).await;
+        assert_eq!(result.unwrap_err(), "offline");
+        assert!(!history_progress(&store).running);
+        let progress = history_progress_with_backend(&store, offline.as_ref());
+        assert!(!progress.running);
+        assert_eq!(progress.pending, 1);
+        assert_eq!(progress.embedded, 0);
+
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for invalid in ["/one/", "/two\\"] {
+            cfg["history_workspaces"] = json!(["/one", invalid]);
+            fs::write(&path, cfg.to_string()).unwrap();
+            assert!(Config::load(store.root()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_scope_is_stable_and_running_is_scoped_to_a_pass() {
+        let (_home, store, db) = fixture();
+        let root = store.root();
+        let single = configure(&store, false, vec!["/one"]);
+        let key = single.generation();
+        let old = fingerprint(&json!(["history-v1", key, ["/one"]]).to_string());
+        assert_eq!(single.history_generation(&key), old);
+        let selected = configure(&store, false, vec!["/two", "/one", "/one"]);
+        let sorted = configure(&store, false, vec!["/one", "/two"]);
+        assert_eq!(
+            selected.history_generation(&key),
+            sorted.history_generation(&key)
+        );
+        let all = configure(&store, true, vec!["/one", "/two"]);
+        assert_ne!(
+            all.history_generation(&key),
+            selected.history_generation(&key)
+        );
+        configure(&store, false, vec!["/one"]);
+        insert(&db, 1, "/one", 1, "visible");
+        insert(&db, 2, "/two", 2, "excluded");
+        let mock = Arc::new(Mock {
+            stall: true,
+            ..Default::default()
+        });
+        let task = tokio::spawn(backfill_with_backend(store.clone(), true, mock));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !history_progress(&store).running {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_other, other, _) = fixture();
+        configure(&other, false, vec!["/one"]);
+        assert!(!history_progress(&other).running);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let progress = history_progress(&store);
+        assert!(!progress.running);
+        assert_eq!(progress.pending, 1);
+        assert_eq!(json!(progress.workspaces_mode), "selected");
+        let mock = Arc::new(Mock::default());
+        backfill_with_backend(store.clone(), true, mock.clone())
+            .await
+            .unwrap();
+        assert_eq!(mock.inputs.lock().unwrap().as_slice(), ["visible"]);
+        let (vector, _) = query_with_backend(root, Some("fruit"), mock).await;
+        let vector = vector.unwrap();
+        assert_eq!(vector.history_scores(&db, "/one").unwrap().len(), 1);
+        assert!(vector.history_scores(&db, "/two").is_none());
+    }
+
+    #[tokio::test]
+    async fn sensitive_digests_are_filtered_before_truncation_and_inference() {
+        let (_home, store, db) = fixture();
+        configure(&store, true, vec![]);
+        let long = format!("{}omit this line", "ordinary text ".repeat(800));
+        insert(&db, 1, "/one", 2, &long);
+        insert(&db, 2, "/two", 1, "safe");
+        let mock = Arc::new(Mock::default());
+        let engine = Vectorizer::load(store.root(), Some(mock.clone()))
+            .unwrap()
+            .unwrap();
+        let result = backfill(store, engine, |s| s.contains("omit this line"))
+            .await
+            .unwrap();
+        assert_eq!(result["embedded"], 1);
+        assert_eq!(mock.inputs.lock().unwrap().as_slice(), ["safe"]);
+    }
+
+    #[tokio::test]
+    async fn injected_provider_needs_only_history_selection() {
+        let (_home, store, db) = fixture();
+        fs::write(
+            store.root().join(CONFIG),
+            json!({"provider":"hash","all_history_workspaces":true}).to_string(),
+        )
+        .unwrap();
+        insert(&db, 1, "/one", 1, "visible");
+        let mock = Arc::new(Mock::default());
+        let result = backfill_with_backend(store.clone(), true, mock.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["embedded"], 1);
+        assert_eq!(
+            embedding_progress_with_backend(&store, mock.as_ref())
+                .history
+                .embedded,
+            1
+        );
+        assert!(
+            query_with_backend(store.root(), Some("query"), mock)
+                .await
+                .0
+                .is_some()
+        );
     }
 }
