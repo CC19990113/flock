@@ -381,7 +381,41 @@ fn descendant_goal_ids_conn(conn: &Connection, goal_id: &str) -> Result<Vec<Stri
         .map_err(|e| FlockError::Storage(e.to_string()))
 }
 
+fn linked_goal_id(conn: &Connection, room_id: &str, request_id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT e.goal_id FROM goal_events e JOIN goals g ON g.id = e.goal_id
+         WHERE g.room_id = ?1 AND e.kind = 'request_linked' AND e.detail = ?2",
+        params![room_id, request_id.trim()], |row| row.get(0),
+    ).optional().map_err(|e| FlockError::Storage(e.to_string()))
+}
+
 impl FlockStore {
+    pub fn get_goal_for_request(&self, room_id: &str, request_id: &str) -> Result<Option<GoalDetail>> {
+        let conn = self.lock_conn()?;
+        match linked_goal_id(&conn, room_id, request_id)? {
+            Some(id) => load_goal_detail_conn(&conn, &id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_request_for_goal(&self, room_id: &str, goal_id: &str) -> Result<Option<String>> {
+        self.lock_conn()?.query_row(
+            "SELECT e.detail FROM goal_events e JOIN goals g ON g.id = e.goal_id
+             WHERE g.room_id = ?1 AND e.goal_id = ?2 AND e.kind = 'request_linked'",
+            params![room_id, goal_id], |row| row.get(0),
+        ).optional().map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// Preserve the route chosen at creation even if the peer registry changes.
+    pub fn goal_task_was_remote(&self, task_id: &str) -> Result<bool> {
+        self.lock_conn()?.query_row(
+            // A pre-upgrade task can have a remote cancel receipt but no creation marker.
+            "SELECT EXISTS(SELECT 1 FROM goal_events WHERE task_id = ?1
+             AND kind IN ('remote_target', 'shutdown_pending'))",
+            params![task_id], |row| row.get(0),
+        ).map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     /// Atomically creates the dedicated room, goal, tasks, and initial event in one transaction.
     pub fn create_goal_with_tasks(
         &self,
@@ -390,7 +424,7 @@ impl FlockStore {
         tasks: &[GoalTask],
         initial_event: &GoalEvent,
     ) -> Result<GoalDetail> {
-        self.insert_goal(Some(room), goal, tasks, initial_event)
+        self.create_goal_with_bindings(Some(room), goal, tasks, initial_event, None, &[])
     }
 
     pub fn create_goal_in_room(
@@ -399,16 +433,23 @@ impl FlockStore {
         tasks: &[GoalTask],
         initial_event: &GoalEvent,
     ) -> Result<GoalDetail> {
-        self.insert_goal(None, goal, tasks, initial_event)
+        self.create_goal_with_bindings(None, goal, tasks, initial_event, None, &[])
     }
 
-    fn insert_goal(
+    /// The room claim, DAG, remote targets and request link share one transaction.
+    pub fn create_goal_with_bindings(
         &self,
         new_room: Option<&Room>,
         goal: &Goal,
         tasks: &[GoalTask],
         initial_event: &GoalEvent,
+        request_id: Option<&str>,
+        remote_tasks: &[&str],
     ) -> Result<GoalDetail> {
+        let request_id = request_id.map(str::trim);
+        if request_id.is_some_and(|id| id.is_empty() || new_room.is_some()) {
+            return Err(FlockError::InvalidRequest("expected a request ID and existing room".into()));
+        }
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -444,11 +485,18 @@ impl FlockStore {
                 params![goal.room_id], crate::row_to_room,
             ).optional().map_err(|e| FlockError::Storage(e.to_string()))?
                 .ok_or_else(|| FlockError::NotFound("room not found".into()))?;
-            if room.archived || room.goal_id.is_some() {
-                return Err(FlockError::InvalidRequest("room is archived or already has a goal".into()));
-            }
             if tasks.iter().any(|t| !room.members.contains(&t.assignee_peer)) {
                 return Err(FlockError::InvalidRequest("goal assignees must be room members".into()));
+            }
+            if !room.archived && let Some(id) = request_id
+                && let Some(existing) = linked_goal_id(&tx, &goal.room_id, id)?
+                && room.goal_id.as_ref() == Some(&existing)
+            {
+                return load_goal_detail_conn(&tx, &existing)?
+                    .ok_or_else(|| FlockError::Storage("linked goal missing".into()));
+            }
+            if room.archived || room.goal_id.is_some() {
+                return Err(FlockError::InvalidRequest("room is archived or already has a goal".into()));
             }
             tx.execute(
                 "UPDATE rooms SET goal_id = ?1, updated_at = ?2 WHERE id = ?3",
@@ -542,6 +590,11 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         }
 
+        for task in tasks.iter().filter(|t| remote_tasks.contains(&t.id.as_str())) {
+            insert_goal_event_conn(
+                &tx, &goal.id, Some(&task.id), "remote_target", &task.assignee_peer, goal.created_at,
+            )?;
+        }
         tx.execute(
             "INSERT INTO goal_events (id, goal_id, task_id, kind, detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -556,6 +609,9 @@ impl FlockStore {
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
 
+        if let Some(id) = request_id {
+            insert_goal_event_conn(&tx, &goal.id, None, "request_linked", id, goal.created_at)?;
+        }
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         load_goal_detail_conn(&conn, &goal.id)?
             .ok_or_else(|| FlockError::Storage("newly created goal missing".to_string()))
@@ -1297,6 +1353,29 @@ impl FlockStore {
         event_detail: &str,
         now_ms: i64,
     ) -> Result<Option<(GoalDetail, GoalTask, bool)>> {
+        self.transition_attempt_with_findings(
+            task_id, attempt, expected_statuses, new_status, summary, question, verify_output,
+            clear_pending_answer, event_kind, event_detail, now_ms, None,
+        )
+    }
+
+    /// Keep findings and the accepted transition in the same attempt transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_attempt_with_findings(
+        &self,
+        task_id: &str,
+        attempt: Option<u32>,
+        expected_statuses: &[GoalTaskStatus],
+        new_status: GoalTaskStatus,
+        summary: Option<String>,
+        question: Option<String>,
+        verify_output: Option<String>,
+        clear_pending_answer: bool,
+        event_kind: &str,
+        event_detail: &str,
+        now_ms: i64,
+        findings: Option<&[serde_json::Value]>,
+    ) -> Result<Option<(GoalDetail, GoalTask, bool)>> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1366,6 +1445,15 @@ impl FlockStore {
         tx.execute("DELETE FROM goal_locks WHERE task_id = ?1", params![task.id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
 
+        // The status event must stay last for is_turn_end_review and binding checks.
+        if let Some(items) = findings {
+            let detail = serde_json::json!({
+                "version": 1, "attempt": task.attempt, "findings": items,
+            });
+            insert_goal_event_conn(
+                &tx, &task.goal_id, Some(&task.id), "findings", &detail.to_string(), now_ms,
+            )?;
+        }
         insert_goal_event_conn(
             &tx,
             &task.goal_id,
@@ -2042,6 +2130,24 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))
     }
 
+    /// A cancellation receipt covers the request only. Keep the lock until recovery.
+    pub fn record_shutdown_pending(&self, task: &GoalTask, accepted: bool, now: i64) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let held: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_tasks t JOIN goal_locks l ON l.task_id = t.id
+             WHERE t.id = ?1 AND t.attempt = ?2 AND t.status != 'running')",
+            params![task.id, task.attempt], |row| row.get(0),
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        if held {
+            let receipt = if accepted { "accepted" } else { "unacknowledged" };
+            insert_goal_event_conn(&tx, &task.goal_id, Some(&task.id), "shutdown_pending",
+                &format!("Remote cancel {receipt} for attempt #{}. Worker exit unconfirmed, lock retained.", task.attempt), now)?;
+        }
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     /// Cleanup belongs to the interrupted attempts, never to a newer dispatch.
     pub fn release_stopped_task_locks(&self, tasks: &[GoalTask]) -> Result<()> {
         self.release_stopped_locks(tasks, None)
@@ -2308,8 +2414,15 @@ impl FlockStore {
         }
 
         // A pause interrupted by restart can still carry its shutdown binding.
-        let mut stopped = self.stopped_tasks_with_locks(i64::MAX)?;
-        stopped.retain(|task| task.loop_state.is_none());
+        let mut stopped = Vec::new();
+        for task in self.stopped_tasks_with_locks(i64::MAX)? {
+            // A restart is not a receipt. Let the shutdown sweep retry remote cancellation.
+            if task.loop_state.is_none()
+                && !(task.delivery_id.is_some() && self.goal_task_was_remote(&task.id)?)
+            {
+                stopped.push(task);
+            }
+        }
         self.release_stopped_task_locks(&stopped)?;
         self.lock_conn()?.execute(
             "DELETE FROM goal_locks WHERE task_id NOT IN (SELECT id FROM goal_tasks)",
