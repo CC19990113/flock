@@ -33,6 +33,8 @@ use flock_adapter_zcode::{
     ZCodeSessionScanner,
 };
 use flock_assets::HarnessAssetProvider;
+use flock_core::{DeliveryRecord, DeliveryStatus, SessionStrategy};
+
 /// Builds the default [`InstallerAdapterRegistry`] with built-in adapters plus the
 /// first-class Antigravity, DSH, Codex, Claude, Grok Build, CodeBuddy CN, ZCode, Qoder,
 /// Kimi Code, and Pi installer adapters.
@@ -419,6 +421,89 @@ pub(super) fn runtimes(
     }
 }
 impl HubState {
+    pub(crate) async fn with_cli_session_discovery<F: std::future::Future>(
+        self: &Arc<Self>,
+        peer: &PeerProfile,
+        session_key: &str,
+        batch: &[DeliveryRecord],
+        dispatch: F,
+    ) -> F::Output {
+        if !matches!(peer.endpoint, PeerEndpoint::Local)
+            || !(session_key == "__new__" || session_key.starts_with("__new__:"))
+            || batch.iter().any(|claim| {
+                claim.target_peer != peer.id
+                    || claim.target_session.as_deref().is_some_and(|s| s != session_key)
+            })
+        {
+            return dispatch.await;
+        }
+
+        let discovery = match peer.harness_kind {
+            HarnessKind::Claude => &flock_adapter_claude::runtime::SESSION_DISCOVERED,
+            HarnessKind::ChatGpt => &flock_adapter_codex::runtime::SESSION_DISCOVERED,
+            HarnessKind::Grok => &flock_adapter_grok::runtime::SESSION_DISCOVERED,
+            HarnessKind::ZCode => &flock_adapter_zcode::runtime::SESSION_DISCOVERED,
+            HarnessKind::Qoder => &flock_adapter_qoder::runtime::SESSION_DISCOVERED,
+            HarnessKind::CodeBuddyCn => &flock_adapter_codebuddy::runtime::SESSION_DISCOVERED,
+            HarnessKind::Pi => &flock_adapter_pi::runtime::SESSION_DISCOVERED,
+            _ => return dispatch.await,
+        };
+        // Capture the actual claims. Looking up a recent delivery by peer or room
+        // could attach this process to another simultaneous creation or retry.
+        let claims = batch.to_vec();
+        let state = Arc::clone(self);
+        let report = move |sid: &str| {
+            for claim in &claims {
+                if let Err(error) = state.bind_discovered_session(claim, sid.trim()) {
+                    tracing::warn!(delivery_id = %claim.id, %error, "failed to bind CLI session");
+                }
+            }
+        };
+        discovery.scope(Arc::new(report), dispatch).await
+    }
+
+    fn bind_discovered_session(&self, claim: &DeliveryRecord, sid: &str) -> Result<()> {
+        let guard = self.lock_delivery_updates();
+        let Some(row) = self.store.get_delivery(&claim.id)? else {
+            return Ok(());
+        };
+        if row.status != DeliveryStatus::Dispatched
+            || row.attempts != claim.attempts
+            || row.room_id != claim.room_id
+            || row.target_peer != claim.target_peer
+            || row.message_id != claim.message_id
+            || row.session_strategy != claim.session_strategy
+            || matches!(row.session_strategy, SessionStrategy::Existing { .. })
+            || row.target_session != claim.target_session
+            || !crate::queue::auto_session_is_available(
+                &self.store,
+                &self.active_room_peer_sessions,
+                &row.room_id,
+                &row.target_peer,
+                sid,
+            )
+        {
+            return Ok(());
+        }
+
+        // Update the binding before Busy becomes observable. Only the normal
+        // completion path can mark this attempt delivered.
+        if let Some(updated) = self.store.update_delivery(
+            &row.id,
+            DeliveryStatus::Dispatched,
+            Some(sid),
+            None,
+            None,
+            None,
+            None,
+        )? {
+            self.record_active_room_peer_session(&row.room_id, &row.target_peer, sid);
+            drop(guard);
+            self.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+        }
+        Ok(())
+    }
+
     /// Direct accessor for the registered [`DshRuntimeAdapter`].
     pub fn dsh_adapter(&self) -> Arc<DshRuntimeAdapter> {
         Arc::clone(&self.bundled.dsh_adapter)
@@ -465,5 +550,100 @@ impl HubState {
     /// Direct accessor for the registered [`PiRuntimeAdapter`].
     pub fn pi_adapter(&self) -> Arc<PiRuntimeAdapter> {
         Arc::clone(&self.bundled.pi_adapter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flock_core::{SendMessageRequest, TargetRoute};
+
+    async fn dispatched() -> (Arc<HubState>, DeliveryRecord) {
+        let state = HubState::new(FlockStore::open_in_memory().unwrap());
+        let sent = crate::queue::validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                from_peer: Some("human".into()),
+                from_session: None,
+                room_id: Some("discovery".into()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "claude".into(),
+                    session_strategy: SessionStrategy::New {
+                        title: None,
+                        cwd: None,
+                    },
+                    model: None,
+                }],
+                content: "Review".into(),
+                reply_to: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+        let claim = state
+            .store
+            .update_delivery(
+                &sent.deliveries[0].id,
+                DeliveryStatus::Dispatched,
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        (state, claim)
+    }
+
+    #[tokio::test]
+    async fn rc04_discovery_binds_once_before_dispatch_returns() {
+        let (state, claim) = dispatched().await;
+        let peer = state.store.get_peer(&claim.target_peer).unwrap().unwrap();
+        let key = format!("__new__:{}:{}", claim.room_id, claim.id);
+        let mut events = state.ui_tx.subscribe();
+        let dispatch = async {
+            for sid in ["", "__new__", &key, "native", "native", "conflict"] {
+                flock_adapter_claude::runtime::SESSION_DISCOVERED.with(|report| report(sid));
+            }
+            let row = state.store.get_delivery(&claim.id).unwrap().unwrap();
+            assert_eq!(row.target_session.as_deref(), Some("native"));
+            assert_eq!(row.status, DeliveryStatus::Dispatched);
+            assert_eq!(row.attempts, claim.attempts);
+            assert_eq!(row.delivered_at, None);
+            let active = state.latest_active_room_peer_session("discovery", "claude");
+            assert_eq!(active.as_deref(), Some("native"));
+            assert_eq!(state.latest_active_room_peer_session("other", "claude"), None);
+            assert!(matches!(events.try_recv(), Ok(WsUiEvent::DeliveryUpdated(d)) if d == row));
+            assert!(events.try_recv().is_err());
+        };
+        state
+            .with_cli_session_discovery(&peer, &key, std::slice::from_ref(&claim), dispatch)
+            .await;
+        assert!(
+            flock_adapter_claude::runtime::SESSION_DISCOVERED
+                .try_with(|_| ())
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rc04_stale_and_cancelled_discoveries_leave_no_binding() {
+        let (state, claim) = dispatched().await;
+        let mut snapshot = claim;
+        for status in [DeliveryStatus::Dispatched, DeliveryStatus::Cancelled] {
+            let current = state
+                .store
+                .update_delivery(&snapshot.id, status, None, Some(2), None, None, None)
+                .unwrap()
+                .unwrap();
+            state.bind_discovered_session(&snapshot, "late").unwrap();
+            let row = state.store.get_delivery(&snapshot.id).unwrap().unwrap();
+            assert_eq!(row, current);
+            assert_eq!(state.latest_active_room_peer_session("discovery", "claude"), None);
+            snapshot = current;
+        }
     }
 }
