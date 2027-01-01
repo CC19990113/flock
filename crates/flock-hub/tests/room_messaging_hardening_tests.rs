@@ -155,6 +155,10 @@ impl Hub {
                 .unwrap();
         }
         state.store.ensure_room(Some(ROOM), None).unwrap();
+        state
+            .store
+            .set_room_members(ROOM, &["alpha".into(), "beta".into(), "reader".into()])
+            .unwrap();
         Self {
             state,
             runtime,
