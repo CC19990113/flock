@@ -8,6 +8,7 @@
 //! SessionGraph SQLite maintenance routes.
 
 pub mod embed;
+pub mod refiner;
 pub mod semantic;
 pub mod server;
 pub mod vault;
