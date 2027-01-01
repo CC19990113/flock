@@ -2648,7 +2648,7 @@ impl FlockMcpServer {
             let res = self
                 .state
                 .hub_inbox
-                .wait_peer_inbox(peer, timeout_secs)
+                .wait_local_pull(&self.state, peer, params.session_id.as_deref(), timeout_secs)
                 .await;
             let messages = format_wait_messages(&res.messages);
             return json_result(json!({
