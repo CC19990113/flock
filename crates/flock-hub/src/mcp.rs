@@ -199,25 +199,15 @@ fn resolve_peer_token(state: &HubState, raw: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
-fn caller_peer_from_ctx(state: &HubState, ctx: &RequestContext<RoleServer>) -> Option<String> {
-    let parts = ctx.extensions.get::<http::request::Parts>()?;
-    let mut hdr_values = parts.headers.get_all("x-flock-peer").iter();
-    if let Some(first) = hdr_values.next() {
-        // Reject ambiguous multi-value or comma/whitespace-combined proxy headers.
-        if hdr_values.next().is_some() {
-            return None;
-        }
-        let raw = first.to_str().ok()?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.trim_start_matches('@').is_empty()
-            || trimmed
-                .bytes()
-                .any(|b| b == b',' || b.is_ascii_whitespace())
-        {
-            return None;
-        }
-        return Some(resolve_peer_token(state, trimmed));
+fn caller_peer_from_ctx(
+    state: &HubState,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<Option<String>, ErrorData> {
+    let Some(parts) = ctx.extensions.get::<http::request::Parts>() else {
+        return Ok(None);
+    };
+    if let Some(peer) = crate::routes::peer_from_headers(&parts.headers).map_err(map_flock_err)? {
+        return Ok(Some(resolve_peer_token(state, peer)));
     }
     if let Some(query) = parts.uri.query() {
         for pair in query.split('&') {
@@ -226,13 +216,16 @@ fn caller_peer_from_ctx(state: &HubState, ctx: &RequestContext<RoleServer>) -> O
             {
                 let decoded = percent_decode_query_value(v);
                 let trimmed = decoded.trim();
-                if !trimmed.is_empty() {
-                    return Some(resolve_peer_token(state, trimmed));
+                if trimmed.is_empty() {
+                    return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                        "empty peer query parameter".into(),
+                    )));
                 }
+                return Ok(Some(resolve_peer_token(state, trimmed)));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn resolve_mcp_send_caller(
@@ -248,7 +241,7 @@ fn resolve_mcp_send_caller(
             "MCP flock_send does not allow federation callers".into(),
         )));
     }
-    let transport_peer = caller_peer_from_ctx(state, ctx);
+    let transport_peer = caller_peer_from_ctx(state, ctx)?;
     let param_peer = params_from_peer
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -343,7 +336,7 @@ fn mcp_gateway_caller(
             "MCP gateway does not allow federation callers".into(),
         )));
     }
-    let peer_id = caller_peer_from_ctx(state, ctx);
+    let peer_id = caller_peer_from_ctx(state, ctx)?;
     if role != AuthRole::Admin && peer_id.is_none() {
         return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
             "MCP peer identity is required for non-admin callers".into(),
@@ -357,7 +350,7 @@ fn goal_caller_from_mcp_ctx(
     ctx: &RequestContext<RoleServer>,
 ) -> Result<CallerIdentity, ErrorData> {
     let role = auth_role_from_ctx(ctx);
-    let Some(peer_raw) = caller_peer_from_ctx(state, ctx) else {
+    let Some(peer_raw) = caller_peer_from_ctx(state, ctx)? else {
         return Err(ErrorData::invalid_params(
             "missing peer identity: connect to /mcp?peer=<peer_id> or provide x-flock-peer header (MCP never defaults to human)",
             None,
@@ -2379,11 +2372,7 @@ impl FlockMcpServer {
                 crate::routes::lookup_room(&self.state, &params.room_id)
             }
             RoomSummaryOperation::Set | RoomSummaryOperation::Clear => {
-                let peer = if role == AuthRole::Admin {
-                    caller_peer_from_ctx(&self.state, &ctx).or_else(|| Some("human".to_owned()))
-                } else {
-                    caller_peer_from_ctx(&self.state, &ctx)
-                };
+                let peer = caller_peer_from_ctx(&self.state, &ctx)?;
                 crate::routes::write_room_summary(
                     &self.state,
                     &params.room_id,
@@ -2528,7 +2517,7 @@ impl FlockMcpServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|raw| resolve_peer_token(&self.state, raw))
-            .or_else(|| caller_peer_from_ctx(&self.state, &ctx));
+            .or(caller_peer_from_ctx(&self.state, &ctx)?);
 
         if let Some(goal_id) = params
             .goal_id
@@ -3151,7 +3140,7 @@ impl FlockMcpServer {
                 )
             })?,
         };
-        let peer_id = caller_peer_from_ctx(&self.state, &ctx)
+        let peer_id = caller_peer_from_ctx(&self.state, &ctx)?
             .or_else(|| {
                 params
                     .from_peer
@@ -3568,7 +3557,8 @@ impl rmcp::ServerHandler for FlockMcpServer {
         let started = std::time::Instant::now();
         let timestamp_ms = now_unix_ms();
         let tool_name = request.name.to_string();
-        let caller_peer = caller_peer_from_ctx(&self.state, &context);
+        // Reject malformed transport identities before dispatch or command-log side effects.
+        let caller_peer = caller_peer_from_ctx(&self.state, &context)?;
         // Keep the audit record without copying private notes or retrieved context into logs.
         let memory_call = tool_name == "flock_memory";
         let args_json = request

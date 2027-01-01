@@ -40,11 +40,18 @@ impl FlockStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let room = tx
+        let (room, clear_key) = tx
             .query_row(
-                &format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1"),
+                &format!(
+                    "SELECT {ROOM_COLUMNS}, summary_clear_idempotency_key FROM rooms WHERE id = ?1"
+                ),
                 [room_id],
-                row_to_room,
+                |row| {
+                    Ok((
+                        row_to_room(row)?,
+                        row.get::<_, Option<String>>("summary_clear_idempotency_key")?,
+                    ))
+                },
             )
             .optional()
             .map_err(storage)?
@@ -69,14 +76,15 @@ impl FlockStore {
                 ));
             }
         }
-        // A retried write carries its original (now stale) base_rev.
-        if let Some(key) = &idempotency_key
-            && room
-                .summary
-                .as_ref()
-                .and_then(|s| s.idempotency_key.as_ref())
-                == Some(key)
-        {
+        // The stored summary distinguishes set from clear. Keep set keys in the existing
+        // JSON (including pre-migration rows); only clear needs a key outside the JSON.
+        let replay_key = match (&draft, &room.summary) {
+            (Some(_), Some(summary)) => summary.idempotency_key.as_ref(),
+            (None, None) => clear_key.as_ref(),
+            _ => None,
+        };
+        // Only a retry of the same operation may carry a stale base_rev.
+        if idempotency_key.is_some() && idempotency_key.as_ref() == replay_key {
             return Ok((room, false));
         }
         if let Some(base) = base_rev
@@ -91,6 +99,11 @@ impl FlockStore {
             return Ok((room, false));
         }
 
+        let (set_key, clear_key) = if draft.is_some() {
+            (idempotency_key, None)
+        } else {
+            (None, idempotency_key)
+        };
         let now = now_unix_ms();
         room.summary_rev += 1;
         room.updated_at = room.updated_at.max(now);
@@ -104,7 +117,7 @@ impl FlockStore {
             updated_at: now,
             source_message_id: d.source_message_id,
             rev: room.summary_rev,
-            idempotency_key,
+            idempotency_key: set_key,
         });
         let summary_json = room
             .summary
@@ -112,8 +125,15 @@ impl FlockStore {
             .map(serde_json::to_string)
             .transpose()?;
         tx.execute(
-            "UPDATE rooms SET summary_json = ?2, summary_rev = ?3, updated_at = ?4 WHERE id = ?1",
-            params![room_id, summary_json, room.summary_rev, room.updated_at],
+            "UPDATE rooms SET summary_json = ?2, summary_rev = ?3, updated_at = ?4,
+                    summary_clear_idempotency_key = ?5 WHERE id = ?1",
+            params![
+                room_id,
+                summary_json,
+                room.summary_rev,
+                room.updated_at,
+                clear_key
+            ],
         )
         .map_err(storage)?;
         tx.commit().map_err(storage)?;

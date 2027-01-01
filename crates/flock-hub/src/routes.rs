@@ -424,7 +424,12 @@ pub(crate) fn lookup_room(state: &HubState, id: &str) -> flock_core::Result<Room
         .ok_or_else(|| FlockError::NotFound(format!("unknown room '{id}'")))
 }
 
-pub async fn get_room(Path(id): Path<String>, State(state): State<Arc<HubState>>) -> ApiResult<Room> {
+pub async fn get_room(
+    Path(id): Path<String>,
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> ApiResult<Room> {
+    peer_from_headers(&headers)?;
     Ok(Json(lookup_room(&state, &id)?))
 }
 
@@ -440,7 +445,7 @@ pub struct RoomSummaryRequest {
     source_message_id: Option<String>,
     /// Expected room.summary_rev, including after a clear.
     base_rev: Option<u64>,
-    /// Retry the current write without incrementing its revision again.
+    /// Retry the latest set or clear of the same kind without incrementing its revision again.
     idempotency_key: Option<String>,
 }
 
@@ -525,7 +530,7 @@ pub async fn put_room_summary(
     Json(req): Json<RoomSummaryRequest>,
 ) -> ApiResult<Room> {
     Ok(Json(write_room_summary(
-        &state, &id, role, peer_from_headers(&headers), req, false,
+        &state, &id, role, peer_from_headers(&headers)?, req, false,
     )?))
 }
 
@@ -537,6 +542,7 @@ pub async fn clear_room_summary(
     Query(query): Query<RoomSummaryRequest>,
     body: axum::body::Bytes,
 ) -> ApiResult<Room> {
+    let peer = peer_from_headers(&headers)?;
     // A bodyless DELETE can carry its precondition in the query string.
     let req = if body.is_empty() {
         query
@@ -550,7 +556,7 @@ pub async fn clear_room_summary(
         serde_json::from_slice(&body).map_err(FlockError::from)?
     };
     Ok(Json(write_room_summary(
-        &state, &id, role, peer_from_headers(&headers), req, true,
+        &state, &id, role, peer, req, true,
     )?))
 }
 
@@ -1106,6 +1112,7 @@ pub async fn post_message(
     headers: HeaderMap,
     Json(mut req): Json<SendMessageRequest>,
 ) -> ApiResult<SendMessageResponse> {
+    let peer = peer_from_headers(&headers)?;
     match role {
         AuthRole::Federation => {
             return Err(FlockError::PermissionDenied(
@@ -1114,7 +1121,7 @@ pub async fn post_message(
             .into());
         }
         AuthRole::Peer => {
-            let raw = peer_from_headers(&headers).ok_or_else(|| {
+            let raw = peer.ok_or_else(|| {
                 FlockError::PermissionDenied("a valid x-flock-peer header is required".into())
             })?;
             let caller = registered_message_peer(&state, raw)?;
@@ -1134,7 +1141,7 @@ pub async fn post_message(
                 .as_deref()
                 .map(str::trim)
                 .is_none_or(str::is_empty);
-            if missing_from_peer && let Some(raw) = peer_from_headers(&headers) {
+            if missing_from_peer && let Some(raw) = peer {
                 if flock_core::normalize_peer_alias(raw).as_deref() == Some("human") {
                     req.from_peer = Some("human".to_string());
                 } else {
@@ -1721,21 +1728,31 @@ pub async fn harnesses_doctor(State(state): State<Arc<HubState>>) -> ApiResult<D
 // Unified MCP Gateway & Skill Library Routes
 // ============================================================================
 
-fn peer_from_headers(headers: &HeaderMap) -> Option<&str> {
+/// Only an absent header permits identity fallback. A supplied but ambiguous identity
+/// must fail closed for both HTTP and MCP, even with admin credentials.
+pub(crate) fn peer_from_headers(headers: &HeaderMap) -> flock_core::Result<Option<&str>> {
     let mut values = headers.get_all("x-flock-peer").iter();
-    let peer = values.next()?.to_str().ok()?.trim();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    let peer = first
+        .to_str()
+        .map_err(|_| FlockError::PermissionDenied("invalid x-flock-peer header bytes".into()))?
+        .trim();
     // A proxy may combine duplicate fields into a comma-separated list.
     if values.next().is_some()
         || peer.trim_start_matches('@').is_empty()
         || peer.bytes().any(|b| b == b',' || b.is_ascii_whitespace())
     {
-        return None;
+        return Err(FlockError::PermissionDenied(
+            "x-flock-peer must be one non-empty peer id".into(),
+        ));
     }
-    Some(peer)
+    Ok(Some(peer))
 }
 
 fn mcp_caller_peer(role: AuthRole, headers: &HeaderMap) -> flock_core::Result<Option<&str>> {
-    let peer = peer_from_headers(headers);
+    let peer = peer_from_headers(headers)?;
     if role != AuthRole::Admin && peer.is_none() {
         return Err(FlockError::PermissionDenied(
             "a valid x-flock-peer header is required".into(),

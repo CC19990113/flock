@@ -204,7 +204,8 @@ impl FlockStore {
                 worktree_id TEXT,
                 peer_models_json TEXT NOT NULL DEFAULT '{}',
                 summary_json TEXT,
-                summary_rev INTEGER NOT NULL DEFAULT 0
+                summary_rev INTEGER NOT NULL DEFAULT 0,
+                summary_clear_idempotency_key TEXT
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -501,6 +502,7 @@ impl FlockStore {
         Self::ensure_column_exists(&conn, "rooms", "worktree_id", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "summary_json", "TEXT")?;
         Self::ensure_column_exists(&conn, "rooms", "summary_rev", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column_exists(&conn, "rooms", "summary_clear_idempotency_key", "TEXT")?;
         Self::ensure_column_exists(
             &conn,
             "rooms",

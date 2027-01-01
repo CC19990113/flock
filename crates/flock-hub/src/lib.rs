@@ -986,14 +986,12 @@ async fn log_tagged_tool_requests(
 
     let started = Instant::now();
     let timestamp_ms = now_unix_ms();
-    let peer_raw = req
-        .headers()
-        .get("x-flock-peer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("dsh")
-        .to_string();
+    // A malformed caller must not be attributed to the default peer or trigger a
+    // command-log write and broadcast, even when the downstream route rejects it.
+    let peer_raw = match routes::peer_from_headers(req.headers()) {
+        Ok(peer) => peer.unwrap_or("dsh").to_owned(),
+        Err(err) => return error::HubHttpError(err).into_response(),
+    };
 
     const MAX_LOG_REQ_BYTES: usize = 8 * 1024 * 1024;
     const MAX_LOG_RESP_BYTES: usize = 16 * 1024 * 1024;
