@@ -288,6 +288,95 @@ async fn s04_default_off_then_deduplicate_tool_and_body_per_target() {
     assert!(pending.iter().any(|d| d.id == tool.id));
 }
 
+#[tokio::test]
+async fn t16_body_then_late_tool_same_turn_starts_beta_once() {
+    let mut hub = RoomTest::new().await;
+    set_enabled(&hub.base, &hub.room, true).await;
+    let root = hub.send("human", "alpha", "review", None).await;
+    let tx = hub.start(&root).await;
+    hub.finish(&root, tx, "@reviewer please review").await;
+    let body = hub.messages().pop().unwrap();
+    let child = hub.deliveries(&body).pop().unwrap();
+    let tool = hub.send("alpha", "beta", "late tool request", Some(&root.message_id)).await;
+    let url = format!("{}/rooms/{}/messages", hub.base, hub.room);
+    let replay: Value = Client::new().post(&url).json(&serde_json::json!({
+        "from_peer":"alpha", "from_session":"session-alpha", "purpose":"handoff",
+        "parent_message_id":root.message_id, "channel_peers":["alpha", "beta"],
+        "content":"late cross-channel tool request", "targets":[{"peer_id":"beta"}]
+    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(replay["message_id"], body.id);
+    assert_eq!(replay["channel_id"], "main");
+    assert_eq!(replay["deliveries"][0]["id"], child.id);
+    assert!(replay["hints"][0].as_str().unwrap().contains(&body.id));
+    assert!(replay["hints"][0].as_str().unwrap().contains("main"));
+    assert_eq!(hub.state.store.list_room_channels(&hub.room).unwrap().len(), 1);
+    let pending = hub.state.store.list_pending_deliveries().unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(tool.id, child.id);
+    let tx = hub.start(&child).await;
+    hub.finish(&child, tx, "verified").await;
+    let resumed = hub.deliveries(&hub.messages().pop().unwrap()).pop().unwrap();
+    assert_eq!(resumed.target_peer, "alpha");
+    let tx = hub.start(&resumed).await;
+    hub.finish(&resumed, tx, "final").await;
+    assert!(hub.state.store.list_pending_deliveries().unwrap().is_empty());
+    assert_eq!(hub.deliveries(&hub.messages().pop().unwrap())[0].target_peer, "human");
+}
+
+#[tokio::test]
+async fn t16_late_multi_target_tool_and_an_independent_topic() {
+    let mut hub = RoomTest::new().await;
+    set_enabled(&hub.base, &hub.room, true).await;
+    let root = hub.send("human", "alpha", "review", None).await;
+    let tx = hub.start(&root).await;
+    let text = "@beta review";
+    hub.finish(&root, tx, text).await;
+    let url = format!("{}/rooms/{}/messages", hub.base, hub.room);
+    let mut request = serde_json::json!({
+        "from_peer":"alpha", "from_session":"session-alpha",
+        "reply_to":root.message_id, "content":text,
+        "targets":[{"peer_id":"beta"},{"peer_id":"gamma"}]
+    });
+    let client = Client::new();
+    let sent: Value = client.post(&url).json(&request).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(sent["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(sent["deliveries"][0]["target_peer"], "gamma");
+    let pending = hub.state.store.list_pending_deliveries().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending.iter().filter(|d| d.target_peer == "beta").count(), 1);
+    request["round_topic"] = serde_json::json!("other");
+    request["targets"] = serde_json::json!([{"peer_id":"beta"}]);
+    let other: Value = client.post(&url).json(&request).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(other["deliveries"][0]["target_peer"], "beta");
+    assert_eq!(hub.state.store.list_pending_deliveries().unwrap().len(), 3);
+    let rounds = hub.state.store.list_room_rounds(&hub.room).unwrap();
+    assert!(rounds.iter().any(|r| r.topic == "other"));
+    // The guard still rejects another tool replay of this same operation.
+    assert!(client.post(&url).json(&request).send().await.unwrap().status().is_client_error());
+}
+
+#[tokio::test]
+async fn t16_resumed_coordinator_can_start_another_review_on_the_same_root() {
+    let mut hub = RoomTest::new().await;
+    set_enabled(&hub.base, &hub.room, true).await;
+    let root = hub.send("human", "alpha", "check", None).await;
+    let tx = hub.start(&root).await;
+    hub.finish(&root, tx, "@beta first").await;
+    let first = hub.deliveries(&hub.messages().pop().unwrap()).pop().unwrap();
+    let tx = hub.start(&first).await;
+    hub.finish(&first, tx, "one more check needed").await;
+    let resumed = hub.deliveries(&hub.messages().pop().unwrap()).pop().unwrap();
+    let tx = hub.start(&resumed).await;
+    let second = hub.send("alpha", "beta", "@beta first", Some(&root.message_id)).await;
+    assert_ne!(first.id, second.id);
+    hub.finish(&resumed, tx, "@beta second").await;
+    let pending = hub.state.store.list_pending_deliveries().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, second.id);
+}
+
 impl RoomTest {
     async fn stop(&self, root: &DeliveryRecord) {
         let url = format!("{}/requests/{}/stop", self.base, root.message_id);

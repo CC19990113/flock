@@ -1072,6 +1072,15 @@ async fn validate_and_enqueue_inner(
         if is_new_message {
             message.created_at = now_ms;
         }
+        let ownership = flock_store::room_requests::RequestOrigin {
+            supplement_request_id: idempotency
+                .as_ref()
+                .and_then(|o| o.supplement_request_id.as_deref()),
+            parent_message_id: channel_req.parent_message_id.as_deref(),
+            local_node_id: Some(channel.local_node()),
+            round_topic: channel_req.round_topic.as_deref(),
+            purpose: channel_req.purpose.as_deref(),
+        };
         if guard_hops {
             let recent = if let Some(channel_id) = channel_id.as_deref() {
                 state
@@ -1107,7 +1116,10 @@ async fn validate_and_enqueue_inner(
                         None => state.store.room_request(&room.id, &prior.id)?
                             .and_then(|r| r.source_message_id),
                     };
-                    if prior_source.as_ref() == source_msg.as_ref().map(|m| &m.id) {
+                    if prior_source.as_ref() == source_msg.as_ref().map(|m| &m.id)
+                        && !(origin.is_none() && prior.from_peer == from_peer
+                            && state.store.skip_handoff_echo(&message, &ownership, &prior.id)?)
+                    {
                         echoed_by.insert(prior.from_peer.as_str());
                     }
                 }
@@ -1194,15 +1206,6 @@ async fn validate_and_enqueue_inner(
                 room_changed = true;
             }
         } else {
-            let ownership = flock_store::room_requests::RequestOrigin {
-                supplement_request_id: idempotency
-                    .as_ref()
-                    .and_then(|o| o.supplement_request_id.as_deref()),
-                parent_message_id: channel_req.parent_message_id.as_deref(),
-                local_node_id: Some(channel.local_node()),
-                round_topic: channel_req.round_topic.as_deref(),
-                purpose: channel_req.purpose.as_deref(),
-            };
             let mut refreshed = Vec::new();
             let (created, saved, rows, id) = state.store.publish_room_request_with_updates(
                 &message,
@@ -1223,18 +1226,36 @@ async fn validate_and_enqueue_inner(
             )?;
             refresh_return_messages(state, refreshed);
             if !created {
+                let hints = if rows.iter().any(|d| d.id.starts_with(LOCAL_HANDOFF_PREFIX))
+                    && matches!(ownership.purpose, None | Some("question" | "handoff")) {
+                    vec![format!("Reused the existing handoff '{}' in channel '{}'. No new task was queued.", saved.id, id)]
+                } else {
+                    Vec::new()
+                };
                 return Ok(ChannelSendResponse {
                     channel_id: id,
                     response: SendMessageResponse {
                         message_id: saved.id,
                         room_id: saved.room_id,
                         deliveries: rows,
-                        hints: Vec::new(),
+                        hints,
                     },
                 });
             }
             channel_id = Some(id);
             message = saved;
+            if rows.len() != deliveries.len() {
+                // A native @mention can win the race for a subset of targets.
+                // Keep Pull and queue notifications on their original routes.
+                routes = deliveries.iter().zip(routes).filter_map(|(d, route)| {
+                    if rows.iter().any(|row| row.id == d.id) {
+                        Some(route)
+                    } else {
+                        routing_hints.push(format!("A handoff to '{}' was already queued.", d.target_peer));
+                        None
+                    }
+                }).collect();
+            }
             deliveries = rows;
         }
     }

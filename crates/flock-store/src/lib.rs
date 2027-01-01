@@ -8,6 +8,7 @@ mod goals;
 mod projection;
 mod room_approvals;
 mod room_channels;
+mod room_handoffs;
 pub mod room_context;
 pub mod room_requests;
 mod room_delivery;
@@ -616,6 +617,7 @@ impl FlockStore {
         room_channels::init_room_channels_schema(&conn)?;
         room_context::init_room_context_schema(&conn)?;
         room_requests::init_room_requests_schema(&conn)?;
+        room_handoffs::init_schema(&conn)?;
         room_delivery::init_room_delivery_schema(&conn)?;
         room_outbox::init_schema(&conn)?;
         room_rounds::init_room_rounds_schema(&conn)?;
@@ -1900,22 +1902,14 @@ impl FlockStore {
                 .ok_or_else(|| FlockError::InvalidRequest("unknown handoff parent".into()))?,
             None => flock_core::MAIN_CHANNEL_ID.to_owned(),
         };
-        let previous = tx
-            .prepare(
-                "SELECT DISTINCT d.target_peer FROM messages m JOIN deliveries d ON d.message_id = m.id
-                 JOIN room_message_requests r ON r.message_id=m.id AND r.room_id=m.room_id
-                 WHERE m.room_id = ?1 AND m.from_peer = ?2 AND m.created_at >= ?3
-                   AND m.from_session IS ?4 AND r.source_message_id = ?5",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(
-                    params![reply.room_id, reply.from_peer, started_at, reply.from_session, reply.reply_to],
-                    |row| row.get::<_, String>(0),
-                )?.collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
         let enabled = Self::room_ai_handoff_enabled_on(&tx, &reply.room_id)?;
+        let source = room_handoffs::HandoffSource::resolve(&tx, reply, &Default::default())?;
         let (mut deliveries, notice) = if enabled {
+            let previous: Vec<_> = match &source {
+                Some(source) => source.previous(&tx, reply, false)?
+                    .into_iter().map(|(peer, _)| peer).collect(),
+                None => Vec::new(),
+            };
             let snapshot = Self::handoff_snapshot(&tx, reply, &previous)?;
             decide(&snapshot)
         } else {
@@ -1961,6 +1955,9 @@ impl FlockStore {
                 },
             )?;
             Self::record_return_on(&tx, reply, &deliveries, true)?;
+            if let Some(source) = source {
+                source.record(&tx, reply, true)?;
+            }
         }
         if let Some(msg) = &notice {
             Self::insert_checked_channel_message_on(&tx, msg, &channel_id)?;

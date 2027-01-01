@@ -464,6 +464,50 @@ fn t09_concurrent_stop_and_cross_channel_transfer_leave_no_pending_descendant() 
 }
 
 #[test]
+fn t16_native_handoff_survives_reopen_and_is_scoped_to_attempt_topic_and_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FlockStore::open(dir.path()).unwrap();
+    setup(&store);
+    channel(&store);
+    store.set_room_ai_handoff_enabled("r", true).unwrap();
+    let attempt = |db: &FlockStore, n| {
+        db.update_delivery("root-claude", DeliveryStatus::Dispatched, Some("claude-2"),
+            Some(n), None, None, None).unwrap().unwrap();
+    };
+    attempt(&store, 1);
+    let body = message("body", "claude", Some("root"));
+    store.publish_handoff_reply(&body, 42, |_| (vec![task(&body, "codex")], None)).unwrap();
+    drop(store);
+    let store = FlockStore::open(dir.path()).unwrap();
+    let tool = message("tool", "claude", Some("root"));
+    let send = |session: &str, topic: &str| {
+        let mut target = task(&tool, "codex");
+        target.target_session = Some(session.to_owned());
+        target.session_strategy = SessionStrategy::Existing {
+            session_id: session.to_owned(),
+            fallback_to_new: false,
+        };
+        store.publish_room_request(&tool, Some("main"), None, "Review", "local",
+            &[target], None, &RequestOrigin {round_topic: Some(topic), ..Default::default()})
+    };
+    assert!(matches!(send("C1", "review"), Err(FlockError::Conflict(_))));
+    ask(&store).unwrap();
+    assert!(store.get_message("ask").unwrap().is_none());
+    let (created, saved, rows, _) = send("codex-2", " review ").unwrap();
+    assert!(!created);
+    assert_eq!(saved.id, body.id);
+    assert_eq!(rows[0].id, "body-codex");
+    assert!(send("codex-2", "security").unwrap().0);
+    attempt(&store, 2);
+    let second = message("attempt2", "claude", Some("root"));
+    store.publish_handoff_reply(&second, 42, |s| {
+        assert!(s.previous.is_empty(), "the first attempt should not suppress a retry");
+        (vec![task(&second, "codex")], None)
+    }).unwrap();
+    assert_eq!(store.list_deliveries_for_message("attempt2").unwrap().len(), 1);
+}
+
+#[test]
 fn t16_cross_channel_tool_and_body_share_a_turn_but_independent_quotes_do_not() {
     let store = FlockStore::open_in_memory().unwrap();
     setup(&store);

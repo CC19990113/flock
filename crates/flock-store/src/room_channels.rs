@@ -345,6 +345,10 @@ impl FlockStore {
             tx.commit().map_err(storage)?;
             return Ok((false, existing.message, rows, existing.channel_id));
         }
+        let source = super::room_handoffs::HandoffSource::resolve(&tx, msg, provenance)?;
+        if source.is_some() && channel_id.is_none() {
+            tx.execute_batch("SAVEPOINT handoff_channel").map_err(storage)?;
+        }
         let resolved_channel_id = if let Some(id) = channel_id {
             if let Some(key) = key
                 && !channel_matches_key(&tx, &msg.room_id, id, key)?
@@ -369,6 +373,52 @@ impl FlockStore {
             )?
             .channel_id
         };
+        let mut remaining = Vec::new();
+        if let Some(source) = &source {
+            let previous = source.previous(&tx, msg, true)?;
+            let mut matched = None;
+            for d in deliveries {
+                let Some((_, id)) = previous.iter().find(|(peer, _)| peer == &d.target_peer) else {
+                    remaining.push(d.clone());
+                    continue;
+                };
+                let saved = Self::channel_message_on(&tx, &msg.room_id, id)?
+                    .ok_or_else(|| FlockError::Storage("missing handoff message".into()))?;
+                if saved.message.attachments != msg.attachments {
+                    return Err(FlockError::Conflict(format!(
+                        "automatic handoff to '{}' already published in channel '{}' as '{}' with different attachments",
+                        d.target_peer, saved.channel_id, id
+                    )));
+                }
+                let prior = Self::deliveries_for_message_on(&tx, id)?;
+                let delivery = prior.iter().find(|row| row.target_peer == d.target_peer)
+                    .ok_or_else(|| FlockError::Storage("missing handoff delivery".into()))?;
+                super::room_handoffs::validate_reuse(d, delivery)?;
+                if let Some((other, _)) = &matched && *other != id {
+                    return Err(FlockError::Conflict("targets already published in separate handoffs".into()));
+                }
+                matched = Some((id, saved));
+            }
+            if remaining.is_empty() && let Some((id, saved)) = matched {
+                let mut rows = Self::deliveries_for_message_on(&tx, id)?;
+                rows.retain(|row| deliveries.iter().any(|d| d.target_peer == row.target_peer));
+                if msg.reply_to.is_some() && saved.channel_id != resolved_channel_id {
+                    return Err(FlockError::InvalidRequest("reply_to belongs to another channel".into()));
+                }
+                // A tool may propose a child channel after an automatic main
+                // channel dispatch. Never leave an empty channel behind.
+                if channel_id.is_none() {
+                    tx.execute_batch("ROLLBACK TO handoff_channel; RELEASE handoff_channel")
+                        .map_err(storage)?;
+                }
+                if let Some((sender, op_id, fingerprint)) = op {
+                    Self::record_op_on(&tx, sender, op_id, fingerprint, &saved.message)?;
+                }
+                tx.commit().map_err(storage)?;
+                return Ok((false, saved.message, rows, saved.channel_id));
+            }
+        }
+        let deliveries = if source.is_some() { remaining.as_slice() } else { deliveries };
         // A late explicit return may arrive after the adapter's fallback.
         // Do not suppress an independent call or a multi-target handoff.
         if let [back] = deliveries
@@ -410,6 +460,9 @@ impl FlockStore {
         };
         super::room_requests::record_request_on(&tx, msg, &resolved_channel_id, &rows, &provenance)?;
         Self::record_return_on(&tx, msg, &rows, false)?;
+        if let Some(source) = source {
+            source.record(&tx, msg, false)?;
+        }
         if provenance.purpose == Some("final") {
             Self::supersede_transcripts_on(&tx, msg, refreshed)?;
         }
