@@ -370,12 +370,19 @@ pub async fn deliver_outbound(
                 }
             }
             Err(err) => {
-                let msg = if err.is_timeout() {
+                last_http_status = None;
+                // Transport errors can include the destination URL in their display text.
+                last_error = Some(if err.is_timeout() {
                     format!("request timed out after {}ms", policy.timeout_ms)
+                } else if err.is_connect() {
+                    "connection failed".to_string()
+                } else if err.is_redirect() {
+                    "redirect failed".to_string()
+                } else if err.is_builder() {
+                    "invalid request".to_string()
                 } else {
-                    err.to_string()
-                };
-                last_error = Some(sanitize_error_summary(&msg, secret));
+                    "request failed".to_string()
+                });
             }
         }
 

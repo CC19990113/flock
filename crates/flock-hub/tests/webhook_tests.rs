@@ -5,12 +5,13 @@ use axum::{
     routing::post,
 };
 use flock_core::{
-    ChatMessage, WEBHOOK_DELIVERY_HEADER, WEBHOOK_EVENT_HEADER, WEBHOOK_SIGNATURE_HEADER,
-    WEBHOOK_TOKEN_HEADER, WsUiEvent,
+    ChatMessage, OutboundWebhook, WEBHOOK_DELIVERY_HEADER, WEBHOOK_EVENT_HEADER,
+    WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TEST_EVENT, WEBHOOK_TOKEN_HEADER, WebhookDeliveryLog,
+    WebhookDeliveryStatus, WebhookRetryPolicy, WsUiEvent,
 };
 use flock_hub::{
     HubState, build_router,
-    webhook::{format_signature_header, verify_signature_header},
+    webhook::{deliver_outbound, format_signature_header, verify_signature_header},
 };
 use flock_store::FlockStore;
 use reqwest::Client;
@@ -108,6 +109,89 @@ async fn spawn_receiver(
         captured,
         counter,
     )
+}
+
+async fn deliver_to_loopback(addr: SocketAddr, max_retries: u32) -> WebhookDeliveryLog {
+    let store = FlockStore::open_in_memory().unwrap();
+    let client = Client::builder().no_proxy().build().unwrap();
+    let hook = OutboundWebhook {
+        id: "receiver".into(),
+        name: "Receiver".into(),
+        url: format!("http://{addr}/"),
+        enabled: true,
+        events: Vec::new(),
+        signing_secret: None,
+        headers: Default::default(),
+        retry_policy: WebhookRetryPolicy {
+            max_retries,
+            initial_backoff_ms: 50,
+            timeout_ms: 500,
+        },
+        created_at: 0,
+        updated_at: 0,
+    };
+    store.upsert_outbound_webhook(&hook).unwrap();
+    let delivery = deliver_outbound(&store, &client, &hook, WEBHOOK_TEST_EVENT, json!({})).await;
+    let logs = store.list_webhook_delivery_logs(Some(&hook.id), 2).unwrap();
+    assert!(logs.as_slice() == std::slice::from_ref(&delivery));
+    delivery
+}
+
+#[tokio::test]
+async fn outbound_webhook_timeout_clears_previous_http_status() {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/",
+        post(move || {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }),
+    );
+    let task = tokio::spawn(axum::serve(listener, app).into_future());
+    let delivery = deliver_to_loopback(addr, 1).await;
+    task.abort();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(delivery.status, WebhookDeliveryStatus::Failed);
+    assert_eq!(delivery.attempts, 2);
+    assert_eq!(delivery.http_status, None);
+    assert_eq!(
+        delivery.error_summary.as_deref(),
+        Some("request timed out after 500ms")
+    );
+}
+
+#[tokio::test]
+async fn outbound_webhook_connection_error_omits_destination() {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let receiver = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Close after the request arrives, without sending an HTTP response.
+        stream.readable().await.unwrap();
+    });
+    let delivery = deliver_to_loopback(addr, 0).await;
+
+    assert_eq!(delivery.status, WebhookDeliveryStatus::Failed);
+    assert_eq!(delivery.attempts, 1);
+    assert_eq!(delivery.http_status, None);
+    let summary = delivery.error_summary.as_deref().unwrap();
+    assert!(!summary.contains(&addr.ip().to_string()));
+    assert!(summary == "request failed");
+    receiver.await.unwrap();
 }
 
 #[tokio::test]
