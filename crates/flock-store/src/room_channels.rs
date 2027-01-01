@@ -59,6 +59,102 @@ fn row_to_channel(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomChannel> {
     })
 }
 
+fn ensure_room_channel_on(
+    tx: &Connection,
+    room_id: &str,
+    key: &RoomChannelKey,
+    display_label: &str,
+    created_by: &str,
+    role: RoomChannelRole<'_>,
+    channel_id: Option<&str>,
+) -> Result<RoomChannel> {
+    let existing = tx
+        .query_row(
+            &format!(
+                "SELECT {CHANNEL_COLUMNS} FROM room_channels
+                  WHERE room_id = ?1 AND canonical_key_json = ?2"
+            ),
+            params![room_id, key.as_json()],
+            row_to_channel,
+        )
+        .optional()
+        .map_err(storage)?;
+    if let Some(existing) = existing {
+        if channel_id.is_some_and(|id| id != existing.channel_id) {
+            return Err(FlockError::InvalidRequest(
+                "channel ID conflicts with the existing subset mapping".into(),
+            ));
+        }
+        return Ok(existing);
+    }
+    let room_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1)",
+            [room_id],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    if !room_exists {
+        return Err(FlockError::NotFound(format!("room {room_id}")));
+    }
+    if let RoomChannelRole::LocalNode(node) = role {
+        let allowed: bool = tx
+            .query_row(
+                "SELECT CASE WHEN authority_hub_id IS NULL THEN NOT EXISTS(
+                SELECT 1 FROM federation_room_links WHERE local_room_id = ?1
+            ) ELSE authority_hub_id = ?2 END FROM rooms WHERE id = ?1",
+                params![room_id, node],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if !allowed || channel_id.is_some() || node.trim().is_empty() {
+            return Err(FlockError::InvalidRequest(
+                "room requires an authority-assigned channel_id".into(),
+            ));
+        }
+    }
+    if role == RoomChannelRole::Replica && channel_id.is_none() {
+        return Err(FlockError::InvalidRequest(
+            "a new replica channel requires an authority-assigned ID".into(),
+        ));
+    }
+
+    let sql = format!(
+        "INSERT INTO room_channels ({CHANNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(room_id, channel_id) DO NOTHING RETURNING {CHANNEL_COLUMNS}"
+    );
+    loop {
+        let id = channel_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("ch-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        if let Some(channel) = tx
+            .query_row(
+                &sql,
+                params![
+                    room_id,
+                    id,
+                    key.as_json(),
+                    display_label,
+                    created_by,
+                    now_unix_ms()
+                ],
+                row_to_channel,
+            )
+            .optional()
+            .map_err(storage)?
+        {
+            return Ok(channel);
+        }
+        // Retry a random collision, never substitute a different ID for
+        // one already assigned by an authority.
+        if channel_id.is_some() {
+            return Err(FlockError::InvalidRequest(
+                "channel ID already belongs to a different subset in this room".into(),
+            ));
+        }
+    }
+}
+
 impl FlockStore {
     /// Resolve a subset by identity, not its label. Only the room authority
     /// may allocate an ID. A replica can look up an existing mapping without
@@ -93,94 +189,72 @@ impl FlockStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let existing = tx
-            .query_row(
-                &format!(
-                    "SELECT {CHANNEL_COLUMNS} FROM room_channels
-                      WHERE room_id = ?1 AND canonical_key_json = ?2"
-                ),
-                params![room_id, key.as_json()],
-                row_to_channel,
-            )
-            .optional()
-            .map_err(storage)?;
-        if let Some(existing) = existing {
-            if channel_id.is_some_and(|id| id != existing.channel_id) {
-                return Err(FlockError::InvalidRequest(
-                    "channel ID conflicts with the existing subset mapping".into(),
-                ));
-            }
-            tx.commit().map_err(storage)?;
-            return Ok(existing);
-        }
-        let room_exists: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1)",
-                [room_id],
-                |row| row.get(0),
-            )
-            .map_err(storage)?;
-        if !room_exists {
-            return Err(FlockError::NotFound(format!("room {room_id}")));
-        }
-        if let RoomChannelRole::LocalNode(node) = role {
-            let allowed: bool = tx
-                .query_row(
-                    "SELECT CASE WHEN authority_hub_id IS NULL THEN NOT EXISTS(
-                    SELECT 1 FROM federation_room_links WHERE local_room_id = ?1
-                ) ELSE authority_hub_id = ?2 END FROM rooms WHERE id = ?1",
-                    params![room_id, node],
-                    |r| r.get(0),
-                )
-                .map_err(storage)?;
-            if !allowed || channel_id.is_some() || node.trim().is_empty() {
-                return Err(FlockError::InvalidRequest(
-                    "room requires an authority-assigned channel_id".into(),
-                ));
-            }
-        }
-        if role == RoomChannelRole::Replica && channel_id.is_none() {
-            return Err(FlockError::InvalidRequest(
-                "a new replica channel requires an authority-assigned ID".into(),
-            ));
-        }
-
-        let sql = format!(
-            "INSERT INTO room_channels ({CHANNEL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(room_id, channel_id) DO NOTHING RETURNING {CHANNEL_COLUMNS}"
-        );
-        let channel = loop {
-            let id = channel_id
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("ch-{}", &Uuid::new_v4().simple().to_string()[..12]));
-            if let Some(channel) = tx
-                .query_row(
-                    &sql,
-                    params![
-                        room_id,
-                        id,
-                        key.as_json(),
-                        display_label,
-                        created_by,
-                        now_unix_ms()
-                    ],
-                    row_to_channel,
-                )
-                .optional()
-                .map_err(storage)?
-            {
-                break channel;
-            }
-            // Retry a random collision, never substitute a different ID for
-            // one already assigned by an authority.
-            if channel_id.is_some() {
-                return Err(FlockError::InvalidRequest(
-                    "channel ID already belongs to a different subset in this room".into(),
-                ));
-            }
-        };
+        let channel = ensure_room_channel_on(
+            &tx,
+            room_id,
+            key,
+            display_label,
+            created_by,
+            role,
+            channel_id,
+        )?;
         tx.commit().map_err(storage)?;
         Ok(channel)
+    }
+
+    /// Atomically resolve/allocate a local channel and publish its message and
+    /// deliveries. The transaction intentionally owns channel creation so a
+    /// failed final membership check or delivery insert cannot leave an empty
+    /// room_channels row or a partially published message.
+    pub fn publish_message_with_deliveries(
+        &self,
+        msg: &ChatMessage,
+        channel_id: Option<&str>,
+        key: Option<&RoomChannelKey>,
+        display_label: &str,
+        local_node: &str,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<String> {
+        if msg.room_id.trim().is_empty()
+            || (channel_id.is_none()
+                && (display_label.trim().is_empty() || msg.from_peer.trim().is_empty()))
+        {
+            return Err(FlockError::InvalidRequest(
+                "room publication requires a room, display label and creator".into(),
+            ));
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let resolved_channel_id = if let Some(id) = channel_id {
+            id.to_owned()
+        } else {
+            let key = key.ok_or_else(|| {
+                FlockError::InvalidRequest("new room channel requires a participant key".into())
+            })?;
+            ensure_room_channel_on(
+                &tx,
+                &msg.room_id,
+                key,
+                display_label,
+                &msg.from_peer,
+                RoomChannelRole::LocalNode(local_node),
+                None,
+            )?
+            .channel_id
+        };
+        Self::insert_checked_channel_message_on(&tx, msg, &resolved_channel_id)?;
+        for delivery in deliveries {
+            if delivery.message_id != msg.id || delivery.room_id != msg.room_id {
+                return Err(FlockError::InvalidRequest(
+                    "delivery does not belong to the published message".into(),
+                ));
+            }
+            Self::insert_delivery_on(&tx, delivery, None)?;
+        }
+        tx.commit().map_err(storage)?;
+        Ok(resolved_channel_id)
     }
 
     /// The main channel exists for every real room, including empty and
@@ -281,6 +355,15 @@ impl FlockStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
+        Self::insert_checked_channel_message_on(&tx, msg, channel_id)?;
+        tx.commit().map_err(storage)
+    }
+
+    fn insert_checked_channel_message_on(
+        tx: &Connection,
+        msg: &ChatMessage,
+        channel_id: &str,
+    ) -> Result<()> {
         if channel_id != MAIN_CHANNEL_ID && !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM room_channels WHERE room_id = ?1 AND channel_id = ?2)",
             params![msg.room_id, channel_id], |r| r.get::<_, bool>(0),
@@ -288,14 +371,13 @@ impl FlockStore {
             return Err(FlockError::InvalidRequest("unknown channel_id in room".into()));
         }
         if let Some(parent) = &msg.reply_to
-            && Self::message_channel_on(&tx, &msg.room_id, parent)?.as_deref() != Some(channel_id)
+            && Self::message_channel_on(tx, &msg.room_id, parent)?.as_deref() != Some(channel_id)
         {
             return Err(FlockError::InvalidRequest(
                 "reply_to does not match channel_id".into(),
             ));
         }
-        Self::insert_channel_message_on(&tx, msg, channel_id)?;
-        tx.commit().map_err(storage)
+        Self::insert_channel_message_on(tx, msg, channel_id)
     }
 
     pub fn list_room_channel_history(

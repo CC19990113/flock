@@ -21,7 +21,7 @@ use bundled::isolated_test_sessiongraph;
 #[cfg(feature = "bundled-adapters")]
 pub use bundled::{default_installer_registry, new_sessiongraph_engine};
 use flock_core::{
-    ApplyResult, CommandLogEntry, DEFAULT_IDLE_SLEEP_MINUTES, DispatchPreference, DoctorReport,
+    ApplyResult, ChannelMessage, ChatMessage, CommandLogEntry, DEFAULT_IDLE_SLEEP_MINUTES, DispatchPreference, DoctorReport,
     FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, InboundMode,
     PeerEndpoint, PeerProfile, PeerStatusSummary, Result, RunState, SessionFilter,
     SessionGraphProgressPayload, SessionGraphSourceProgress, SessionGraphSyncRequest,
@@ -1395,6 +1395,33 @@ impl HubState {
             .cloned()
     }
 
+    pub fn broadcast_message_created(&self, message: ChatMessage) {
+        let channel_id = match self.store.message_channel_id(&message.room_id, &message.id) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                tracing::warn!(
+                    room_id = %message.room_id,
+                    message_id = %message.id,
+                    "broadcasting message without a stored channel_id; using main for compatibility"
+                );
+                flock_core::MAIN_CHANNEL_ID.to_owned()
+            }
+            Err(error) => {
+                tracing::warn!(
+                    room_id = %message.room_id,
+                    message_id = %message.id,
+                    %error,
+                    "failed to read stored channel_id for UI event; using main for compatibility"
+                );
+                flock_core::MAIN_CHANNEL_ID.to_owned()
+            }
+        };
+        self.broadcast_ui(WsUiEvent::MessageCreated(ChannelMessage {
+            message,
+            channel_id,
+        }));
+    }
+
     pub fn broadcast_ui(&self, event: WsUiEvent) {
         if let WsUiEvent::StreamDelta(ref delta) = event
             && let Some(ref rid) = delta.room_id
@@ -1490,9 +1517,23 @@ impl HubState {
         (inbound_mode, can_push, supports_pull_inbox)
     }
 
+    fn remote_node_id_for_profile(&self, profile: &PeerProfile) -> Result<Option<String>> {
+        match &profile.endpoint {
+            PeerEndpoint::Remote {
+                remote_hub_id: Some(hub_id),
+                ..
+            } => Ok(self
+                .store
+                .get_remote_hub(hub_id)?
+                .and_then(|hub| hub.remote_node_id)),
+            _ => Ok(None),
+        }
+    }
+
     async fn build_peer_summary(&self, profile: PeerProfile) -> Result<PeerStatusSummary> {
         let is_cloud = matches!(profile.endpoint, PeerEndpoint::CloudPull { .. });
         let is_remote = matches!(profile.endpoint, PeerEndpoint::Remote { .. });
+        let remote_node_id = self.remote_node_id_for_profile(&profile)?;
         let online = self.is_peer_online(&profile).await;
         let (inbound_mode, can_push_inbound, supports_pull_inbox) =
             self.peer_inbound_capabilities(&profile).await;
@@ -1529,6 +1570,7 @@ impl HubState {
             .count_remote_waiting_deliveries(Some(&profile.id))?;
         Ok(PeerStatusSummary {
             profile: redact_peer_profile(profile),
+            remote_node_id,
             online,
             active_sessions,
             queued_deliveries,
@@ -1714,6 +1756,7 @@ impl HubState {
         for profile in peers {
             let is_cloud = matches!(profile.endpoint, PeerEndpoint::CloudPull { .. });
             let is_remote = matches!(profile.endpoint, PeerEndpoint::Remote { .. });
+            let remote_node_id = self.remote_node_id_for_profile(&profile)?;
             let (inbound_mode, can_push_inbound, supports_pull_inbox) = if is_cloud {
                 (InboundMode::PullInbox, false, true)
             } else if is_remote {
@@ -1746,6 +1789,7 @@ impl HubState {
                 .count_remote_waiting_deliveries(Some(&profile.id))?;
             out.push(PeerStatusSummary {
                 profile: redact_peer_profile(profile),
+                remote_node_id,
                 online: false,
                 active_sessions,
                 queued_deliveries,

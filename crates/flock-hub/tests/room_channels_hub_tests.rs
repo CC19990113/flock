@@ -3,7 +3,8 @@ use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
     ChannelParticipant, ChatMessage, DeliveryStatus, DispatchPreference, FlockError, HarnessKind,
     HarnessRuntimeAdapter, MAIN_CHANNEL_ID, PeerEndpoint, PeerPermissions, PeerProfile, Result,
-    SessionFilter, SessionRef, TokenUsage, canonical_channel_key, now_unix_ms,
+    RemoteHubMode, RemoteHubRecord, SessionFilter, SessionRef, TokenUsage, WsUiEvent,
+    canonical_channel_key, now_unix_ms,
 };
 use flock_hub::inbox::ack_consumed_channel_deliveries;
 use flock_hub::queue::{
@@ -418,6 +419,58 @@ fn pair() -> Value {
     json!({"channel_peers":["alpha", "beta"]})
 }
 
+#[test]
+fn peer_status_summary_exposes_remote_node_id_separately_from_hub_id() {
+    let h = Hub::new();
+    h.state
+        .store
+        .upsert_remote_hub(&RemoteHubRecord {
+            id: "west".into(),
+            remote_node_id: Some("node-west".into()),
+            display_name: "West".into(),
+            os: None,
+            url: "http://127.0.0.1".into(),
+            fallback_urls: vec![],
+            auth_token: String::new(),
+            peer_prefix: "west".into(),
+            mode: RemoteHubMode::Manual,
+            enabled: true,
+            auto_sync_peers: true,
+            exposed_remote_peers: None,
+            last_seen_at: None,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+    h.state
+        .store
+        .upsert_peer(&PeerProfile {
+            id: "west:alpha".into(),
+            display_name: "West Alpha".into(),
+            aliases: vec![],
+            harness_kind: HarnessKind::Remote,
+            capabilities: vec![],
+            description: String::new(),
+            endpoint: PeerEndpoint::Remote {
+                url: "http://127.0.0.1".into(),
+                auth_ref: None,
+                remote_hub_id: Some("west".into()),
+                remote_peer_id: Some("alpha".into()),
+                remote_harness_kind: Some(HarnessKind::DshDesktop),
+            },
+            permissions: PeerPermissions::default(),
+        })
+        .unwrap();
+
+    let peers = h.state.build_peer_summaries_passive().unwrap();
+    let remote = peers.iter().find(|p| p.profile.id == "west:alpha").unwrap();
+    let json = serde_json::to_value(remote).unwrap();
+    assert_eq!(json["remote_node_id"], "node-west");
+    assert_eq!(json["endpoint"]["remote_hub_id"], "west");
+    assert_eq!(json["endpoint"]["remote_peer_id"], "alpha");
+}
+
 #[tokio::test]
 async fn replies_inherit_full_channel_not_the_wakeup_subset_and_reject_conflicts() {
     let h = Hub::new();
@@ -509,6 +562,116 @@ async fn replies_inherit_full_channel_not_the_wakeup_subset_and_reject_conflicts
         .is_err()
     );
     assert!(h.state.store.get_room("missing").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn message_created_ui_events_include_the_persisted_subset_channel_for_send_and_reply() {
+    let h = Hub::new();
+    let mut events = h.state.ui_tx.subscribe();
+    let sent = h
+        .send(
+            "subset send",
+            json!({"from_peer":"alpha", "channel_peers":["alpha", "beta"]}),
+        )
+        .await
+        .unwrap();
+    let created = timeout(LIMIT, async {
+        loop {
+            if let Ok(WsUiEvent::MessageCreated(message)) = events.recv().await {
+                break message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let frame = serde_json::to_value(WsUiEvent::MessageCreated(created)).unwrap();
+    assert_eq!(frame["type"], "message_created");
+    assert_eq!(frame["payload"]["id"], sent.response.message_id);
+    assert_eq!(frame["payload"]["channel_id"], sent.channel_id);
+    assert_ne!(sent.channel_id, MAIN_CHANNEL_ID);
+
+    let reply = h
+        .send(
+            "subset reply",
+            json!({"from_peer":"alpha", "reply_to":sent.response.message_id}),
+        )
+        .await
+        .unwrap();
+    let reply_created = timeout(LIMIT, async {
+        loop {
+            if let Ok(WsUiEvent::MessageCreated(message)) = events.recv().await {
+                break message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply_created.message.id, reply.response.message_id);
+    assert_eq!(reply_created.channel_id, sent.channel_id);
+    assert_eq!(
+        h.state
+            .store
+            .message_channel_id(ROOM, &reply.response.message_id)
+            .unwrap()
+            .as_deref(),
+        Some(reply_created.channel_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn member_removed_before_final_gate_check_leaves_no_channel_message_or_delivery() {
+    let h = Hub::new();
+    h.recorder.block_resolution.store(true, Ordering::SeqCst);
+    let mut body = request("must be rejected");
+    body.as_object_mut().unwrap().extend(
+        json!({
+            "from_peer":"alpha",
+            "channel_peers":["alpha", "beta"],
+            "targets":[{"peer_id":"beta", "session_strategy":{"kind":"auto"}}]
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let req: ChannelSendRequest = serde_json::from_value(body).unwrap();
+    let state = Arc::clone(&h.state);
+    let send = tokio::spawn(async move { validate_and_enqueue_channel(&state, req).await });
+    h.recorder.entered.notified().await;
+    h.state
+        .store
+        .set_room_members(ROOM, &["alpha".to_owned()])
+        .unwrap();
+    h.recorder.release.notify_one();
+    assert!(matches!(send.await.unwrap(), Err(FlockError::PermissionDenied(_))));
+    assert_eq!(h.state.store.list_room_channels(ROOM).unwrap().len(), 1);
+    assert!(h.state.store.list_room_messages(ROOM, 20).unwrap().is_empty());
+    assert!(h.state.store.list_deliveries(None, 20).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_second_delivery_rolls_back_subset_message_and_first_delivery() {
+    let h = Hub::new();
+    let baseline = h.send("main", json!({})).await.unwrap();
+    let mut message = h.message(&baseline);
+    message.id = "failed-publication".into();
+    let mut delivery = baseline.response.deliveries[0].clone();
+    delivery.id = "duplicate-delivery".into();
+    delivery.message_id = message.id.clone();
+    let key = flock_core::RoomChannelKey::new(&[("node".into(), "beta".into())]).unwrap();
+    let store = &h.state.store;
+    let result = store.publish_message_with_deliveries(
+        &message,
+        None,
+        Some(&key),
+        "Beta",
+        "node",
+        &[delivery.clone(), delivery],
+    );
+    assert!(matches!(result, Err(FlockError::Storage(_))));
+    assert!(store.room_channel_by_key(ROOM, &key).unwrap().is_none());
+    assert!(store.get_message(&message.id).unwrap().is_none());
+    assert!(store.get_delivery("duplicate-delivery").unwrap().is_none());
+    assert_eq!(store.list_deliveries(None, 20).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -878,6 +1041,17 @@ async fn room_readers_see_all_channels_and_filters_precede_limit_over_mcp_and_ht
     let h = Hub::new();
     let base = h.http().await;
     let room_url = format!("{base}/api/v1/rooms/{ROOM}");
+    let status = client()
+        .get(format!("{base}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["local_node_id"], h.state.federation.config_snapshot().await.node_id);
     let mut body = request("first");
     body["channel_peers"] = json!(["alpha", "beta"]);
     let first = client()

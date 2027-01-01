@@ -17,7 +17,7 @@ use crate::layout::DshLayout;
 use async_trait::async_trait;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
-    ChatMessage, DispatchPreference, FlockError, HarnessKind, HarnessRuntimeAdapter, PeerProfile,
+    ChannelMessage, ChatMessage, DispatchPreference, FlockError, HarnessKind, HarnessRuntimeAdapter, PeerProfile,
     Result, RunState, SessionFilter, SessionRef, SessionStrategy, WsAdapterMessage,
     WsAdapterTransport, WsUiEvent, now_unix_ms, now_unix_secs,
 };
@@ -824,7 +824,13 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                                 token_usage: None,
                             };
                             store.insert_message(&reply_msg)?;
-                            self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
+                            let channel_id = store
+                                .message_channel_id(&reply_msg.room_id, &reply_msg.id)?
+                                .unwrap_or_else(|| flock_core::MAIN_CHANNEL_ID.to_owned());
+                            self.broadcast_ui(WsUiEvent::MessageCreated(ChannelMessage {
+                                message: reply_msg,
+                                channel_id,
+                            }));
                         }
                 }
 

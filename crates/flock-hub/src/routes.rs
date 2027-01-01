@@ -71,7 +71,9 @@ pub async fn status(State(state): State<Arc<HubState>>) -> ApiResult<StatusRespo
         .filter(|s| s.stalled)
         .collect();
     let blocked_deliveries = state.store.list_blocked_deliveries(50)?;
+    let local_node_id = state.federation.config_snapshot().await.node_id;
     Ok(Json(StatusResponse {
+        local_node_id,
         paused,
         uptime_secs: state.started_at.elapsed().as_secs(),
         peers_online,

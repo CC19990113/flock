@@ -7278,7 +7278,7 @@ async fn handle_inbound_goal_dispatch(
         token_usage: None,
     };
     state.store.insert_message(&msg)?;
-    state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
+    state.broadcast_message_created(msg.clone());
     state.hub_inbox.notify_room(&room.id).await;
 
     let _ = state
@@ -7375,7 +7375,7 @@ async fn handle_inbound_goal_answer(
         token_usage: None,
     };
     state.store.insert_message(&msg)?;
-    state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
+    state.broadcast_message_created(msg.clone());
     state.hub_inbox.notify_room(&inbound_task.local_room_id).await;
 
     let lease_timeout_secs = state
@@ -8569,7 +8569,7 @@ async fn receive_push(
                 current
             };
             drop(_guard);
-            state.broadcast_ui(WsUiEvent::MessageCreated(chat_msg.clone()));
+            state.broadcast_message_created(chat_msg.clone());
             state.hub_inbox.notify_room(&origin_room_id).await;
 
             // Wake Antigravity session or pull-inbox peer waiter if it sent a preceding message in this room

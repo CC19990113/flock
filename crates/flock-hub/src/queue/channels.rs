@@ -48,9 +48,7 @@ fn participant(state: &HubState, local: &str, peer: PeerProfile) -> Result<Chann
         } => {
             let node = state
                 .store
-                .list_remote_hubs()?
-                .into_iter()
-                .find(|h| h.id == hub)
+                .get_remote_hub(&hub)?
                 .and_then(|h| h.remote_node_id)
                 .ok_or_else(|| {
                     FlockError::InvalidRequest("channel peer has no stable remote node_id".into())
@@ -177,26 +175,19 @@ impl ChannelPlan {
         self.id.as_deref() == Some(MAIN_CHANNEL_ID)
     }
 
-    pub fn ensure(self, state: &HubState, room: &str, from: &str) -> Result<String> {
-        if let Some(id) = self.id {
-            return Ok(id);
-        }
-        let label = self
-            .participants
+    pub(super) fn allocation_key(&self) -> Result<RoomChannelKey> {
+        RoomChannelKey::new(&self.participants)
+    }
+
+    pub(super) fn display_label(&self) -> String {
+        self.participants
             .iter()
             .map(|(_, peer)| peer.as_str())
             .collect::<Vec<_>>()
-            .join(", ");
-        Ok(state
-            .store
-            .ensure_room_channel(
-                room,
-                &RoomChannelKey::new(&self.participants)?,
-                &label,
-                from,
-                flock_store::RoomChannelRole::LocalNode(&self.local_node),
-                None,
-            )?
-            .channel_id)
+            .join(", ")
+    }
+
+    pub(super) fn local_node(&self) -> &str {
+        &self.local_node
     }
 }

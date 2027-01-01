@@ -180,7 +180,7 @@ fn insert_goal_room_message(
         token_usage: None,
     };
     state.store.insert_message(&msg)?;
-    state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
+    state.broadcast_message_created(msg.clone());
     Ok(msg)
 }
 

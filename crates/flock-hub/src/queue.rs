@@ -759,7 +759,7 @@ async fn validate_and_enqueue_inner(
         // Do not allocate a new subset if even its first hop is forbidden.
         return Err(FlockError::HopLimitExceeded { hops: 1, max_hops: 0 });
     }
-    let channel_id = channel.ensure(state, &room.id, &from_peer)?;
+    let mut channel_id = channel.id.clone();
     let is_new_message = existing_message.is_none();
     let mut message = existing_message.unwrap_or_else(|| ChatMessage {
         id: format!("msg-{}", Uuid::new_v4()),
@@ -847,6 +847,34 @@ async fn validate_and_enqueue_inner(
     {
         let publication = state.hub_inbox.publication(&room.id);
         let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
+        if draft.is_none() {
+            room = state
+                .store
+                .get_room(&room.id)?
+                .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
+        }
+        let restricted = autonomous && (!bootstrap || !room.members.is_empty());
+        if restricted {
+            require_room_member(&room, &from_peer)?;
+        }
+        for (delivery, &(human, cloud, _, _)) in deliveries.iter().zip(&routes) {
+            if restricted && !human {
+                require_room_member(&room, &delivery.target_peer)?;
+            }
+            if cloud && !room.cloud_opt_in_peers.contains(&delivery.target_peer) {
+                return Err(FlockError::PermissionDenied(format!(
+                    "room '{}' has not opted in for cloud peer '{}'",
+                    room.id, delivery.target_peer
+                )));
+            }
+        }
+        let allocation_key = channel_id.is_none().then(|| channel.allocation_key()).transpose()?;
+        if let Some(key) = &allocation_key {
+            channel_id = state
+                .store
+                .room_channel_by_key(&room.id, key)?
+                .map(|existing| existing.channel_id);
+        }
         // A second sender may have published (or won the first allocation)
         // while a route was resolving. Timestamp and guard in publication order
         // so a delayed send cannot land behind an already returned cursor.
@@ -855,9 +883,13 @@ async fn validate_and_enqueue_inner(
             message.created_at = now_ms;
         }
         if guard_hops {
-            let recent = state
-                .store
-                .list_room_messages_in_channel(&room.id, &channel_id, 12)?;
+            let recent = if let Some(channel_id) = channel_id.as_deref() {
+                state
+                    .store
+                    .list_room_messages_in_channel(&room.id, channel_id, 12)?
+            } else {
+                Vec::new()
+            };
             if is_new_message {
                 message.hop_count = compute_autonomous_hop_count(
                     false,
@@ -890,44 +922,17 @@ async fn validate_and_enqueue_inner(
             }
         }
         let _delivery_guard = state.lock_delivery_updates();
-        if draft.is_none() {
-            room = state
-                .store
-                .get_room(&room.id)?
-                .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
-        }
-        let restricted = autonomous && (!bootstrap || !room.members.is_empty());
-        if restricted {
-            require_room_member(&room, &from_peer)?;
-        }
-        for (delivery, &(human, cloud, _, _)) in deliveries.iter().zip(&routes) {
-            if restricted && !human {
-                require_room_member(&room, &delivery.target_peer)?;
-            }
-            if cloud && !room.cloud_opt_in_peers.contains(&delivery.target_peer) {
-                return Err(FlockError::PermissionDenied(format!(
-                    "room '{}' has not opted in for cloud peer '{}'",
-                    room.id, delivery.target_peer
-                )));
-            }
-        }
         let title = explicit_title.as_deref().filter(|_| {
             existed && (room.title == room.id || room.title.starts_with("Room "))
         });
-        if origin.is_none() {
-            if let Some(new_title) = title
-                && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
-            {
-                room = updated;
-                room_changed = true;
-            }
-            state
-                .store
-                .insert_message_in_channel(&message, &channel_id)?;
-        }
-        for (inserted, (delivery, &(human, _, local, pull_only))) in
-            deliveries.iter_mut().zip(&routes).enumerate()
+        if origin.is_none()
+            && let Some(new_title) = title
+            && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
         {
+            room = updated;
+            room_changed = true;
+        }
+        for (delivery, &(human, _, local, pull_only)) in deliveries.iter_mut().zip(&routes) {
             if matches!(delivery.session_strategy, SessionStrategy::Auto)
                 && delivery.target_session.as_deref().is_some_and(|sid| {
                     !auto_candidate_is_available(state, &room.id, &delivery.target_peer, sid)
@@ -937,10 +942,11 @@ async fn validate_and_enqueue_inner(
             }
             delivery.created_at = now_ms;
             delivery.updated_at = now_ms;
+            // A never-published subset has no ID and cannot have a registered waiter.
             let room_wait = local
-                && state
-                    .hub_inbox
-                    .absorbs(delivery, &message, &channel_id, state);
+                && channel_id.as_deref().is_some_and(|id| {
+                    state.hub_inbox.absorbs(delivery, &message, id, state)
+                });
             if human || (pull_only && !room_wait) {
                 delivery.status = DeliveryStatus::Delivered;
                 delivery.attempts = 1;
@@ -948,25 +954,16 @@ async fn validate_and_enqueue_inner(
             } else {
                 has_queued = true;
             }
-            if origin.is_none()
-                && let Err(error) = state.store.insert_delivery(delivery)
-            {
-                // The message and earlier routes are already durable. Do not
-                // announce or mirror this as a successful publication.
-                tracing::error!(
-                    room_id = %room.id,
-                    message_id = %message.id,
-                    delivery_id = %delivery.id,
-                    inserted,
-                    targets = routes.len(),
-                    %error,
-                    "incomplete room publication"
-                );
-                if inserted > 0 {
-                    state.queue_notify.notify_one();
-                }
-                return Err(error);
-            }
+        }
+        if origin.is_none() {
+            channel_id = Some(state.store.publish_message_with_deliveries(
+                &message,
+                channel_id.as_deref(),
+                allocation_key.as_ref(),
+                &channel.display_label(),
+                channel.local_node(),
+                &deliveries,
+            )?);
         }
         if let Some(origin) = origin {
             let link = origin.room_link;
@@ -1004,6 +1001,10 @@ async fn validate_and_enqueue_inner(
             }
         }
     }
+
+    let channel_id = channel_id.ok_or_else(|| {
+        FlockError::Internal("message publication did not resolve a channel_id".into())
+    })?;
 
     let mut target_peer_ids = Vec::new();
     let mut seen_target_peer_ids = HashSet::new();
@@ -1082,7 +1083,7 @@ async fn validate_and_enqueue_inner(
         {
             adapter.on_outbound_message(&from_peer, &message).await;
         }
-        state.broadcast_ui(WsUiEvent::MessageCreated(message.clone()));
+        state.broadcast_message_created(message.clone());
         if channel_id == MAIN_CHANNEL_ID {
             let fed_state = Arc::clone(state);
             let fed_msg = message.clone();
@@ -3142,7 +3143,7 @@ pub(crate) async fn post_direct_reply_if_missing(
             .insert_message_in_channel(&reply_msg, &channel_id)?;
         channel_id
     };
-    state.broadcast_ui(WsUiEvent::MessageCreated(reply_msg.clone()));
+    state.broadcast_message_created(reply_msg.clone());
     state
         .hub_inbox
         .notify_channel(&reply_msg.room_id, &channel_id)
