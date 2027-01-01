@@ -238,8 +238,14 @@ async fn pair() -> (Arc<HubState>, Arc<HubState>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queue_keeps_distinct_sends_in_one_debounce_window() {
+    use flock_core::{DeliveryStatus, DispatchPreference};
     use tokio::time::{Duration, sleep, timeout};
     let (a, b) = pair().await;
+    // Keep one route pending on B so we can check the returned remote delivery IDs
+    // even when the other target acknowledges immediately via its pull inbox.
+    let mut pending_peer = b.store.get_peer("chatgpt").unwrap().unwrap();
+    pending_peer.permissions.dispatch_preference = DispatchPreference::CliOnly;
+    b.store.upsert_peer(&pending_peer).unwrap();
     let room = a.store.ensure_room(None, None).unwrap();
     let mut targets = vec![];
     for id in ["other:chatgpt", "other:antigravity"] {
@@ -262,19 +268,18 @@ async fn queue_keeps_distinct_sends_in_one_debounce_window() {
         originals.push(a.store.get_message(&sent.message_id).unwrap().unwrap());
     }
     flock_hub::queue::run_queue_tick(&a).await.unwrap();
-    timeout(Duration::from_secs(5), async {
+    let routes = timeout(Duration::from_secs(5), async {
         loop {
             let routes = a.store.list_deliveries(None, 10).unwrap();
             if routes.len() == 4
                 && routes.iter().all(|d| {
                     matches!(
                         d.status,
-                        flock_core::DeliveryStatus::Delivered
-                            | flock_core::DeliveryStatus::RemoteWaiting
+                        DeliveryStatus::Delivered | DeliveryStatus::RemoteWaiting
                     )
                 })
             {
-                break;
+                break routes;
             }
             sleep(Duration::from_millis(10)).await;
         }
@@ -292,29 +297,34 @@ async fn queue_keeps_distinct_sends_in_one_debounce_window() {
     assert_eq!(received.len(), 2);
     let deliveries = b.store.list_deliveries(None, 10).unwrap();
     assert_eq!(deliveries.len(), 4);
-    let mut pending: std::collections::HashSet<_> = a
-        .store
-        .list_deliveries(None, 10)
-        .unwrap()
-        .into_iter()
-        .map(|d| d.id)
-        .collect();
-    for d in &deliveries {
-        let (hub, origin_id, origin_room) =
-            b.store.get_delivery_origin_meta(&d.id).unwrap().unwrap();
-        assert_eq!(hub, "other");
-        assert_eq!(origin_room, room.id);
-        assert!(pending.remove(&origin_id));
-    }
     for (local, remote) in originals.iter().zip(&received) {
         assert_eq!(remote.content, "identical");
         assert_link(&a, local, remote);
         assert_link(&b, remote, local);
         for peer in ["chatgpt", "antigravity"] {
-            assert!(
-                deliveries
-                    .iter()
-                    .any(|d| d.message_id == remote.id && d.target_peer == peer)
+            let target = format!("other:{peer}");
+            let origin = routes
+                .iter()
+                .find(|d| d.message_id == local.id && d.target_peer == target)
+                .unwrap();
+            let delivery = deliveries
+                .iter()
+                .find(|d| d.message_id == remote.id && d.target_peer == peer)
+                .unwrap();
+            assert_eq!(origin.attempts, 1);
+            if peer == pending_peer.id {
+                assert!(!delivery.status.is_terminal());
+            }
+            if delivery.status == DeliveryStatus::Delivered {
+                assert_eq!(origin.status, DeliveryStatus::Delivered);
+            } else {
+                assert_eq!(origin.status, DeliveryStatus::RemoteWaiting);
+                assert_eq!(origin.remote_delivery_id.as_ref(), Some(&delivery.id));
+                assert_eq!(origin.remote_status, Some(delivery.status));
+            }
+            assert_eq!(
+                b.store.get_delivery_origin_meta(&delivery.id).unwrap(),
+                Some(("other".into(), origin.id.clone(), room.id.clone()))
             );
         }
     }
@@ -421,16 +431,23 @@ async fn node_addressed_peer_reply_uses_the_same_links_as_dispatch() {
     let room = a.store.ensure_room(None, None).unwrap();
     send(&a, &room.id, None, vec![]).await;
     let other = b.store.list_rooms().unwrap().pop().unwrap();
-    let reply = flock_core::ChatMessage {
-        id: "node-addressed-answer".into(),
-        from_peer: "chatgpt".into(),
-        content: "answer".into(),
-        reply_to: Some("pre-upgrade-parent".into()),
+    // A pre-upgrade parent exists in B's room but has no message link on A.
+    let parent = flock_core::ChatMessage {
+        id: "pre-upgrade-parent".into(),
+        content: "local history".into(),
         ..b.store
             .list_room_messages(&other.id, 1)
             .unwrap()
             .pop()
             .unwrap()
+    };
+    b.store.insert_message(&parent).unwrap();
+    let reply = flock_core::ChatMessage {
+        id: "node-addressed-answer".into(),
+        from_peer: "chatgpt".into(),
+        content: "answer".into(),
+        reply_to: Some(parent.id.clone()),
+        ..parent
     };
     b.store.insert_message(&reply).unwrap();
     let node = a.federation.config_snapshot().await.node_id;

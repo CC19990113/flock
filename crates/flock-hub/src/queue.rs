@@ -1879,11 +1879,15 @@ fn waiting_for_reader(state: &HubState, d: &DeliveryRecord, channel_id: &str) ->
 }
 
 fn same_dispatch_batch(
+    endpoint: &PeerEndpoint,
     a: &DeliveryRecord,
     b: &DeliveryRecord,
     channel_ids: &BTreeMap<String, String>,
 ) -> bool {
-    a.room_id == b.room_id
+    // Only local adapters accept a batch. Federation identifies one message and
+    // one origin delivery per RPC, even within the same room and channel.
+    matches!(endpoint, PeerEndpoint::Local)
+        && a.room_id == b.room_id
         && channel_ids[&a.message_id] == channel_ids[&b.message_id]
         && a.session_strategy == b.session_strategy
         && a.model == b.model
@@ -2286,13 +2290,10 @@ pub async fn run_queue_tick(state: &Arc<HubState>) -> Result<Option<Instant>> {
             let channels = Arc::clone(&channel_ids);
             tokio::spawn(async move {
                 let _owner = owner;
-                // Each adapter request carries one room ID. Preserve session order when
-                // consecutive messages belong to different rooms.
-                for batch in dispatched.chunk_by(|a, b| {
-                    // Each adapter request carries one room and channel. Preserve
-                    // session order while never combining independent streams.
-                    same_dispatch_batch(a, b, &channels)
-                }) {
+                // Keep all calls for this session in order, including singleton remote sends.
+                for batch in
+                    dispatched.chunk_by(|a, b| same_dispatch_batch(&peer.endpoint, a, b, &channels))
+                {
                     let active: Vec<_> = batch
                         .iter()
                         .filter(|d| still_dispatched(&state_clone, d))
@@ -2427,75 +2428,67 @@ async fn dispatch_batch(
         return;
     }
 
-    let first_msg = &messages[0];
-    let first_delivery = &batch[0];
-
     if matches!(&peer.endpoint, PeerEndpoint::Remote { .. }) {
-        let remote_content = format_remote_dispatch_content(&messages);
-        let outcome = state
-            .federation
-            .dispatch_message_to_remote(&state, &peer, first_msg, first_delivery, &remote_content)
-            .await;
-        match outcome {
-            Ok(remote_out) => {
+        // Keep each receipt paired with its request even if the caller changes batching.
+        for (msg, d) in messages.iter().zip(batch) {
+            let remote_content = format_remote_dispatch_content(std::slice::from_ref(msg));
+            let remote_out = match state
+                .federation
+                .dispatch_message_to_remote(&state, &peer, msg, d, &remote_content)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    handle_batch_failure(&state, &peer, std::slice::from_ref(d), &e).await;
+                    continue;
+                }
+            };
+            {
+                let _guard = state.lock_delivery_updates();
+                if !still_dispatched(&state, d) {
+                    continue;
+                }
                 if let (Some(remote_did), Some(remote_status)) = (
                     remote_out.remote_delivery_id.as_deref(),
                     remote_out.remote_status,
                 ) && !remote_status.is_terminal()
                 {
-                    for d in batch {
-                        let _guard = state.lock_delivery_updates();
-                        if !still_dispatched(&state, d) {
-                            continue;
-                        }
-                        if let Ok(Some(updated)) = state.store.set_delivery_remote_waiting(
-                            &d.id,
-                            remote_out.delivered_session.as_deref(),
-                            remote_did,
-                            remote_status,
-                            remote_out.remote_wait_reason.as_deref(),
-                        ) {
-                            state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
-                        }
+                    if let Ok(Some(updated)) = state.store.set_delivery_remote_waiting(
+                        &d.id,
+                        remote_out.delivered_session.as_deref(),
+                        remote_did,
+                        remote_status,
+                        remote_out.remote_wait_reason.as_deref(),
+                    ) {
+                        state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
                     }
-                } else {
-                    let now = now_unix_ms();
-                    for d in batch {
-                        let _guard = state.lock_delivery_updates();
-                        if !still_dispatched(&state, d) {
-                            continue;
-                        }
-                        if let Ok(Some(updated)) = state.store.update_delivery(
-                            &d.id,
-                            DeliveryStatus::Delivered,
-                            remote_out.delivered_session.as_deref(),
-                            None,
-                            Some(None),
-                            Some(None),
-                            Some(Some(now)),
-                        ) {
-                            let _ = state.store.set_delivery_wait_reason(&updated.id, None);
-                            let refreshed = state
-                                .store
-                                .get_delivery(&updated.id)
-                                .ok()
-                                .flatten()
-                                .unwrap_or(updated);
-                            state.broadcast_ui(WsUiEvent::DeliveryUpdated(refreshed));
-                        }
-                    }
+                } else if let Ok(Some(updated)) = state.store.update_delivery(
+                    &d.id,
+                    DeliveryStatus::Delivered,
+                    remote_out.delivered_session.as_deref(),
+                    None,
+                    Some(None),
+                    Some(None),
+                    Some(Some(now_unix_ms())),
+                ) {
+                    let _ = state.store.set_delivery_wait_reason(&updated.id, None);
+                    let refreshed = state
+                        .store
+                        .get_delivery(&updated.id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(updated);
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(refreshed));
                 }
-                state.broadcast_peer_update(&peer.id).await;
-                state.schedule_background_index();
             }
-            Err(e) => {
-                handle_batch_failure(&state, &peer, batch, &e).await;
-                state.broadcast_peer_update(&peer.id).await;
-            }
+            state.schedule_background_index();
         }
+        state.broadcast_peer_update(&peer.id).await;
         return;
     }
 
+    let first_msg = &messages[0];
+    let first_delivery = &batch[0];
     let result: Result<Option<String>> = {
         let label = if channel_id == MAIN_CHANNEL_ID {
             "Main".to_owned()
@@ -4976,17 +4969,25 @@ mod tests {
         let a = delivery("a", "room-a");
         let b = delivery("b", "room-b");
         let c = delivery("c", "room-a");
-        let mut channels = BTreeMap::new();
-        channels.insert(a.message_id.clone(), MAIN_CHANNEL_ID.into());
-        channels.insert(b.message_id.clone(), MAIN_CHANNEL_ID.into());
-        channels.insert(c.message_id.clone(), "subset".into());
-
-        assert!(!same_dispatch_batch(&a, &b, &channels));
-        assert!(!same_dispatch_batch(&a, &c, &channels));
-        assert!(same_dispatch_batch(&a, &delivery("d", "room-a"), &{
-            let mut same = channels.clone();
-            same.insert("msg-d".into(), MAIN_CHANNEL_ID.into());
-            same
-        }));
+        let d = delivery("d", "room-a");
+        let channels = BTreeMap::from([
+            (a.message_id.clone(), MAIN_CHANNEL_ID.into()),
+            (b.message_id.clone(), MAIN_CHANNEL_ID.into()),
+            (c.message_id.clone(), "subset".into()),
+            (d.message_id.clone(), MAIN_CHANNEL_ID.into()),
+        ]);
+        let remote = PeerEndpoint::Remote {
+            url: String::new(),
+            auth_ref: None,
+            remote_hub_id: None,
+            remote_peer_id: None,
+            remote_harness_kind: None,
+        };
+        for endpoint in [&PeerEndpoint::Local, &remote] {
+            assert!(!same_dispatch_batch(endpoint, &a, &b, &channels));
+            assert!(!same_dispatch_batch(endpoint, &a, &c, &channels));
+        }
+        assert!(same_dispatch_batch(&PeerEndpoint::Local, &a, &d, &channels));
+        assert!(!same_dispatch_batch(&remote, &a, &d, &channels));
     }
 }
