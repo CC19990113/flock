@@ -226,14 +226,19 @@ async fn a_goal_named_alias_does_not_make_a_registered_peer_the_system_worker() 
     .await;
 }
 
-#[tokio::test]
-async fn only_admin_patch_can_admit_a_peer_and_unlock_the_same_http_send() {
-    let state = hub();
+async fn serve_rooms(state: &Arc<HubState>) -> (String, tokio::task::JoinHandle<()>) {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rooms = format!("http://{}/api/v1/rooms", socket.local_addr().unwrap());
     let app =
         build_router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    (rooms, server)
+}
+
+#[tokio::test]
+async fn only_admin_patch_can_admit_a_peer_and_unlock_the_same_http_send() {
+    let state = hub();
+    let (rooms, server) = serve_rooms(&state).await;
     let http = reqwest::Client::new();
     let room: Room = http
         .post(&rooms)
@@ -348,4 +353,247 @@ async fn federation_checks_the_mapped_room_before_link_or_message_writes() {
     .await;
     assert!(matches!(pushed, Err(FlockError::PermissionDenied(_))));
     assert_eq!(snapshot(&state, id), before);
+}
+
+// The queue probes push capability after validating every target, immediately
+// before taking the publication locks. Pause there without a production hook.
+struct DispatchGate {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl flock_core::HarnessRuntimeAdapter for DispatchGate {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::DshDesktop
+    }
+    fn capabilities(&self) -> flock_core::AdapterCapabilities {
+        Default::default()
+    }
+    async fn is_online(&self, _: &PeerProfile) -> bool {
+        true
+    }
+    async fn can_push_inbound(&self, _: &PeerProfile) -> bool {
+        self.reached.notify_one();
+        let _permit = self.resume.acquire().await.unwrap();
+        true
+    }
+    async fn list_sessions(
+        &self,
+        _: &PeerProfile,
+        _: &flock_core::SessionFilter,
+    ) -> flock_core::Result<Vec<SessionRef>> {
+        Ok(vec![])
+    }
+    async fn resolve_auto_session(
+        &self,
+        _: &PeerProfile,
+        _: &flock_core::AdapterRoutingContext,
+    ) -> flock_core::Result<Option<String>> {
+        Ok(None)
+    }
+    async fn refresh_session_states(
+        &self,
+        _: &PeerProfile,
+        _: &[String],
+    ) -> flock_core::Result<Vec<SessionRef>> {
+        Ok(vec![])
+    }
+    async fn is_session_idle(&self, _: &PeerProfile, _: &str) -> flock_core::Result<bool> {
+        Ok(true)
+    }
+    async fn dispatch(
+        &self,
+        _: flock_core::AdapterDispatchRequest,
+    ) -> flock_core::Result<flock_core::AdapterDispatchOutcome> {
+        unreachable!("no queue worker in this test")
+    }
+}
+
+fn linked_room(state: &HubState) -> Room {
+    let mut author = state.store.get_peer("author").unwrap().unwrap();
+    author.aliases.push("remote:west:worker".into());
+    state.store.upsert_peer(&author).unwrap();
+    let room = room(state);
+    // The sender owns the room, but the target has no link yet.
+    state
+        .store
+        .upsert_federation_room_link(&flock_core::FederationRoomLink {
+            local_room_id: room.id.clone(),
+            remote_hub_id: "node-west".into(),
+            remote_room_id: "west-room".into(),
+            remote_peer_id: "worker".into(),
+            local_peer_id: "author".into(),
+            verified_node_id: Some("node-west".into()),
+            origin_token_id: None,
+            updated_at: 1,
+        })
+        .unwrap();
+    room
+}
+
+async fn review(state: &Arc<HubState>, cwd: &std::path::Path) -> flock_core::Result<Value> {
+    handle_federation_rpc(
+        state,
+        true,
+        FederationCallerContext {
+            verified_node_id: Some("node-west"),
+            ..Default::default()
+        },
+        "dispatch_message",
+        json!({
+            "origin_node_id":"node-west", "origin_room_id":"west-room",
+            "origin_peer_id":"worker", "target_peer_id":"reviewer",
+            "origin_room_title":"Review", "origin_workspace":cwd,
+            "origin_message_id":"west-message", "origin_delivery_id":"west-delivery",
+            "content":"review this change",
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn failed_first_dispatch_does_not_create_or_announce_a_room() {
+    let state = hub();
+    let mut reviewer = state.store.get_peer("reviewer").unwrap().unwrap();
+    reviewer.permissions.allowed_callers = Some(vec!["author".into()]);
+    state.store.upsert_peer(&reviewer).unwrap();
+    let events = state.ui_tx.subscribe();
+    let cwd = tempfile::tempdir().unwrap();
+    let err = review(&state, cwd.path()).await.unwrap_err();
+    assert!(matches!(err, FlockError::PermissionDenied(_)));
+    assert!(state.store.list_rooms().unwrap().is_empty());
+    assert!(state.store.list_deliveries(None, 10).unwrap().is_empty());
+    assert!(state.store.find_room_links_by_remote_room("west-room").unwrap().is_empty());
+    assert!(events.is_empty());
+
+    reviewer.permissions.allowed_callers = None;
+    state.store.upsert_peer(&reviewer).unwrap();
+    let sent = review(&state, cwd.path()).await.unwrap();
+    let rooms = state.store.list_rooms().unwrap();
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(sent["remote_room_id"], rooms[0].id);
+    assert_eq!(rooms[0].members, ["remote:west:worker", "reviewer"]);
+    assert_eq!(rooms[0].default_cwd.as_deref(), cwd.path().to_str());
+    assert!(!events.is_empty());
+}
+
+#[tokio::test]
+async fn conflicting_message_link_rolls_back_federated_room_changes() {
+    let state = hub();
+    let target = linked_room(&state);
+    let other = room(&state);
+    let local = validate_and_enqueue(&state, send(&other.id, "human", &["author"]))
+        .await
+        .unwrap();
+    // The room-scoped lookup misses this ID, but inserting its new mapping
+    // fails inside the publication transaction after the room updates.
+    state
+        .store
+        .link_federation_message("node-west", "west-message", &local.message_id, &other.id)
+        .unwrap();
+    let before = snapshot(&state, &target.id);
+    let events = state.ui_tx.subscribe();
+    let cwd = tempfile::tempdir().unwrap();
+    let err = review(&state, cwd.path()).await.unwrap_err();
+    assert!(matches!(err, FlockError::InvalidRequest(ref why) if why.contains("cannot link")));
+    assert_eq!(snapshot(&state, &target.id), before);
+    assert!(events.is_empty());
+    assert_eq!(
+        state
+            .store
+            .federation_local_message_id("node-west", "west-message", &other.id)
+            .unwrap(),
+        Some(local.message_id)
+    );
+}
+
+#[tokio::test]
+async fn admin_removal_during_federated_routing_leaves_no_writes_and_allows_retry() {
+    let mut state = hub();
+    let gate = Arc::new(DispatchGate {
+        reached: tokio::sync::Notify::new(),
+        resume: tokio::sync::Semaphore::new(0),
+    });
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .runtime_adapters
+        .insert(HarnessKind::DshDesktop, gate.clone());
+    let mut reviewer = state.store.get_peer("reviewer").unwrap().unwrap();
+    reviewer.permissions.dispatch_preference = DispatchPreference::AppOnly;
+    state.store.upsert_peer(&reviewer).unwrap();
+    let room = linked_room(&state);
+    let cwd = tempfile::tempdir().unwrap();
+    let inbound = || review(&state, cwd.path());
+    let message_link = || {
+        state
+            .store
+            .federation_local_message_id("node-west", "west-message", &room.id)
+            .unwrap()
+    };
+    let (rooms, server) = serve_rooms(&state).await;
+    let http = reqwest::Client::new();
+    let patch = |members: &[&str]| {
+        http.patch(format!("{rooms}/{}", room.id))
+            .json(&json!({"members": members}))
+            .send()
+    };
+    let mut expected = snapshot(&state, &room.id);
+    let mut events = state.ui_tx.subscribe();
+    let remove = async {
+        gate.reached.notified().await;
+        let patched: Room = patch(&["author"])
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched.members, ["author"]);
+        gate.resume.add_permits(1);
+        patched.updated_at
+    };
+    let (result, updated_at) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(inbound(), remove)
+    })
+    .await
+    .expect("admin PATCH must be able to finish while routing is paused");
+    assert!(
+        matches!(result, Err(FlockError::PermissionDenied(ref why)) if why.contains("reviewer"))
+    );
+    expected["rooms"][0]["members"] = json!(["author"]);
+    expected["rooms"][0]["updated_at"] = json!(updated_at);
+    assert_eq!(snapshot(&state, &room.id), expected);
+    assert_eq!(message_link(), None);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(flock_core::WsUiEvent::RoomUpdated(r)) if r.id == room.id && r.members == ["author"]
+    ));
+    assert!(events.is_empty(), "only PATCH may announce a change");
+
+    patch(&["author", "reviewer"])
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let sent = inbound().await.unwrap();
+    assert_eq!(sent["remote_room_id"], room.id);
+    assert_eq!(message_link().unwrap(), sent["message_id"]);
+    let stored = state.store.get_room(&room.id).unwrap().unwrap();
+    assert_eq!(stored.default_cwd.as_deref(), cwd.path().to_str());
+    assert_eq!(stored.title, "[Remote] Review");
+    let links = state.store.find_room_links_by_local(&room.id).unwrap();
+    assert!(links.iter().any(|link| link.local_peer_id == "reviewer"));
+    let published = snapshot(&state, &room.id);
+    assert_eq!(published["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(published["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(published["messages"][0]["id"], sent["message_id"]);
+    assert_eq!(published["deliveries"][0]["id"], sent["remote_delivery_id"]);
+    let events = state.ui_tx.subscribe();
+    let replay = inbound().await.unwrap();
+    assert!(events.is_empty(), "replay must not publish again");
+    assert_eq!(replay["remote_delivery_id"], sent["remote_delivery_id"]);
+    assert_eq!(snapshot(&state, &room.id), published);
+    server.abort();
 }

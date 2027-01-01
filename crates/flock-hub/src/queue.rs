@@ -74,6 +74,16 @@ fn infer_room_default_cwd(
     None
 }
 
+async fn resolve_inferred_cwd(
+    state: &Arc<HubState>,
+    from_peer: &str,
+    from_session: Option<&str>,
+    deliveries: &[DeliveryRecord],
+) -> Option<String> {
+    let inferred = infer_room_default_cwd(&state.store, from_peer, from_session, deliveries);
+    resolve_inbound_workspace(state, from_peer, inferred.as_deref(), None).await
+}
+
 pub(crate) fn is_goal_system_peer(peer: &str) -> bool {
     matches!(peer, crate::goal::GOAL_SYSTEM_PEER | "goal-system")
 }
@@ -92,13 +102,23 @@ pub(crate) fn require_room_member(room: &Room, peer_id: &str) -> Result<()> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct FederatedDispatchOrigin<'a> {
-    pub hub: &'a str,
-    pub origin_room_id: &'a str,
+    pub room_link: &'a flock_core::FederationRoomLink,
+    pub original_cwd: Option<&'a str>,
+    pub mapped_cwd: Option<&'a str>,
     pub message_link: Option<(&'a str, &'a str)>,
     pub delivery_id: Option<&'a str>,
     pub is_human: bool,
-    /// The receiver created this room for the current dispatch, before enqueue.
-    pub new_room: bool,
+    /// A draft is only made visible with the first successful publication.
+    pub new_room: Option<&'a Room>,
+}
+
+impl<'a> FederatedDispatchOrigin<'a> {
+    fn workspace_for(self, room: &Room) -> Option<&'a str> {
+        // A concurrent PATCH may have supplied a checkout during resolution.
+        self.mapped_cwd.filter(|_| {
+            room.worktree_id.is_none() && room.default_cwd.as_deref() == self.original_cwd
+        })
+    }
 }
 
 pub(crate) async fn validate_and_enqueue_federated(
@@ -220,7 +240,19 @@ async fn validate_and_enqueue_inner(
         .transpose()?
         .flatten();
     let existed = existing_room_before.is_some();
-    let bootstrap = !existed || origin.is_some_and(|o| o.new_room);
+    let draft = origin.and_then(|o| o.new_room);
+    // Never recreate a previously linked room deleted during routing.
+    if let Some(origin) = origin
+        && draft.is_none()
+        && !existed
+    {
+        return Err(FlockError::NotFound(format!(
+            "unknown room '{}'",
+            origin.room_link.local_room_id
+        )));
+    }
+    let bootstrap = !existed;
+    let existing_room_before = existing_room_before.or_else(|| draft.cloned());
     let autonomous = !is_human && !is_system_goal;
 
     let existing_message = if let (Some((hub, remote_id)), Some(room_id)) = (
@@ -426,6 +458,9 @@ async fn validate_and_enqueue_inner(
         &recent_msgs,
     );
     let normalized_content = req.content.trim();
+    let routing_cwd = origin
+        .and_then(|o| o.workspace_for(&room))
+        .or(room.default_cwd.as_deref());
 
     // Validate every target before writing anything
     let mut validated_targets: Vec<(TargetRoute, Option<PeerProfile>, Option<String>)> =
@@ -544,7 +579,7 @@ async fn validate_and_enqueue_inner(
                 match &mut strategy {
                     SessionStrategy::New { cwd, .. } => {
                         if cwd.as_deref().is_none_or(|p| p.trim().is_empty())
-                            || *cwd == room.default_cwd
+                            || cwd.as_deref() == routing_cwd
                         {
                             *cwd = Some(wt.path);
                         }
@@ -702,7 +737,7 @@ async fn validate_and_enqueue_inner(
     });
     let mut direct_remote_hubs: HashSet<String> = HashSet::new();
     if let Some(origin) = origin {
-        direct_remote_hubs.insert(origin.hub.to_string());
+        direct_remote_hubs.insert(origin.room_link.remote_hub_id.clone());
     }
     for (_, peer_opt, _) in &validated_targets {
         if let Some(tp) = peer_opt
@@ -758,6 +793,14 @@ async fn validate_and_enqueue_inner(
         deliveries.push(delivery);
     }
 
+    // Stage the session-derived fallback too. A federated dispatch must not
+    // backfill a checkout in a separate write after releasing the room gate.
+    let fallback_cwd = if origin.is_some() && routing_cwd.is_none() && room.worktree_id.is_none() {
+        resolve_inferred_cwd(state, &from_peer, sanitized_from_session.as_deref(), &deliveries).await
+    } else {
+        None
+    };
+
     // PATCH holds the write side. Recheck after async session resolution,
     // before changing even a placeholder title or publishing any route.
     let room_guard = state.worktree_gate.read().await;
@@ -766,10 +809,12 @@ async fn validate_and_enqueue_inner(
         let publication = state.hub_inbox.publication(&room.id);
         let _guard = publication.lock().unwrap_or_else(|e| e.into_inner());
         let _delivery_guard = state.lock_delivery_updates();
-        room = state
-            .store
-            .get_room(&room.id)?
-            .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
+        if draft.is_none() {
+            room = state
+                .store
+                .get_room(&room.id)?
+                .ok_or_else(|| FlockError::NotFound(format!("unknown room '{}'", room.id)))?;
+        }
         let restricted = autonomous && (!bootstrap || !room.members.is_empty());
         if restricted {
             require_room_member(&room, &from_peer)?;
@@ -785,15 +830,16 @@ async fn validate_and_enqueue_inner(
                 )));
             }
         }
-        if existed
-            && let Some(ref new_title) = explicit_title
-            && (room.title == room.id || room.title.starts_with("Room "))
-            && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
-        {
-            room = updated;
-            room_changed = true;
-        }
+        let title = explicit_title.as_deref().filter(|_| {
+            existed && (room.title == room.id || room.title.starts_with("Room "))
+        });
         if origin.is_none() {
+            if let Some(new_title) = title
+                && let Some(updated) = state.store.update_room(&room.id, Some(new_title), None)?
+            {
+                room = updated;
+                room_changed = true;
+            }
             state.store.insert_message(&message)?;
         }
         for (inserted, (delivery, &(human, _, local, pull_only))) in
@@ -835,14 +881,29 @@ async fn validate_and_enqueue_inner(
             }
         }
         if let Some(origin) = origin {
-            state.store.publish_federated_message(
+            let link = origin.room_link;
+            let update = flock_store::FederatedRoomUpdate {
+                link,
+                new_room: draft,
+                title,
+                default_cwd: origin.workspace_for(&room).or_else(|| {
+                    fallback_cwd.as_deref().filter(|_| {
+                        room.default_cwd.is_none() && room.worktree_id.is_none()
+                    })
+                }),
+            };
+            if let Some(updated) = state.store.publish_federated_message_with_room(
                 is_new_message.then_some(&message),
                 origin.message_link,
                 &deliveries,
-                origin
-                    .delivery_id
-                    .map(|id| (origin.hub, id, origin.origin_room_id)),
-            )?;
+                origin.delivery_id.map(|id| {
+                    (link.remote_hub_id.as_str(), id, link.remote_room_id.as_str())
+                }),
+                Some(update),
+            )? {
+                room = updated;
+                room_changed = true;
+            }
         }
     }
 
@@ -857,8 +918,10 @@ async fn validate_and_enqueue_inner(
             target_peer_ids.push(peer_id.to_owned());
         }
     }
+    // Federated bootstrap already committed its members with the message.
     // An autonomous send must never re-add a peer removed by the room owner.
-    if (!autonomous || bootstrap)
+    if origin.is_none()
+        && (!autonomous || bootstrap)
         && !target_peer_ids.is_empty()
         && let Some(updated_room) = state.store.add_room_members(&room.id, &target_peer_ids)?
     {
@@ -866,15 +929,14 @@ async fn validate_and_enqueue_inner(
         room = updated_room;
     }
     drop(room_guard);
-    if room.default_cwd.is_none() {
-        let inferred_cwd = infer_room_default_cwd(
-            &state.store,
+    if origin.is_none() && room.default_cwd.is_none() {
+        let inferred_cwd = resolve_inferred_cwd(
+            state,
             &from_peer,
             sanitized_from_session.as_deref(),
             &deliveries,
-        );
-        let inferred_cwd =
-            resolve_inbound_workspace(state, &from_peer, inferred_cwd.as_deref(), None).await;
+        )
+        .await;
         if let Some(ref cwd) = inferred_cwd
             && let Some(updated_room) =
                 state

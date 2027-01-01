@@ -6746,10 +6746,9 @@ async fn handle_inbound_dispatch(
         caller.token_id,
     )
     .await;
-    // Owning a link (or a CloudPull opt-in) is not permission to expand its
-    // room. Check before upserting the link, mapping a workspace or pulling files.
-    // A remote claim of "human" is still a namespaced sender on this hub.
-    if let Some(id) = existing_room_id.as_deref() {
+    // Keep the checked room as a snapshot. The queue reloads it under the
+    // membership gate after workspace, attachment and session resolution.
+    let existing_room = if let Some(id) = existing_room_id.as_deref() {
         let room = state.store.get_room(id)?.ok_or_else(|| {
             FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into())
         })?;
@@ -6757,7 +6756,10 @@ async fn handle_inbound_dispatch(
         let sender_id = sender.as_ref().map_or(from_peer_label.as_str(), |p| &p.id);
         crate::queue::require_room_member(&room, sender_id)?;
         crate::queue::require_room_member(&room, &target_peer.id)?;
-    }
+        Some(room)
+    } else {
+        None
+    };
 
     let title_hint = req
         .origin_room_title
@@ -6767,10 +6769,11 @@ async fn handle_inbound_dispatch(
         .map(|t| format!("[Remote] {t}"))
         .unwrap_or_else(|| format!("[Remote] {}", req.origin_room_id));
 
-    let mut room = state
-        .store
-        .ensure_room(existing_room_id.as_deref(), Some(&title_hint))?;
-    if existing_room_id.is_none() {
+    let room = if let Some(room) = existing_room {
+        room
+    } else {
+        // A failed first dispatch must not leave a titled room or announce it.
+        let mut room = flock_store::FlockStore::draft_room(None, Some(&title_hint));
         // Security invariant: only auto-opt-in registered CloudPull peer(s) on a brand-new room
         // created by an authenticated inbound dispatch — never on pre-existing rooms.
         if let Some(ref cloud_peer) = caller_cloud_peer {
@@ -6780,17 +6783,12 @@ async fn handle_inbound_dispatch(
             {
                 opt_in_peers.push(target_peer.id.clone());
             }
-            if let Some(updated_room) = state
-                .store
-                .set_room_cloud_opt_in_peers(&room.id, &opt_in_peers)?
-            {
-                room = updated_room;
-            }
+            room.cloud_opt_in_peers = opt_in_peers;
         }
-        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
-    }
+        room
+    };
 
-    state.store.upsert_federation_room_link(&FederationRoomLink {
+    let room_link = FederationRoomLink {
         local_room_id: room.id.clone(),
         remote_hub_id: hub_key.clone(),
         remote_room_id: req.origin_room_id.clone(),
@@ -6799,7 +6797,7 @@ async fn handle_inbound_dispatch(
         origin_token_id: caller.token_id.map(str::to_string),
         verified_node_id: caller.verified_node_id.map(str::to_string),
         updated_at: now_unix_ms(),
-    })?;
+    };
 
     let origin_message_id = req
         .origin_message_id
@@ -6836,6 +6834,7 @@ async fn handle_inbound_dispatch(
     }
 
     let mut strategy = req.session_strategy;
+    let mut mapped_cwd = None;
     if matches!(target_peer.endpoint, PeerEndpoint::Local) {
         let explicit_cwd = match &strategy {
             SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|p| !p.trim().is_empty()),
@@ -6863,15 +6862,8 @@ async fn handle_inbound_dispatch(
         if let SessionStrategy::New { cwd, .. } = &mut strategy {
             *cwd = mapped.clone();
         }
-        if needs_room_cwd
-            && mapped.is_some()
-            && let Some(updated) =
-                state
-                    .store
-                    .set_room_workspace(&room.id, mapped.as_deref(), None)?
-        {
-            room = updated;
-            state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+        if needs_room_cwd {
+            mapped_cwd = mapped;
         }
     }
 
@@ -6903,12 +6895,13 @@ async fn handle_inbound_dispatch(
             ),
         },
         crate::queue::FederatedDispatchOrigin {
-            hub: &hub_key,
-            origin_room_id: &req.origin_room_id,
+            room_link: &room_link,
+            original_cwd: room.default_cwd.as_deref(),
+            mapped_cwd: mapped_cwd.as_deref(),
             message_link: origin_message_id.map(|id| (message_hub_key, id)),
             delivery_id: origin_delivery_id,
             is_human: req.origin_peer_id.eq_ignore_ascii_case("human"),
-            new_room: existing_room_id.is_none(),
+            new_room: existing_room_id.is_none().then_some(&room),
         },
     )
     .await?;
