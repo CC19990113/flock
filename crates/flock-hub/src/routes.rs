@@ -1159,7 +1159,7 @@ pub async fn get_message_work_record(
     Ok(Json(wr))
 }
 
-fn registered_message_peer(state: &HubState, raw: &str) -> flock_core::Result<String> {
+pub(crate) fn registered_message_peer(state: &HubState, raw: &str) -> flock_core::Result<String> {
     if flock_core::normalize_peer_alias(raw).is_none_or(|name| name == "human") {
         return Err(FlockError::PermissionDenied(
             "peer credentials require a non-human sender".into(),

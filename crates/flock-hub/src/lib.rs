@@ -18,6 +18,7 @@ pub mod plugins;
 mod process_logs;
 pub mod queue;
 pub mod relay;
+pub mod rounds;
 pub mod routes;
 pub mod schedules;
 pub mod state;
@@ -673,6 +674,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(routes::get_room_messages).post(routes::post_room_channel_message),
         )
         .route("/api/v1/rooms/{id}/channels", get(routes::get_room_channels))
+        .merge(rounds::router())
         .route("/api/v1/rooms/{id}/usage", get(routes::get_room_usage))
         .route("/api/v1/rooms/{id}/wait", get(routes::wait_channel_messages))
         .route(
