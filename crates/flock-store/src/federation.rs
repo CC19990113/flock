@@ -913,22 +913,22 @@ impl FlockStore {
             })
         };
         if let Some(rid) = local_room_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let found = conn
+            return conn
                 .query_row(
                     "SELECT task_id, origin_node_id, origin_goal_id, origin_room_id,
                             origin_callback_url, origin_callback_token, remote_peer_id,
                             local_room_id, worker_session_id, workspace_path, verify_cmd, awaiting_input, created_at
                      FROM federation_inbound_tasks
-                     WHERE remote_peer_id = ?1 AND local_room_id = ?2
+                     WHERE remote_peer_id = ?1 AND local_room_id = ?2 AND worker_session_id = ?3
                      ORDER BY created_at DESC LIMIT 1",
-                    params![peer_id, rid],
+                    params![peer_id, rid, worker_session_id],
                     row_mapper,
                 )
                 .optional()
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            if found.is_some() {
-                return Ok(found);
-            }
+                .map_err(|e| FlockError::Storage(e.to_string()));
+        }
+        if local_room_id.is_some() {
+            return Ok(None);
         }
         conn.query_row(
             "SELECT task_id, origin_node_id, origin_goal_id, origin_room_id,
