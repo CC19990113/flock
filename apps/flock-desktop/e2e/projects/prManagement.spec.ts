@@ -33,7 +33,9 @@ test("open an existing PR, inspect its diff and dispatch a review without an Iss
   desktop.http.set("POST /api/v1/goals", (_, body) => {
     const request: CreateGoalRequest = JSON.parse(body!);
     sent.push(request);
-    const result = goal([task("review", request.tasks[0])]);
+    const { loop, ...review } = request.tasks[0];
+    expect(loop).toBeUndefined();
+    const result = goal([task(review.key, review)]);
     Object.assign(result.goal, {title: request.title, description: request.description, canonical_workspace: root, workspace_path: root});
     return {json: result};
   });
