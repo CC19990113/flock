@@ -85,6 +85,7 @@ interface SendToastState {
 interface SessionGraphViewProps {
   online: boolean;
   syncing?: boolean;
+  completedSyncId?: string;
   onOpenWizard?: () => void;
   remoteHubs?: RemoteHubSummary[];
   rooms?: Room[];
@@ -100,6 +101,7 @@ interface SessionGraphViewProps {
 export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   online,
   syncing,
+  completedSyncId,
   onOpenWizard,
   remoteHubs = [],
   rooms = [],
@@ -380,6 +382,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     [invalidateIndex, loadRecentErrors, online]
   );
 
+  // React can batch start and completion of a fast index run. The completed
+  // run ID still changes when the syncing flag stays false across renders.
   useEffect(() => {
     void loadMeta(nodeFilter);
     return () => {
@@ -387,7 +391,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       ++errorsGenRef.current;
       ++indexGenRef.current;
     };
-  }, [loadMeta, nodeFilter, syncing]);
+  }, [loadMeta, nodeFilter, syncing, completedSyncId]);
 
   const retryMetaNode = async (hubId: string) => {
     if (!online || retryingMeta) return;
@@ -810,7 +814,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     setReindexFailures([]);
     filesCacheRef.current.clear();
     traceCacheRef.current.clear();
-  }, [online, nodeFilter, syncing]);
+  }, [online, nodeFilter, syncing, completedSyncId]);
 
   const handleLoadMoreResults = () => {
     if (!feed || searching || loadingMoreResults) return;
@@ -981,8 +985,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     const gen = inspectorGenRef.current;
     const before = earlierBoundary(inspectorData);
     if (before == null) return;
-    // Current hubs expose boundedEndSeq (including null) and exclude the bound.
-    // Legacy windows pass the predecessor cursor directly and include that row.
+    // Unbounded legacy responses expect the predecessor itself, inclusively.
     const cursor = "boundedEndSeq" in inspectorData.window ? before : inspectorData.prevSeq;
     const container = inspectorScrollRef.current;
     const prevScrollHeight = container?.scrollHeight ?? 0;

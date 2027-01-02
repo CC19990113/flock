@@ -118,10 +118,11 @@ async function openDesktop(page: Page, hub: Hub, origin: string) {
   expect(await document?.text()).toBe(await readFile(join(dist, "index.html"), "utf8"));
 }
 
-export const test = base.extend<{ hub: Hub; startIndexed: boolean; startWorktree: boolean }>({
+export const test = base.extend<{ hub: Hub; startIndexed: boolean; startWorktree: boolean; startMemory: boolean }>({
   startIndexed: [true, { option: true }],
+  startMemory: [false, { option: true }],
   startWorktree: [false, { option: true }],
-  hub: async ({ page, startIndexed, startWorktree }, use) => {
+  hub: async ({ page, startIndexed, startWorktree, startMemory }, use) => {
     const target = process.env.CARGO_TARGET_DIR;
     if (!target) throw new Error("Set CARGO_TARGET_DIR to the directory used for cargo build");
     const binary = resolve(target, "debug", process.platform === "win32" ? "flock.exe" : "flock");
@@ -136,11 +137,15 @@ export const test = base.extend<{ hub: Hub; startIndexed: boolean; startWorktree
       await mkdir(profile);
       await seedTranscript(home);
       const env = environment(profile, home, address);
-      if (startWorktree) {
-        const sidecar = resolve(target, "debug", process.platform === "win32" ? "flock-worktree.exe" : "flock-worktree");
+      const modules: string[] = [];
+      for (const [name, enabled] of [["worktree", startWorktree], ["memory", startMemory]] as const) {
+        if (!enabled) continue;
+        const sidecar = resolve(target, "debug", "flock-" + name + (process.platform === "win32" ? ".exe" : ""));
         await access(sidecar);
-        await writeFile(join(home, "modules.toml"),
-          '[modules.worktree]\nenabled = true\nauto_start = true\nbinary_path = ' + JSON.stringify(sidecar) + '\n');
+        modules.push('[modules.' + name + ']\nenabled = true\nauto_start = true\nbinary_path = ' + JSON.stringify(sidecar) + '\n');
+      }
+      if (modules.length) await writeFile(join(home, "modules.toml"), modules.join("\n"));
+      if (startWorktree) {
         env.GIT_CONFIG_NOSYSTEM = "1";
         const gitDir = process.env.FLOCK_TEST_GIT_DIR ??
           (process.platform === "win32" ? "C:/Program Files/Git/cmd" : undefined);
@@ -155,6 +160,10 @@ export const test = base.extend<{ hub: Hub; startIndexed: boolean; startWorktree
         const hub = await connect(home, origin, child);
         if (startWorktree) {
           await expect.poll(() => hub.request("/api/v1/modules/worktree"), { timeout: 15_000 })
+            .toMatchObject({ enabled: true, running: true });
+        }
+        if (startMemory) {
+          await expect.poll(() => hub.request("/api/v1/modules/memory"), { timeout: 15_000 })
             .toMatchObject({ enabled: true, running: true });
         }
         if (startIndexed) await indexTranscript(hub);

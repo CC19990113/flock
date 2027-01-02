@@ -207,6 +207,7 @@ function SessionGraph({ model }: ShellProps) {
     <SessionGraphView
       online={online}
       syncing={sgSyncing}
+      completedSyncId={model.sgProgress?.phase === "done" ? model.sgProgress.run_id : undefined}
       onOpenWizard={handleOpenWizard}
       remoteHubs={federationStatus?.hubs}
       rooms={model.rooms}

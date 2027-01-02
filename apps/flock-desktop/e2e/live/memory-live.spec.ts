@@ -9,7 +9,10 @@ import type {
   SessionGraphTouchedResponse,
 } from "../../src/types";
 import { expect, graph, indexTranscript, test } from "./hub";
+import { pane as inspectorPane, rows, sg, visitMemorySettings } from "../shared/pr7Scenario";
 import { filename, keyword, rawMarker, sessionId, title, transcriptPath } from "./transcript";
+
+test.use({ startMemory: true });
 
 type QueryResult = SessionGraphTimelineResponse | SessionGraphSearchResponse | SessionGraphRecallResponse
   | SessionGraphTouchedResponse | SessionGraphSessionResponse | SessionGraphEventResponse;
@@ -31,16 +34,14 @@ async function query<Op extends QueryResult["operation"]>(
 
 const input = (page: Page) => page.locator(".gm-search-input");
 const button = (parent: Page | Locator, name: string) => parent.getByRole("button", { name, exact: true });
-const mode = (page: Page, name: string) => button(page.locator(".gm-mode-seg"), name);
+const mode = (page: Page, name: string) => button(page.locator(".gm-command-deck"), name);
 
-const memoryNav = (page: Page) =>
-  page.locator("aside, .topbar-nav").getByRole("button", { name: /memory|session ?graph/i });
 const statusPath = graph + "/status?node=local";
 
 async function openMemory(page: Page) {
   const [status, timeline] = await Promise.all([
     page.waitForResponse(r => r.url().endsWith(statusPath)),
-    query(page, "timeline", () => memoryNav(page).click(), { node: "local" }),
+    query(page, "timeline", () => visitMemorySettings(page), { node: "local" }),
   ]);
   expect(status.status()).toBe(200);
   expect(status.request().method()).toBe("GET");
@@ -60,11 +61,11 @@ test.describe("First sync", () => {
     await expect(wizard).toHaveCount(0);
     const [before] = await Promise.all([
       page.waitForResponse(r => r.url().endsWith(statusPath)),
-      memoryNav(page).click(),
+      visitMemorySettings(page),
     ]);
     expect(before.status()).toBe(200);
     expect(await before.json()).toMatchObject({ indexed: false, sessions: 0 });
-    await expect(page.locator(".gm-feed-pane .gm-empty-card button")).toBeVisible();
+    await expect(button(page.locator(".gm-feed-pane"), sg.notIndexedCta)).toBeVisible();
     const badge = page.locator(".gm-engine-pill");
     await expect(badge).toHaveCount(0);
 
@@ -108,19 +109,19 @@ test("SQLite v7, live badge, recall, search, filters, touched files and timeline
   expect(search.hits).toMatchObject([{ sessionId, kind: "user" }]);
   await expect(page.locator(".gm-hit-card mark")).toBeVisible();
   await expect(page.locator(".gm-hit-card mark")).toHaveText(keyword);
-  const assistant = button(page.locator(".gm-filter-strip"), "Assistant");
+  const assistant = button(page.locator(".gm-command-deck"), "Assistant");
   const filtered = await query(page, "search", () => assistant.click(), { query: keyword, kinds: ["assistant"] });
   expect(filtered.hits).toEqual([]);
-  await expect(page.locator(".gm-feed-pane .gm-empty-inline")).toBeVisible();
-  await expect(page.locator(".gm-feed-pane .gm-empty-inline")).toContainText(keyword);
+  await expect(page.locator(".gm-feed-pane")).toBeVisible();
+  await expect(page.locator(".gm-feed-pane")).toContainText(keyword);
   await expect(page.locator(".gm-hit-card")).toHaveCount(0);
-  await query(page, "search", () => page.locator(".gm-reset-btn").click(), { query: keyword });
+  await query(page, "search", () => button(page.locator(".gm-command-deck"), sg.clearFiltersBtn).click(), { query: keyword });
   await expect(page.locator(".gm-hit-card")).toContainText(keyword);
 
   await input(page).fill(filename);
   const touched = await query(page, "touched", () => mode(page, "File Trail").click(), { query: filename });
   expect(touched.files).toMatchObject([{ path: expect.stringContaining(filename), sessionIds: [sessionId] }]);
-  const file = page.locator(".gm-file-trail-card");
+  const file = rows(page, "touched");
   await expect(file).toBeVisible();
   await expect(file).toContainText(filename);
   const missing = "unlisted.ts";
@@ -128,8 +129,8 @@ test("SQLite v7, live badge, recall, search, filters, touched files and timeline
   const empty = await query(page, "touched", () => input(page).press("Enter"), { query: missing });
   expect(empty.files).toEqual([]);
   await expect(file).toHaveCount(0);
-  await expect(page.locator(".gm-feed-pane .gm-empty-inline")).toBeVisible();
-  await query(page, "touched", () => page.locator(".gm-search-clear").click());
+  await expect(page.locator(".gm-feed-pane")).toContainText(sg.touchedEmpty);
+  await query(page, "touched", () => button(page, "Clear query").click());
   await expect(file).toBeVisible();
   await query(page, "timeline", () => mode(page, "Recall").click());
   await expect(page.locator(".gm-recent-card")).toBeVisible();
@@ -151,8 +152,8 @@ test("Inspector prepends and appends real windows and expands the original tool 
   expect(initial.nextSeq).toEqual(expect.any(Number));
   expect(initial.truncated).toBe(true);
   await page.setViewportSize({ width: 1540, height: 960 });
-  const pane = page.locator(".gm-inspector-pane");
-  const seq = pane.locator(".gm-msg-seq");
+  const pane = inspectorPane(page);
+  const seq = pane.locator(".gm-msg").getByText(/^#\d+$/);
   const numbers = (window: SessionGraphSessionResponse) => window.entries.map(entry => "#" + entry.seq);
   await expect(seq).toHaveText(numbers(initial));
   await expect(pane.locator(".gm-msg.anchored")).toContainText(keyword);
@@ -160,7 +161,8 @@ test("Inspector prepends and appends real windows and expands the original tool 
   const earlier = await query(page, "session", () => pane.locator(".gm-inspector-top-pager button").click(), {
     session_id: sessionId, before_seq: initial.entries[0].seq, max_chars: initial.budgetChars,
   });
-  expect(earlier.entries.at(-1)?.seq).toBe(initial.prevSeq);
+  expect(initial.prevSeq).toBe(initial.entries[0].seq);
+  expect(earlier.entries.at(-1)?.seq).toBe(initial.entries[0].seq - 1);
   await expect(seq).toHaveText([...numbers(earlier), ...numbers(initial)]);
   const later = await query(page, "session", () => pane.locator(".gm-inspector-footer button").click(), {
     session_id: sessionId, start_seq: initial.nextSeq, end_seq: initial.window.boundedEndSeq,
@@ -178,7 +180,7 @@ test("Inspector prepends and appends real windows and expands the original tool 
   const tool = initial.entries.find(entry => entry.kind === "tool" && entry.folded);
   expect(tool?.eventSeq).toEqual(expect.any(Number));
   await expect(pane.locator(".gm-raw-pre")).toHaveCount(0);
-  const { event } = await query(page, "event", () => pane.locator(".gm-expand-btn").click(), {
+  const { event } = await query(page, "event", () => button(pane, sg.expandToolBtn).click(), {
     session_id: sessionId, seq: tool!.eventSeq,
   });
   const lines = (await readFile(transcriptPath(hub.home), "utf8")).split("\n");
@@ -233,7 +235,7 @@ test("Vault filters, rejects a stale edit, recovers the draft and deletes the Ma
   const memory = join(hub.home, "memory");
   const index = () => readFile(join(memory, "MEMORY.md"), "utf8");
   const list = () => hub.request<MemoryVaultSnapshot>(vault);
-  const cards = panel.locator("button.gm-card .gm-card-title");
+  const cards = panel.locator("button[aria-pressed][id*=\"note\"] > span:first-child");
   const body = panel.getByLabel("Markdown body");
   const save = button(panel, "Save");
   await button(panel, "New note").click();
@@ -321,7 +323,7 @@ test("Vault preview plans a real merge without changing files or timestamps", as
   await hub.request(vault, { ...note, scope: "shared", title: "Shared list" });
   await hub.request(vault, { ...note, type: "feedback", title: "Review comments" });
   const panel = await openVault(page);
-  const cards = panel.locator("button.gm-card .gm-card-title");
+  const cards = panel.locator("button[aria-pressed][id*=\"note\"] > span:first-child");
   await expect(cards).toHaveCount(4);
   await filterTab(panel, "Global").click();
   await expect(cards).toHaveCount(3);
@@ -339,8 +341,10 @@ test("Vault preview plans a real merge without changing files or timestamps", as
   expect(preview.request().postDataJSON()).toEqual({ dry_run: true, scope: "global", kind: "project" });
   const report = await preview.json();
   expect(report).toMatchObject({
-    dry_run: true, scanned: 2, duplicates: 1, merged: 1, removed: 0, stale_removed: 0, etag: snapshot.etag,
+    dry_run: true, scanned: 2, duplicates: 1, merged: 1, removed: 0, stale_removed: 0, snapshot_etag: snapshot.etag,
   });
+  expect(report.etag).toMatch(/^sha256:[a-f0-9]{64}$/);
+  expect(report.etag).not.toBe(snapshot.etag);
   // The public API separates proposed paths from actual deletions.
   expect(report.would_remove).toHaveLength(1);
   expect([first, second].map(({ note }) => join("global", "project", note.id + ".md")))

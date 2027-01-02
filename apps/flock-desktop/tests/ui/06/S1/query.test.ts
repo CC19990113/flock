@@ -419,6 +419,32 @@ describe("bidirectional session windows", () => {
     return reduceQuery(next, { type: "earlierPreview" });
   }
 
+  it.each([null, 16])("pages bounded windows from the first included sequence (%s)", boundedEndSeq => {
+    const first = open();
+    const window = { ...windowPage.window, boundedEndSeq };
+    const loaded = reduceQuery(first, {
+      type: "resolve", ticket: first.preview!.pending!, response: { ...windowPage, window, prevSeq: 10 },
+    });
+    const up = reduceQuery(loaded, { type: "earlierPreview" });
+    expect(up.preview?.pending?.request.before_seq).toBe(10);
+    const next = reduceQuery(up, {
+      type: "resolve", ticket: up.preview!.pending!, response: {
+        ...windowPage, window, prevSeq: 8, entries: [{ ...windowPage.entries[0], seq: 8 }],
+      },
+    });
+    expect(next.preview?.data?.entries.map(entry => entry.seq)).toEqual([8, 10, 10]);
+    expect(next.preview?.data?.nextSeq).toBe(12);
+    const again = reduceQuery(next, { type: "earlierPreview" });
+    expect(again.preview?.pending?.request.before_seq).toBe(8);
+    const stalled = reduceQuery(again, {
+      type: "resolve", ticket: again.preview!.pending!, response: {
+        ...windowPage, window, prevSeq: 8, entries: [{ ...windowPage.entries[0], seq: 8 }],
+      },
+    });
+    expect(stalled.preview?.status).toBe("cursor-stalled");
+    expect(stalled.preview?.data).toBe(next.preview?.data);
+  });
+
   it.each([9, 10, -1, 8, 7.5])("stops an unsafe predecessor %s and preserves the forward cursor", prevSeq => {
     const state = earlier();
     const ticket = state.preview!.pending!;

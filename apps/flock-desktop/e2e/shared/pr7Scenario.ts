@@ -465,6 +465,7 @@ export class MemoryScenario {
       if (!body.targets.length) return this.reject("send-target");
       this.rooms = [...this.rooms, { ...room, id, title: body.room_title || "Discussion" }];
       this.history.set(id, []);
+      this.desktop.http.set("GET /api/v1/rooms/" + id + "/channels", () => ({ json: { channels: [] } }));
       this.desktop.http.set("GET /api/v1/rooms/" + id + "/messages", () => {
         this.reads.push(id);
         return { json: { messages: [...this.history.get(id)!] } };
@@ -475,7 +476,7 @@ export class MemoryScenario {
       from_peer: body.from_peer, created_at: room.updated_at + this.sent.length,
     };
     this.history.get(id)!.push(row);
-    return { json: { message_id: row.id, room_id: id, deliveries: [] } satisfies SendMessageResponse };
+    return { json: { message_id: row.id, room_id: id, channel_id: row.channel_id ?? "main", deliveries: [] } satisfies SendMessageResponse };
   }
 }
 

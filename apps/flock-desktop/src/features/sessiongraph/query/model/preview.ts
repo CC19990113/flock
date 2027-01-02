@@ -4,11 +4,15 @@ import type {
 } from "../../../../types";
 import { integer, record, type QueryReadStatus, type ResultRow } from "./results";
 
-// The Hub returns the previous existing seq, while before_seq excludes its bound.
+// Current bounded windows return the first included seq as the exclusive
+// before_seq cursor. Older hubs can instead return the preceding existing seq.
 export function earlierBoundary(page: SessionGraphSessionResponse): number | null {
   const prev = page.prevSeq;
-  if (prev == null || !integer(prev) || prev < 0 || !integer(prev + 1)) return null;
-  return prev + 1;
+  if (prev == null || !integer(prev) || prev < 0) return null;
+  if ("boundedEndSeq" in page.window && prev === page.entries[0]?.seq) {
+    return prev > 0 ? prev : null;
+  }
+  return integer(prev + 1) ? prev + 1 : null;
 }
 
 export function windowRequest(
@@ -117,7 +121,8 @@ export function mergeWindow(
   // before_seq is exclusive. A null predecessor means we reached the beginning,
   // even if the server also clipped the other end of this page.
   const badPrev = (!prior || upwards) && prev != null &&
-    (!integer(prev) || prev < 0 || first == null || prev >= first ||
+    (!integer(prev) || prev < 0 || first == null || prev > first ||
+      (prev === first && (!("boundedEndSeq" in page.window) || first === 0)) ||
       (upwards && prev >= (prior?.prevSeq ?? before)));
   const badNext = !upwards && page.truncated && next != null &&
     (!integer(next) || next < 0 || last == null || next <= last

@@ -24,6 +24,7 @@ const reads: Record<string, unknown> = {
   "/healthz": { ok: true, version: "0.3.7-beta.1", pid: 42, paused: false },
   "/api/v1/status": status,
   "/api/v1/rooms": { rooms: [room] },
+  "/api/v1/rooms/room-a/channels": { channels: [] },
   "/api/v1/rooms/room-a/messages": { messages: [message] },
   "/api/v1/deliveries": [],
   "/api/v1/goals": [goal],

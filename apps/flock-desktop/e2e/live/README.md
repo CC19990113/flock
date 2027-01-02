@@ -11,13 +11,16 @@ $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:CARGO_PROFILE_TEST_DEBUG = '0'
 $env:CARGO_INCREMENTAL = '0'
 pnpm exec vite build
-cargo build --manifest-path ../../Cargo.toml --locked -p flock-cli --bin flock -p flock-worktree-cli --bin flock-worktree
+cargo build --manifest-path ../../Cargo.toml --locked --features flock-cli/bundled-adapters -p flock-cli --bin flock -p flock-worktree-cli --bin flock-worktree -p flock-memory-module --bin flock-memory
+$env:FLOCK_MEMORY_TEST_BIN = Join-Path $env:CARGO_TARGET_DIR 'debug/flock-memory.exe'
 pnpm run test:e2e:live
 ```
 
 Build the default Desktop bundle before the daemon. The Hub prefers its embedded
 assets, so rebuild the binary after changing the bundle. The fixture checks the
 served HTML against `dist/index.html`.
+
+The live history tests use the bundled transcript adapter and enable the built Memory sidecar only in the temporary Hub.
 
 The project tests enable the locally built Worktree module only in temporary
 Hubs. They check a disposable Git repository, uncommitted changes, branch
