@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT},
+        header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT},
     },
     response::{IntoResponse, Response},
 };
@@ -29,7 +29,7 @@ use flock_store::FlockStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -37,7 +37,9 @@ use uuid::Uuid;
 
 const HMAC_BLOCK_SIZE: usize = 64;
 const MAX_RETRY_CAP_SECS: u64 = 30;
+const MAX_RETRY_DELAY_MS: u64 = MAX_RETRY_CAP_SECS * 1000;
 const SIGNATURE_PREFIX: &str = "sha256=";
+const INVALID_STORED_CUSTOM_HEADERS: &str = "invalid stored custom header configuration";
 
 /// Runtime coordinator for outbound event dispatch and transition deduplication.
 pub struct WebhookRuntime {
@@ -50,7 +52,7 @@ pub struct WebhookRuntime {
 
 impl WebhookRuntime {
     pub fn from_store(store: &FlockStore) -> Self {
-        let initial = store.list_outbound_webhooks().unwrap_or_default();
+        let initial = Self::load_outbound_webhooks(store).unwrap_or_default();
         let has_enabled = initial.iter().any(|w| w.enabled);
         Self {
             outbound_cache: RwLock::new(initial),
@@ -62,12 +64,31 @@ impl WebhookRuntime {
     }
 
     pub fn reload_from_store(&self, store: &FlockStore) {
-        if let Ok(hooks) = store.list_outbound_webhooks() {
+        if let Some(hooks) = Self::load_outbound_webhooks(store) {
             let has_enabled = hooks.iter().any(|w| w.enabled);
             if let Ok(mut guard) = self.outbound_cache.write() {
                 *guard = hooks;
             }
             self.has_enabled_outbound.store(has_enabled, Ordering::Release);
+        }
+    }
+
+    fn load_outbound_webhooks(store: &FlockStore) -> Option<Vec<OutboundWebhook>> {
+        match store.list_outbound_webhooks_tolerant() {
+            Ok((hooks, issues)) => {
+                for issue in issues {
+                    tracing::warn!(
+                        webhook_id = %issue.id,
+                        field = issue.field,
+                        "skipping outbound webhook with invalid stored configuration"
+                    );
+                }
+                Some(hooks)
+            }
+            Err(_) => {
+                tracing::warn!("failed to load outbound webhook cache");
+                None
+            }
         }
     }
 
@@ -293,8 +314,67 @@ fn sanitize_error_summary(raw: &str, secret: Option<&str>) -> String {
     truncate_utf8_bytes(&cleaned, MAX_WEBHOOK_ERROR_BYTES)
 }
 
+fn convert_custom_headers(
+    headers: &BTreeMap<String, String>,
+) -> std::result::Result<Vec<(HeaderName, HeaderValue)>, ()> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| ())?;
+            let header_value = HeaderValue::from_str(value).map_err(|_| ())?;
+            Ok((header_name, header_value))
+        })
+        .collect()
+}
+
+fn validate_outbound_headers(
+    headers: &BTreeMap<String, String>,
+) -> std::result::Result<(), FlockError> {
+    validate_webhook_headers(headers)?;
+    convert_custom_headers(headers).map(|_| ()).map_err(|_| {
+        FlockError::InvalidRequest("custom header name or value is invalid".to_string())
+    })
+}
+
+fn prepare_outbound_headers(
+    headers: &BTreeMap<String, String>,
+) -> std::result::Result<Vec<(HeaderName, HeaderValue)>, ()> {
+    validate_webhook_headers(headers).map_err(|_| ())?;
+    convert_custom_headers(headers)
+}
+
+fn webhook_write_error_kind(err: &FlockError) -> &'static str {
+    match err {
+        FlockError::Storage(_) => "storage",
+        _ => "other",
+    }
+}
+
+fn persist_delivery_log(store: &FlockStore, log: &WebhookDeliveryLog) {
+    if let Err(err) = store.insert_webhook_delivery_log(log) {
+        tracing::warn!(
+            webhook_id = %log.webhook_id,
+            error_kind = webhook_write_error_kind(&err),
+            "failed to persist webhook delivery log"
+        );
+    }
+}
+
 fn is_retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || (500..=599).contains(&status)
+}
+
+fn retry_after_ms(status: u16, headers: &HeaderMap) -> Option<u64> {
+    if !matches!(status, 429 | 503) {
+        return None;
+    }
+    let mut values = headers.get_all(RETRY_AFTER).into_iter();
+    let seconds = values.next()?.to_str().ok()?.trim_matches([' ', '\t']);
+    if values.next().is_some() || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis = seconds.parse::<u64>().ok()?.checked_mul(1000)?;
+    Some(millis.min(MAX_RETRY_DELAY_MS))
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +405,28 @@ pub async fn deliver_outbound(
         .filter(|s| !s.is_empty());
 
     let started = Instant::now();
+    let custom_headers = match prepare_outbound_headers(&webhook.headers) {
+        Ok(headers) => headers,
+        Err(()) => {
+            let log = WebhookDeliveryLog {
+                id: delivery_id,
+                webhook_id: webhook.id.clone(),
+                event: event_name.to_string(),
+                status: WebhookDeliveryStatus::Failed,
+                http_status: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                attempts: 0,
+                error_summary: Some(INVALID_STORED_CUSTOM_HEADERS.to_string()),
+                created_at,
+            };
+            persist_delivery_log(store, &log);
+            tracing::warn!(
+                webhook_id = %webhook.id,
+                "outbound webhook blocked due to invalid stored custom headers"
+            );
+            return log;
+        }
+    };
     let mut attempts: u32 = 0;
     let mut last_http_status: Option<u16> = None;
     let mut last_error: Option<String> = None;
@@ -346,16 +448,11 @@ pub async fn deliver_outbound(
                 format_signature_header(sec, &body_bytes),
             );
         }
-        for (name, value) in &webhook.headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(name.trim().as_bytes()),
-                HeaderValue::from_str(value),
-            ) {
-                req = req.header(hn, hv);
-            }
+        for (name, value) in &custom_headers {
+            req = req.header(name.clone(), value.clone());
         }
 
-        match req.body(body_bytes.clone()).send().await {
+        let retry_after = match req.body(body_bytes.clone()).send().await {
             Ok(resp) => {
                 let status_code = resp.status().as_u16();
                 last_http_status = Some(status_code);
@@ -368,19 +465,28 @@ pub async fn deliver_outbound(
                 if !is_retryable_status(status_code) {
                     break;
                 }
+                retry_after_ms(status_code, resp.headers())
             }
             Err(err) => {
-                let msg = if err.is_timeout() {
+                last_http_status = None;
+                // Transport errors can include the destination URL in their display text.
+                last_error = Some(if err.is_timeout() {
                     format!("request timed out after {}ms", policy.timeout_ms)
+                } else if err.is_connect() {
+                    "connection failed".to_string()
+                } else if err.is_redirect() {
+                    "redirect failed".to_string()
+                } else if err.is_builder() {
+                    "invalid request".to_string()
                 } else {
-                    err.to_string()
-                };
-                last_error = Some(sanitize_error_summary(&msg, secret));
+                    "request failed".to_string()
+                });
+                None
             }
-        }
+        };
 
         if attempt_idx < policy.max_retries {
-            let delay_ms = policy.backoff_delay_ms(attempt_idx);
+            let delay_ms = retry_after.unwrap_or_else(|| policy.backoff_delay_ms(attempt_idx));
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     }
@@ -401,9 +507,7 @@ pub async fn deliver_outbound(
         created_at,
     };
 
-    if let Err(err) = store.insert_webhook_delivery_log(&log) {
-        tracing::warn!(webhook_id = %webhook.id, error = %err, "failed to persist webhook delivery log");
-    }
+    persist_delivery_log(store, &log);
     tracing::info!(
         webhook_id = %webhook.id,
         delivery_id = %log.id,
@@ -773,9 +877,16 @@ async fn dispatch_inbound(
         }
     };
 
-    let _ = state
+    if let Err(err) = state
         .store
-        .touch_inbound_webhook_triggered(&webhook.id, now_unix_ms());
+        .touch_inbound_webhook_triggered(&webhook.id, now_unix_ms())
+    {
+        tracing::warn!(
+            webhook_id = %webhook.id,
+            error_kind = webhook_write_error_kind(&err),
+            "failed to update inbound webhook trigger time"
+        );
+    }
     Ok(Json(response))
 }
 
@@ -815,7 +926,7 @@ pub async fn create_outbound_webhook(
 ) -> std::result::Result<(StatusCode, Json<OutboundWebhookView>), HubHttpError> {
     let name = validate_webhook_name(&req.name)?;
     let url = validate_webhook_url(&req.url)?;
-    validate_webhook_headers(&req.headers)?;
+    validate_outbound_headers(&req.headers)?;
     let now = now_unix_ms();
     let hook = OutboundWebhook {
         id: format!("wh_out_{}", Uuid::new_v4().simple()),
@@ -859,12 +970,13 @@ pub async fn update_outbound_webhook(
         hook.signing_secret = normalize_optional_trimmed(Some(&secret));
     }
     if let Some(headers) = req.headers {
-        validate_webhook_headers(&headers)?;
+        validate_outbound_headers(&headers)?;
         hook.headers = headers;
     }
     if let Some(policy) = req.retry_policy {
         hook.retry_policy = policy.normalized();
     }
+    validate_outbound_headers(&hook.headers)?;
     hook.updated_at = now_unix_ms();
     state.store.upsert_outbound_webhook(&hook)?;
     state.webhooks.reload_from_store(&state.store);
@@ -1092,6 +1204,62 @@ mod tests {
                 .map_ui_event(&WsUiEvent::MessageUpdated(row))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_caps_at_thirty_seconds() {
+        let mut headers = HeaderMap::new();
+        for (value, expected_ms) in [
+            ("0", 0),
+            ("1", 1000),
+            (" \t002\t ", 2000),
+            ("30", 30_000),
+            ("31", 30_000),
+        ] {
+            headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
+            for status in [429, 503] {
+                assert_eq!(retry_after_ms(status, &headers), Some(expected_ms));
+            }
+        }
+    }
+
+    #[test]
+    fn retry_after_ignores_other_statuses_and_missing_or_repeated_headers() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_after_ms(429, &headers), None);
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        for status in [408, 500, 502, 504] {
+            assert_eq!(retry_after_ms(status, &headers), None);
+        }
+        headers.append(RETRY_AFTER, HeaderValue::from_static("2"));
+        for status in [429, 503] {
+            assert_eq!(retry_after_ms(status, &headers), None);
+        }
+    }
+
+    #[test]
+    fn retry_after_rejects_invalid_seconds_and_overflow() {
+        let mut headers = HeaderMap::new();
+        for value in [
+            "",
+            "  ",
+            "-1",
+            "+1",
+            "1.5",
+            "1 2",
+            "1, 2",
+            "later",
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "18446744073709551616", // seconds overflow
+            "18446744073709552",    // milliseconds overflow
+        ] {
+            headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
+            for status in [429, 503] {
+                assert_eq!(retry_after_ms(status, &headers), None, "input {value:?}");
+            }
+        }
+        headers.insert(RETRY_AFTER, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(retry_after_ms(503, &headers), None);
     }
 
     #[tokio::test]

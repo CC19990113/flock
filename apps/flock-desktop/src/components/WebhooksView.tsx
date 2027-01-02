@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -74,6 +74,7 @@ interface WebhooksViewProps {
 }
 
 type ActiveTab = "outbound" | "inbound";
+type SigningSecretAction = "keep" | "replace" | "clear";
 
 interface OutboundFormState {
   id?: string;
@@ -82,6 +83,7 @@ interface OutboundFormState {
   enabled: boolean;
   events: WebhookEventKind[];
   signing_secret: string;
+  signing_secret_action: SigningSecretAction;
   headersText: string;
   max_retries: number;
   initial_backoff_ms: number;
@@ -94,6 +96,7 @@ interface InboundFormState {
   enabled: boolean;
   action: InboundWebhookAction;
   signing_secret: string;
+  signing_secret_action: SigningSecretAction;
   default_peer_id: string;
   default_room_id: string;
   default_cwd: string;
@@ -107,6 +110,7 @@ const EMPTY_OUTBOUND: OutboundFormState = {
   enabled: true,
   events: ["room.message.created", "goal.attention_required", "delivery.failed"],
   signing_secret: "",
+  signing_secret_action: "replace",
   headersText: "",
   max_retries: 3,
   initial_backoff_ms: 500,
@@ -118,6 +122,7 @@ const EMPTY_INBOUND: InboundFormState = {
   enabled: true,
   action: "send_message",
   signing_secret: "",
+  signing_secret_action: "replace",
   default_peer_id: "",
   default_room_id: "",
   default_cwd: "",
@@ -127,14 +132,45 @@ const EMPTY_INBOUND: InboundFormState = {
 
 export function parseHeadersText(raw: string): Record<string, string> {
   const headers: Record<string, string> = {};
+  const normalizedNames = new Set<string>();
+  const reservedNames = new Set([
+    "host",
+    "content-length",
+    "content-type",
+    "user-agent",
+    "x-flock-signature-256",
+    "x-flock-event",
+    "x-flock-delivery",
+  ]);
+  const maxHeaders = 32;
   for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const val = trimmed.slice(eq + 1).trim();
-    if (key) headers[key] = val;
+    if (!line.trim()) continue;
+    const eq = line.indexOf("=");
+    if (eq < 0) throw new Error("custom header line must contain an equals sign");
+    const key = line.slice(0, eq);
+    const val = line.slice(eq + 1).trim();
+    if (!key) throw new Error("custom header name cannot be empty");
+    if (key.trim() !== key) {
+      throw new Error("custom header name cannot have surrounding whitespace");
+    }
+    if (!/^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/.test(key)) {
+      throw new Error(`invalid custom header name '${key}'`);
+    }
+    if (/[\r\n\0]/.test(val)) {
+      throw new Error(`custom header '${key}' value contains forbidden control characters`);
+    }
+    const normalized = key.toLowerCase();
+    if (normalizedNames.has(normalized)) {
+      throw new Error(`duplicate custom header name '${key}'`);
+    }
+    if (reservedNames.has(normalized)) {
+      throw new Error(`custom header '${key}' cannot override reserved header`);
+    }
+    normalizedNames.add(normalized);
+    headers[key] = val;
+    if (normalizedNames.size > maxHeaders) {
+      throw new Error("too many custom headers (max 32)");
+    }
   }
   return headers;
 }
@@ -145,16 +181,235 @@ export function formatHeadersText(headers: Record<string, string>): string {
     .join("\n");
 }
 
+export function buildSigningSecretPatch(
+  id: string | undefined,
+  action: SigningSecretAction,
+  rawValue: string
+): { signing_secret?: string } {
+  if (!id) {
+    const value = rawValue.trim();
+    return value ? { signing_secret: value } : {};
+  }
+  if (action === "keep") return {};
+  if (action === "clear") return { signing_secret: "" };
+  const value = rawValue.trim();
+  if (!value) {
+    throw new Error("signing material replacement cannot be empty");
+  }
+  return { signing_secret: value };
+}
+
+export async function copyTextToClipboard(
+  value: string,
+  clipboard: { writeText: (text: string) => Promise<void> } | null | undefined
+): Promise<void> {
+  if (!clipboard?.writeText) throw new Error("Clipboard API is unavailable");
+  await clipboard.writeText(value);
+}
+
+interface WebhookSection<T> {
+  items: T[];
+  loading: boolean;
+  error: string | null;
+}
+
+function emptySection<T>(): WebhookSection<T> {
+  return { items: [], loading: false, error: null };
+}
+
+export const initialWebhookState = {
+  deliveryFilter: "all",
+  outbound: emptySection<OutboundWebhookView>(),
+  inbound: emptySection<InboundWebhookView>(),
+  deliveries: emptySection<WebhookDeliveryLog>(),
+};
+
+type WebhookState = typeof initialWebhookState;
+type WebhookClient = Pick<
+  typeof api,
+  "listOutboundWebhooks" | "listInboundWebhooks" | "listAllWebhookDeliveries" | "listOutboundDeliveries"
+> & { deleteOutboundWebhook(id: string): Promise<unknown> };
+
+export function createWebhookLoader(
+  update: (change: (state: WebhookState) => WebhookState) => void,
+  client: WebhookClient,
+  filter: { current: string },
+) {
+  let online = true;
+  const versions = { outbound: 0, inbound: 0, deliveries: 0 };
+
+  async function load<K extends keyof typeof versions>(
+    key: K,
+    query: () => Promise<WebhookState[K]["items"]>,
+  ) {
+    const version = ++versions[key];
+    const selected = filter.current;
+    const isCurrent = () =>
+      versions[key] === version && (key !== "deliveries" || filter.current === selected);
+    update((prev) => ({ ...prev, [key]: { ...prev[key], loading: true, error: null } }));
+    try {
+      const items = await query();
+      if (!isCurrent()) return;
+      update((prev) => ({ ...prev, [key]: { items, loading: false, error: null } }));
+      if (
+        key === "outbound" &&
+        filter.current !== "all" &&
+        !items.some((h) => h.id === filter.current)
+      ) {
+        selectFilter("all");
+      }
+    } catch (err) {
+      if (!isCurrent()) return;
+      const error = err instanceof Error ? err.message : String(err);
+      update((prev) => ({ ...prev, [key]: { ...prev[key], loading: false, error } }));
+    }
+  }
+
+  function selectFilter(next: string) {
+    if (next === filter.current) return;
+    filter.current = next;
+    versions.deliveries++;
+    update((prev) => ({
+      ...prev,
+      deliveryFilter: next,
+      deliveries: emptySection<WebhookDeliveryLog>(),
+    }));
+  }
+
+  function loadLists() {
+    if (!online) return;
+    return Promise.all([
+      load("outbound", () => client.listOutboundWebhooks()),
+      load("inbound", () => client.listInboundWebhooks()),
+    ]);
+  }
+
+  function loadDeliveries(selected: string) {
+    if (!online || selected !== filter.current) return;
+    return load("deliveries", () =>
+      selected === "all"
+        ? client.listAllWebhookDeliveries(50)
+        : client.listOutboundDeliveries(selected, 50)
+    );
+  }
+
+  function loadAll() {
+    return Promise.all([loadLists(), loadDeliveries(filter.current)]);
+  }
+
+  function setOnline(value: boolean) {
+    online = value;
+    if (!online) {
+      versions.outbound++;
+      versions.inbound++;
+      versions.deliveries++;
+    }
+  }
+
+  async function deleteOutbound(id: string) {
+    await client.deleteOutboundWebhook(id);
+    update((prev) => ({
+      ...prev,
+      outbound: {
+        ...prev.outbound,
+        items: prev.outbound.items.filter((item) => item.id !== id),
+      },
+    }));
+    // A changed filter starts its own request in the layout effect.
+    if (filter.current === id) selectFilter("all");
+    else if (filter.current === "all") void loadDeliveries("all");
+    void loadLists();
+  }
+
+  return { loadAll, loadLists, loadDeliveries, selectFilter, setOnline, deleteOutbound };
+}
+
+export function SectionStatus({ section, label, children }: {
+  section: WebhookSection<unknown>;
+  label: string;
+  children: React.ReactNode;
+}) {
+  if (section.error !== null) {
+    return (
+      <div role="alert" className="flex items-center gap-2 px-5 py-3 text-sm text-destructive">
+        <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 break-words">{label} — {section.error}</span>
+      </div>
+    );
+  }
+  return !section.loading && section.items.length === 0 ? children : null;
+}
+
+export function DeliveryRows({ outbound, deliveries, showSource }: {
+  outbound: Pick<OutboundWebhookView, "id" | "name">[];
+  deliveries: WebhookDeliveryLog[];
+  showSource: boolean;
+}) {
+  const { resolvedLocale } = usePreferences();
+  const names = useMemo(() => new Map(outbound.map((h) => [h.id, h.name])), [outbound]);
+
+  return (
+    <div className="divide-y divide-border/70">
+      {deliveries.map((d) => {
+        const source = names.get(d.webhook_id) ?? d.webhook_id;
+        return (
+          <div
+            key={d.id}
+            className="grid grid-cols-1 gap-1.5 px-5 py-2.5 font-mono text-[11px] sm:grid-cols-[88px_minmax(0,1fr)_56px_52px_68px_136px] sm:items-center sm:gap-3"
+          >
+            <div>
+              <Badge
+                variant={
+                  d.status === "delivered"
+                    ? "success"
+                    : d.status === "failed"
+                      ? "destructive"
+                      : "secondary"
+                }
+              >
+                {d.status}
+              </Badge>
+            </div>
+            <div className="min-w-0">
+              {showSource && (
+                <div className="truncate font-semibold" title={source}>{source}</div>
+              )}
+              <div className="break-all text-muted-foreground">{d.id}</div>
+              <div className="truncate text-foreground" title={d.error_summary ?? d.event}>
+                {d.event}
+                {d.error_summary && (
+                  <span className="text-muted-foreground"> — {d.error_summary}</span>
+                )}
+              </div>
+            </div>
+            <span className="text-muted-foreground">{d.http_status ?? "—"}</span>
+            <span className="text-muted-foreground">{d.attempts}x</span>
+            <span className="text-muted-foreground">{d.duration_ms}ms</span>
+            <span className="text-muted-foreground sm:text-right">
+              {formatDateTime(d.created_at, resolvedLocale)}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
   const { t, resolvedLocale } = usePreferences();
   const w = t.webhooks;
 
   const [tab, setTab] = useState<ActiveTab>("outbound");
-  const [outbound, setOutbound] = useState<OutboundWebhookView[]>([]);
-  const [inbound, setInbound] = useState<InboundWebhookView[]>([]);
-  const [deliveries, setDeliveries] = useState<WebhookDeliveryLog[]>([]);
-  const [deliveryFilter, setDeliveryFilter] = useState<string>("all");
-  const [loading, setLoading] = useState(false);
+  const [state, setState] = useState(initialWebhookState);
+  const filter = useRef(initialWebhookState.deliveryFilter);
+  const [loader] = useState(() => createWebhookLoader(setState, api, filter));
+  const { loadAll } = loader;
+  const { items: outbound } = state.outbound;
+  const { items: inbound } = state.inbound;
+  const { items: deliveries } = state.deliveries;
+  const { deliveryFilter } = state;
+  const loading =
+    online && (state.outbound.loading || state.inbound.loading || state.deliveries.loading);
   const [error, setError] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testFeedback, setTestFeedback] = useState<string | null>(null);
@@ -163,8 +418,6 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
   const [inboundForm, setInboundForm] = useState<InboundFormState | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const requestId = useRef(0);
-  const filter = useRef({ online, deliveryFilter });
 
   useEffect(() => {
     if (!outboundForm && !inboundForm) setFormError(null);
@@ -176,48 +429,31 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     token: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   const baseUrl = useMemo(() => getHttpUrl().replace(/\/+$/, ""), []);
 
-  const loadAll = useCallback(async () => {
-    const { online, deliveryFilter } = filter.current;
-    if (!online) return;
-    const id = ++requestId.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const [outList, inList, logList] = await Promise.all([
-        api.listOutboundWebhooks(),
-        api.listInboundWebhooks(),
-        deliveryFilter === "all"
-          ? api.listAllWebhookDeliveries(50)
-          : api.listOutboundDeliveries(deliveryFilter, 50),
-      ]);
-      if (id !== requestId.current) return;
-      setOutbound(outList);
-      setInbound(inList);
-      setDeliveries(logList);
-    } catch (err) {
-      if (id === requestId.current) setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (id === requestId.current) setLoading(false);
-    }
-  }, []);
+  useLayoutEffect(() => {
+    loader.setOnline(online);
+    void loader.loadLists();
+    return () => loader.setOnline(false);
+  }, [loader, online]);
 
   useLayoutEffect(() => {
-    filter.current = { online, deliveryFilter };
-    if (online) void loadAll();
-    else setLoading(false);
-    return () => { requestId.current++; };
-  }, [loadAll, online, deliveryFilter]);
+    if (online) void loader.loadDeliveries(deliveryFilter);
+  }, [loader, online, deliveryFilter]);
 
   const copyText = async (key: string, value: string) => {
+    setCopyError(null);
+    setCopiedKey(null);
     try {
-      await navigator.clipboard?.writeText(value);
+      const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+      await copyTextToClipboard(value, clipboard);
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
-    } catch {
-      // clipboard unavailable in headless contexts
+    } catch (err) {
+      const reason = err instanceof Error ? `: ${err.message}` : "";
+      setCopyError(`Copying to clipboard failed${reason}`);
     }
   };
 
@@ -227,15 +463,19 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     setSaving(true);
     setFormError(null);
     try {
+      const headers = parseHeadersText(outboundForm.headersText);
+      const signingSecretPatch = buildSigningSecretPatch(
+        outboundForm.id,
+        outboundForm.signing_secret_action,
+        outboundForm.signing_secret
+      );
       const payload = {
         name: outboundForm.name.trim(),
         url: outboundForm.url.trim(),
         enabled: outboundForm.enabled,
         events: outboundForm.events,
-        ...(outboundForm.signing_secret.trim()
-          ? { signing_secret: outboundForm.signing_secret.trim() }
-          : {}),
-        headers: parseHeadersText(outboundForm.headersText),
+        ...signingSecretPatch,
+        headers,
         retry_policy: {
           max_retries: Number(outboundForm.max_retries) || 0,
           initial_backoff_ms: Number(outboundForm.initial_backoff_ms) || 500,
@@ -248,7 +488,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
         await api.createOutboundWebhook(payload);
       }
       setOutboundForm(null);
-      await loadAll();
+      void loadAll();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -260,7 +500,13 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     setError(null);
     try {
       const updated = await api.updateOutboundWebhook(hook.id, { enabled: nextEnabled });
-      setOutbound((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setState((prev) => ({
+        ...prev,
+        outbound: {
+          ...prev.outbound,
+          items: prev.outbound.items.map((item) => (item.id === updated.id ? updated : item)),
+        },
+      }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -269,9 +515,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
   const handleDeleteOutbound = async (id: string) => {
     setError(null);
     try {
-      await api.deleteOutboundWebhook(id);
-      if (deliveryFilter === id) setDeliveryFilter("all");
-      await loadAll();
+      await loader.deleteOutbound(id);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -287,7 +531,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
       setTestFeedback(
         `${hook.name}: ${d.status.toUpperCase()} (${d.http_status ?? "ERR"}, ${d.attempts} ${w.attempts}, ${d.duration_ms}ms)`
       );
-      await loadAll();
+      void loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -301,13 +545,16 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     setSaving(true);
     setFormError(null);
     try {
+      const signingSecretPatch = buildSigningSecretPatch(
+        inboundForm.id,
+        inboundForm.signing_secret_action,
+        inboundForm.signing_secret
+      );
       const payload = {
         name: inboundForm.name.trim(),
         enabled: inboundForm.enabled,
         action: inboundForm.action,
-        ...(inboundForm.signing_secret.trim()
-          ? { signing_secret: inboundForm.signing_secret.trim() }
-          : {}),
+        ...signingSecretPatch,
         default_peer_id: inboundForm.default_peer_id.trim(),
         default_room_id: inboundForm.default_room_id.trim(),
         default_cwd: inboundForm.default_cwd.trim(),
@@ -325,7 +572,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
         });
       }
       setInboundForm(null);
-      await loadAll();
+      void loadAll();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -337,7 +584,13 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     setError(null);
     try {
       const updated = await api.updateInboundWebhook(hook.id, { enabled: nextEnabled });
-      setInbound((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setState((prev) => ({
+        ...prev,
+        inbound: {
+          ...prev.inbound,
+          items: prev.inbound.items.map((item) => (item.id === updated.id ? updated : item)),
+        },
+      }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -347,7 +600,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
     setError(null);
     try {
       await api.deleteInboundWebhook(id);
-      await loadAll();
+      void loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -362,7 +615,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
         endpointUrl: `${baseUrl}${res.webhook.endpoint_path}`,
         token: res.token,
       });
-      await loadAll();
+      void loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -450,6 +703,16 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
             >
               <X className="size-3.5" aria-hidden="true" />
             </Button>
+          </div>
+        )}
+
+        {copyError && (
+          <div
+            role="alert"
+            className="flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/8 px-4 py-3 text-sm text-destructive"
+          >
+            <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words">{copyError}</span>
           </div>
         )}
 
@@ -558,7 +821,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
 
           {/* Outbound Tab */}
           <TabsContent value="outbound" className="flex flex-col gap-5">
-            {outbound.length === 0 ? (
+            <SectionStatus section={state.outbound} label={w.tabOutbound}>
               <Card>
                 <CardContent className="flex flex-col items-center gap-3 py-10 text-center">
                   <Webhook className="size-6 text-muted-foreground/60" aria-hidden="true" />
@@ -569,7 +832,8 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                   </Button>
                 </CardContent>
               </Card>
-            ) : (
+            </SectionStatus>
+            {outbound.length > 0 && (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {outbound.map((hook) => (
                   <Card key={hook.id} className="gap-3 p-4">
@@ -641,6 +905,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                               enabled: hook.enabled,
                               events: [...hook.events],
                               signing_secret: "",
+                              signing_secret_action: "keep",
                               headersText: formatHeadersText(hook.headers),
                               max_retries: hook.retry_policy.max_retries,
                               initial_backoff_ms: hook.retry_policy.initial_backoff_ms,
@@ -673,7 +938,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                   <Activity className="size-4 text-primary" aria-hidden="true" />
                   <span>{w.deliveriesHeading}</span>
                 </CardTitle>
-                <Select value={deliveryFilter} onValueChange={setDeliveryFilter}>
+                <Select value={deliveryFilter} onValueChange={loader.selectFilter}>
                   <SelectTrigger size="sm" className="w-[220px]" aria-label={w.deliveriesHeading}>
                     <SelectValue placeholder={w.deliveriesFilterAll} />
                   </SelectTrigger>
@@ -689,48 +954,17 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
               </CardHeader>
 
               <CardContent className="p-0">
-                {deliveries.length === 0 ? (
+                <SectionStatus section={state.deliveries} label={w.deliveriesHeading}>
                   <div className="px-5 py-8 text-center text-xs text-muted-foreground">
                     {w.deliveriesEmpty}
                   </div>
-                ) : (
-                  <div className="divide-y divide-border/70">
-                    {deliveries.map((d) => (
-                      <div
-                        key={d.id}
-                        className="grid grid-cols-1 gap-1.5 px-5 py-2.5 font-mono text-[11px] sm:grid-cols-[88px_minmax(0,1fr)_56px_52px_68px_136px] sm:items-center sm:gap-3"
-                      >
-                        <div>
-                          <Badge
-                            variant={
-                              d.status === "delivered"
-                                ? "success"
-                                : d.status === "failed"
-                                  ? "destructive"
-                                  : "secondary"
-                            }
-                          >
-                            {d.status}
-                          </Badge>
-                        </div>
-                        <span
-                          className="min-w-0 truncate text-foreground"
-                          title={d.error_summary ?? d.event}
-                        >
-                          {d.event}
-                          {d.error_summary && (
-                            <span className="text-muted-foreground"> — {d.error_summary}</span>
-                          )}
-                        </span>
-                        <span className="text-muted-foreground">{d.http_status ?? "—"}</span>
-                        <span className="text-muted-foreground">{d.attempts}x</span>
-                        <span className="text-muted-foreground">{d.duration_ms}ms</span>
-                        <span className="text-muted-foreground sm:text-right">
-                          {formatDateTime(d.created_at, resolvedLocale)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+                </SectionStatus>
+                {deliveries.length > 0 && (
+                  <DeliveryRows
+                    outbound={outbound}
+                    deliveries={deliveries}
+                    showSource={deliveryFilter === "all"}
+                  />
                 )}
               </CardContent>
             </Card>
@@ -738,7 +972,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
 
           {/* Inbound Tab */}
           <TabsContent value="inbound" className="flex flex-col gap-5">
-            {inbound.length === 0 ? (
+            <SectionStatus section={state.inbound} label={w.tabInbound}>
               <Card>
                 <CardContent className="flex flex-col items-center gap-3 py-10 text-center">
                   <Webhook className="size-6 text-muted-foreground/60" aria-hidden="true" />
@@ -749,7 +983,8 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                   </Button>
                 </CardContent>
               </Card>
-            ) : (
+            </SectionStatus>
+            {inbound.length > 0 && (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {inbound.map((hook) => {
                   const fullUrl = `${baseUrl}${hook.endpoint_path}`;
@@ -846,6 +1081,7 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                                 enabled: hook.enabled,
                                 action: hook.action,
                                 signing_secret: "",
+                                signing_secret_action: "keep",
                                 default_peer_id: hook.default_peer_id ?? "",
                                 default_room_id: hook.default_room_id ?? "",
                                 default_cwd: hook.default_cwd ?? "",
@@ -919,17 +1155,48 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                   </label>
                 </div>
 
-                <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+                <div className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
                   <span>{w.secretLabel}</span>
-                  <Input
-                    type="password"
-                    value={outboundForm.signing_secret}
-                    onChange={(e) =>
-                      setOutboundForm({ ...outboundForm, signing_secret: e.target.value })
-                    }
-                    placeholder={outboundForm.id ? w.secretKeepHint : ""}
-                  />
-                </label>
+                  {outboundForm.id && (
+                    <div
+                      role="group"
+                      aria-label={w.secretLabel}
+                      className="flex flex-wrap gap-1.5"
+                    >
+                      {(["keep", "replace", "clear"] as const).map((action) => (
+                        <button
+                          key={action}
+                          type="button"
+                          aria-pressed={outboundForm.signing_secret_action === action}
+                          onClick={() =>
+                            setOutboundForm({
+                              ...outboundForm,
+                              signing_secret_action: action,
+                            })
+                          }
+                          className={cn(
+                            "cursor-pointer rounded-full border px-2.5 py-1 text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                            outboundForm.signing_secret_action === action
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border bg-background text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          {action === "keep" ? "Keep" : action === "replace" ? "Replace" : "Clear"}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {(!outboundForm.id || outboundForm.signing_secret_action === "replace") && (
+                    <Input
+                      type="password"
+                      value={outboundForm.signing_secret}
+                      onChange={(e) =>
+                        setOutboundForm({ ...outboundForm, signing_secret: e.target.value })
+                      }
+                      placeholder={outboundForm.id ? w.secretKeepHint : ""}
+                    />
+                  )}
+                </div>
 
                 <div className="flex flex-col gap-2 text-xs">
                   <span className="font-medium text-foreground">
@@ -1114,17 +1381,48 @@ export function WebhooksView({ online, peers, rooms }: WebhooksViewProps) {
                     </Select>
                   </div>
 
-                  <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground sm:col-span-2">
+                  <div className="flex flex-col gap-1.5 text-xs font-medium text-foreground sm:col-span-2">
                     <span>{w.secretLabel}</span>
-                    <Input
-                      type="password"
-                      value={inboundForm.signing_secret}
-                      onChange={(e) =>
-                        setInboundForm({ ...inboundForm, signing_secret: e.target.value })
-                      }
-                      placeholder={inboundForm.id ? w.secretKeepHint : ""}
-                    />
-                  </label>
+                    {inboundForm.id && (
+                      <div
+                        role="group"
+                        aria-label={w.secretLabel}
+                        className="flex flex-wrap gap-1.5"
+                      >
+                        {(["keep", "replace", "clear"] as const).map((action) => (
+                          <button
+                            key={action}
+                            type="button"
+                            aria-pressed={inboundForm.signing_secret_action === action}
+                            onClick={() =>
+                              setInboundForm({
+                                ...inboundForm,
+                                signing_secret_action: action,
+                              })
+                            }
+                            className={cn(
+                              "cursor-pointer rounded-full border px-2.5 py-1 text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                              inboundForm.signing_secret_action === action
+                                ? "border-primary bg-primary text-primary-foreground"
+                                : "border-border bg-background text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            {action === "keep" ? "Keep" : action === "replace" ? "Replace" : "Clear"}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {(!inboundForm.id || inboundForm.signing_secret_action === "replace") && (
+                      <Input
+                        type="password"
+                        value={inboundForm.signing_secret}
+                        onChange={(e) =>
+                          setInboundForm({ ...inboundForm, signing_secret: e.target.value })
+                        }
+                        placeholder={inboundForm.id ? w.secretKeepHint : ""}
+                      />
+                    )}
+                  </div>
 
                   <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
                     <span>{w.defaultPeerLabel}</span>
