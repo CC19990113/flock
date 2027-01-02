@@ -594,6 +594,29 @@ impl FlockStore {
         Ok(())
     }
 
+    /// Only the originating hub and room may receive this dispatch's correlation ID.
+    /// With ambiguous deliveries, wait for the authoritative message mapping instead.
+    pub fn stream_origin_delivery(
+        &self,
+        message: &str,
+        target: &str,
+        hub: &str,
+        remote_room: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT MIN(origin_delivery_id) FROM deliveries
+             WHERE message_id = ?1 AND target_peer = ?2
+               AND origin_hub_id = ?3 AND origin_room_id = ?4
+               AND origin_delivery_id IS NOT NULL
+             HAVING COUNT(*) = 1",
+            params![message, target, hub, remote_room],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     pub fn find_federated_delivery(
         &self,
         message_id: &str,

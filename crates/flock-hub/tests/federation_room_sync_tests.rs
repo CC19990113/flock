@@ -138,6 +138,17 @@ async fn receive_delta(
     id: &str,
     kind: StreamDeltaKind,
 ) -> String {
+    receive_frame(state, source, room, None, delta(id, kind)).await
+}
+
+async fn receive_frame(
+    state: &Arc<HubState>,
+    source: &str,
+    room: &str,
+    origin_delivery_id: Option<String>,
+    frame: StreamDeltaPayload,
+) -> String {
+    let kind = frame.kind;
     let mut rx = state.ui_tx.subscribe();
     handle_federation_push_event(
         state,
@@ -147,7 +158,8 @@ async fn receive_delta(
         FederationPushEvent::StreamDelta {
             origin_room_id: room.into(),
             remote_peer_id: "chatgpt".into(),
-            delta: delta(id, kind),
+            origin_delivery_id,
+            delta: frame,
         },
     )
     .await
@@ -505,6 +517,7 @@ async fn replies_and_receipts_cannot_ack_other_turns_or_rehome_a_subset_message(
     legacy.message_id = None;
     assert!(
         push(FederationPushEvent::StreamDelta {
+            origin_delivery_id: None,
             origin_room_id: "r".into(),
             remote_peer_id: "chatgpt".into(),
             delta: legacy,
@@ -514,6 +527,7 @@ async fn replies_and_receipts_cannot_ack_other_turns_or_rehome_a_subset_message(
     );
     assert!(
         push(FederationPushEvent::StreamDelta {
+            origin_delivery_id: None,
             origin_room_id: "r".into(),
             remote_peer_id: "chatgpt".into(),
             delta: delta("child-remote", StreamDeltaKind::Text),
@@ -522,6 +536,118 @@ async fn replies_and_receipts_cannot_ack_other_turns_or_rehome_a_subset_message(
         .is_err()
     );
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_stream_hint_is_only_emitted_to_the_correct_room_and_adapter() {
+    let state = hub();
+    let store = &state.store;
+    store.ensure_room(Some("r"), None).unwrap();
+    let route = serde_json::from_value(json!({
+        "id":"local-route", "message_id":"incoming", "room_id":"r", "from_peer":"human",
+        "target_peer":"chatgpt", "target_session":"one-session", "attempts":1,
+        "session_strategy":{"kind":"existing","session_id":"one-session"},
+        "status":"dispatched", "created_at":1, "updated_at":1
+    }))
+    .unwrap();
+    store
+        .publish_federated_message(
+            Some(&message("r", "incoming", "hello")),
+            Some(("a", "question")),
+            &[route],
+            Some(("a", "source-route", "other-room")),
+        )
+        .unwrap();
+    let hint = |worker, hub, room| {
+        store
+            .stream_origin_delivery("incoming", worker, hub, room)
+            .unwrap()
+    };
+    assert_eq!(
+        hint("chatgpt", "a", "other-room").as_deref(),
+        Some("source-route")
+    );
+    assert!(hint("dsh", "a", "other-room").is_none());
+    assert!(hint("chatgpt", "b", "other-room").is_none());
+    assert!(hint("chatgpt", "a", "r").is_none());
+}
+
+#[tokio::test]
+async fn early_streams_require_a_matching_dispatched_delivery_before_ack() {
+    let state = hub();
+    let store = &state.store;
+    let a = remote(
+        "a",
+        "node-a",
+        "http://127.0.0.1:1",
+        generate_federation_token(),
+    );
+    let b = remote(
+        "b",
+        "node-b",
+        "http://127.0.0.1:2",
+        generate_federation_token(),
+    );
+    store.ensure_room(Some("r"), None).unwrap();
+    store
+        .set_room_members("r", &["a:chatgpt".into(), "b:chatgpt".into()])
+        .unwrap();
+    link(&state, "r", &a);
+    link(&state, "r", &b);
+    let mut worker = store.get_peer("dsh").unwrap().unwrap();
+    worker.id = "a:chatgpt".into();
+    worker.aliases.clear();
+    worker.endpoint = flock_core::PeerEndpoint::Remote {
+        url: a.url.clone(),
+        auth_ref: None,
+        remote_hub_id: Some(a.id.clone()),
+        remote_peer_id: Some("chatgpt".into()),
+        remote_harness_kind: None,
+    };
+    store.upsert_peer(&worker).unwrap();
+    for (id, attempts) in [("first", 1), ("next", 1), ("retry", 2)] {
+        let route = serde_json::from_value(json!({
+            "id":format!("delivery-{id}"), "message_id":id, "room_id":"r", "from_peer":"human",
+            "target_peer":"a:chatgpt", "target_session":"one-session", "attempts":attempts,
+            "session_strategy":{"kind":"existing","session_id":"one-session"},
+            "status":"dispatched", "created_at":1, "updated_at":1
+        }))
+        .unwrap();
+        store
+            .publish_federated_message(Some(&message("r", id, id)), None, &[route], None)
+            .unwrap();
+        let frame = delta(&format!("remote-{id}"), StreamDeltaKind::Text);
+        let hint = Some(format!("delivery-{id}"));
+        assert_eq!(
+            receive_frame(&state, "b", "r", hint.clone(), frame.clone()).await,
+            UNMATCHED_MESSAGE_ID
+        );
+        let mut wrong_session = frame.clone();
+        wrong_session.session_id = "other".into();
+        assert_eq!(
+            receive_frame(&state, "a", "r", hint.clone(), wrong_session).await,
+            UNMATCHED_MESSAGE_ID
+        );
+        let expected = if attempts == 1 {
+            id
+        } else {
+            UNMATCHED_MESSAGE_ID
+        };
+        assert_eq!(
+            receive_frame(&state, "a", "r", hint, frame.clone()).await,
+            expected
+        );
+        assert!(
+            store
+                .federation_remote_message_id("a", id, "r")
+                .unwrap()
+                .is_none()
+        );
+        store
+            .link_federation_message("a", frame.message_id.as_deref().unwrap(), id, "r")
+            .unwrap();
+        assert_eq!(receive_frame(&state, "a", "r", None, frame).await, id);
+    }
 }
 
 #[tokio::test]

@@ -595,17 +595,20 @@ async fn runtime_startup_skips_corrupt_row_and_keeps_healthy_row() {
     runtime.dispatch_ui_event(
         &store,
         &client,
-        &WsUiEvent::MessageCreated(ChatMessage {
-            id: "msg_startup".to_string(),
-            room_id: "room_startup".to_string(),
-            from_peer: "peer".to_string(),
-            from_session: None,
-            content: "startup".to_string(),
-            reply_to: None,
-            hop_count: 0,
-            attachments: Vec::new(),
-            created_at: 1,
-            token_usage: None,
+        &WsUiEvent::MessageCreated(ChannelMessage {
+            message: ChatMessage {
+                id: "msg_startup".to_string(),
+                room_id: "room_startup".to_string(),
+                from_peer: "peer".to_string(),
+                from_session: None,
+                content: "startup".to_string(),
+                reply_to: None,
+                hop_count: 0,
+                attachments: Vec::new(),
+                created_at: 1,
+                token_usage: None,
+            },
+            channel_id: flock_core::MAIN_CHANNEL_ID.to_owned(),
         }),
     );
     for _ in 0..40 {
@@ -664,17 +667,20 @@ async fn runtime_reload_replaces_cache_with_healthy_rows_only() {
     runtime.dispatch_ui_event(
         &store,
         &client,
-        &WsUiEvent::MessageCreated(ChatMessage {
-            id: "msg_reload".to_string(),
-            room_id: "room_reload".to_string(),
-            from_peer: "peer".to_string(),
-            from_session: None,
-            content: "reload".to_string(),
-            reply_to: None,
-            hop_count: 0,
-            attachments: Vec::new(),
-            created_at: 1,
-            token_usage: None,
+        &WsUiEvent::MessageCreated(ChannelMessage {
+            message: ChatMessage {
+                id: "msg_reload".to_string(),
+                room_id: "room_reload".to_string(),
+                from_peer: "peer".to_string(),
+                from_session: None,
+                content: "reload".to_string(),
+                reply_to: None,
+                hop_count: 0,
+                attachments: Vec::new(),
+                created_at: 1,
+                token_usage: None,
+            },
+            channel_id: flock_core::MAIN_CHANNEL_ID.to_owned(),
         }),
     );
     for _ in 0..40 {
@@ -710,17 +716,20 @@ async fn runtime_empty_events_subscribes_to_all_events() {
     runtime.dispatch_ui_event(
         &store,
         &Client::new(),
-        &WsUiEvent::MessageCreated(ChatMessage {
-            id: "msg_empty_subscription".to_string(),
-            room_id: "room_empty_subscription".to_string(),
-            from_peer: "peer".to_string(),
-            from_session: None,
-            content: "empty subscription".to_string(),
-            reply_to: None,
-            hop_count: 0,
-            attachments: Vec::new(),
-            created_at: 1,
-            token_usage: None,
+        &WsUiEvent::MessageCreated(ChannelMessage {
+            message: ChatMessage {
+                id: "msg_empty_subscription".to_string(),
+                room_id: "room_empty_subscription".to_string(),
+                from_peer: "peer".to_string(),
+                from_session: None,
+                content: "empty subscription".to_string(),
+                reply_to: None,
+                hop_count: 0,
+                attachments: Vec::new(),
+                created_at: 1,
+                token_usage: None,
+            },
+            channel_id: flock_core::MAIN_CHANNEL_ID.to_owned(),
         }),
     );
     for _ in 0..40 {

@@ -1817,6 +1817,9 @@ pub enum FederationPushEvent {
     StreamDelta {
         origin_room_id: String,
         remote_peer_id: String,
+        /// Optional dispatch correlation before the remote message ID is acknowledged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_delivery_id: Option<String>,
         #[serde(deserialize_with = "decode_legacy_room_payload")]
         delta: StreamDeltaPayload,
     },

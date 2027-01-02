@@ -4388,7 +4388,13 @@ impl FederationManager {
             if !seen.insert((link.remote_hub_id.clone(), link.remote_room_id.clone())) {
                 continue;
             }
+            let origin_delivery_id = delta.message_id.as_deref().and_then(|message| {
+                state.store.stream_origin_delivery(
+                    message, &delta.peer_id, &link.remote_hub_id, &link.remote_room_id,
+                ).ok().flatten()
+            });
             let ev = FederationPushEvent::StreamDelta {
+                origin_delivery_id,
                 origin_room_id: link.remote_room_id.clone(),
                 remote_peer_id: delta.peer_id.clone(),
                 delta: delta.clone(),
@@ -8367,6 +8373,7 @@ mod push_tests {
         let mut ui = state.ui_tx.subscribe();
         for (source, expected) in [("unrelated", false), ("node", true)] {
             let event = FederationPushEvent::StreamDelta {
+                origin_delivery_id: None,
                 origin_room_id: room.id.clone(),
                 remote_peer_id: "worker".into(),
                 delta: serde_json::from_value(json!({
@@ -8821,6 +8828,7 @@ async fn receive_push(
         FederationPushEvent::StreamDelta {
             origin_room_id,
             remote_peer_id,
+            origin_delivery_id,
             mut delta,
         } => {
             let Some(room) = state.store.get_room(&origin_room_id)? else {
@@ -8839,15 +8847,20 @@ async fn receive_push(
                 Some(&remote_peer_id),
             )
             .await;
+            let mapped_peer = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
+            let pending = origin_delivery_id.as_deref().filter(|_| {
+                delta.peer_id == remote_peer_id && room.members.iter().any(|m| m == &mapped_peer)
+            }).map(|id| (id, mapped_peer.as_str()));
             crate::federation_room_sync::translate_delta(
                 &state.store,
                 source_hub_id,
                 source_node_id,
                 &origin_room_id,
+                pending,
                 &mut delta,
             )?;
             delta.room_id = Some(origin_room_id);
-            delta.peer_id = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
+            delta.peer_id = mapped_peer;
             state.broadcast_ui(WsUiEvent::StreamDelta(delta));
         }
         FederationPushEvent::GoalTaskReport {
@@ -11580,34 +11593,69 @@ mod tests {
     #[tokio::test]
     async fn inbound_dispatch_cannot_expand_an_existing_room() {
         let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
-        let caller = || FederationCallerContext { verified_node_id: Some("member-origin"), ..Default::default() };
-        let request = |target: &str| json!({
-            "origin_node_id": "member-origin", "origin_room_id": "origin-room",
-            "origin_peer_id": "reviewer", "target_peer_id": target,
-            "content": "Discuss", "session_strategy": { "kind": "auto" },
-        });
-        let first = handle_federation_rpc(&state, true, caller(), "dispatch_message", request("chatgpt")).await.unwrap();
+        let caller = || FederationCallerContext {
+            verified_node_id: Some("member-origin"),
+            ..Default::default()
+        };
+        let request = |target: &str| {
+            json!({
+                "origin_node_id": "member-origin", "origin_room_id": "origin-room",
+                "origin_peer_id": "reviewer", "target_peer_id": target,
+                "content": "Discuss", "session_strategy": { "kind": "auto" },
+            })
+        };
+        let first = handle_federation_rpc(
+            &state,
+            true,
+            caller(),
+            "dispatch_message",
+            request("chatgpt"),
+        )
+        .await
+        .unwrap();
         let room_id = first["remote_room_id"].as_str().unwrap();
         let before = state.store.get_room(room_id).unwrap().unwrap();
         let messages = state.store.list_room_messages(room_id, 20).unwrap();
         let links = state.store.find_room_links_by_local(room_id).unwrap();
         let deliveries = state.store.list_deliveries(None, 20).unwrap();
         let mut events = state.ui_tx.subscribe();
-        let rejected = handle_federation_rpc(&state, true, caller(), "dispatch_message", request("claude")).await.unwrap_err();
-        assert!(matches!(rejected, FlockError::PermissionDenied(ref detail) if detail.contains("not a member")));
+        let rejected = handle_federation_rpc(
+            &state,
+            true,
+            caller(),
+            "dispatch_message",
+            request("claude"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(rejected, FlockError::PermissionDenied(ref detail) if detail.contains("not a member"))
+        );
         let mut outsider = request("chatgpt");
         outsider["origin_peer_id"] = json!("outsider");
         outsider["origin_room_title"] = json!("must not change");
-        let rejected = handle_federation_rpc(&state, true, caller(), "dispatch_message", outsider).await.unwrap_err();
-        assert!(matches!(rejected, FlockError::PermissionDenied(ref detail) if detail.contains("not a member")));
+        let rejected = handle_federation_rpc(&state, true, caller(), "dispatch_message", outsider)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rejected, FlockError::PermissionDenied(ref detail) if detail.contains("not a member"))
+        );
         assert_eq!(state.store.get_room(room_id).unwrap().unwrap(), before);
-        assert_eq!(state.store.list_room_messages(room_id, 20).unwrap(), messages);
-        assert_eq!(state.store.find_room_links_by_local(room_id).unwrap(), links);
+        assert_eq!(
+            state.store.list_room_messages(room_id, 20).unwrap(),
+            messages
+        );
+        assert_eq!(
+            state.store.find_room_links_by_local(room_id).unwrap(),
+            links
+        );
         assert_eq!(state.store.list_deliveries(None, 20).unwrap(), deliveries);
         assert!(events.try_recv().is_err());
         let mut follow_up = request("chatgpt");
         follow_up["content"] = json!("Continue the existing discussion");
-        handle_federation_rpc(&state, true, caller(), "dispatch_message", follow_up).await.unwrap();
+        handle_federation_rpc(&state, true, caller(), "dispatch_message", follow_up)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -11754,6 +11802,7 @@ mod tests {
                 .expect("fill outbound channel");
         }
         let delta_evt = FederationPushEvent::StreamDelta {
+            origin_delivery_id: None,
             origin_room_id: "room-1".to_string(),
             remote_peer_id: "claude".to_string(),
             delta: flock_core::StreamDeltaPayload {

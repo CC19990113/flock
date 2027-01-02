@@ -148,6 +148,7 @@ pub(crate) fn translate_delta(
     source_hub_id: Option<&str>,
     source_node_id: Option<&str>,
     room: &str,
+    pending: Option<(&str, &str)>,
     delta: &mut StreamDeltaPayload,
 ) -> Result<()> {
     let Some(id) = delta.message_id.as_deref() else {
@@ -174,7 +175,31 @@ pub(crate) fn translate_delta(
     };
     let mapped = match key {
         Some(key) if id != UNMATCHED_MESSAGE_ID => {
-            store.federation_local_message_id(&key, id, room)?
+            let mut mapped = store.federation_local_message_id(&key, id, room)?;
+            // The remote adapter may emit its first frame before dispatch returns.
+            // Only a verified, in-flight first attempt can bridge that window.
+            // Never persist a mapping from an unsolicited stream frame.
+            if mapped.is_none()
+                && let Some((delivery_id, peer)) = pending
+                && let Some(route) = store.get_delivery(delivery_id)?
+                && route.room_id == room
+                && route.target_peer == peer
+                && route.attempts == 1
+                && route.status == flock_core::DeliveryStatus::Dispatched
+                && !matches!(&route.session_strategy,
+                    flock_core::SessionStrategy::Existing { session_id, fallback_to_new: false }
+                        if session_id != &delta.session_id)
+                && let Some(worker) = store.get_peer(peer)?
+                && matches!(worker.endpoint, flock_core::PeerEndpoint::Remote {
+                    remote_hub_id: Some(ref hub), remote_peer_id: Some(ref remote), ..
+                } if hub == &key && remote == &delta.peer_id)
+                && store
+                    .federation_remote_message_id(&key, &route.message_id, room)?
+                    .is_none()
+            {
+                mapped = Some(route.message_id);
+            }
+            mapped
         }
         _ => None,
     };

@@ -702,7 +702,7 @@ pub async fn delete_room(
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct RoomMessagesQuery {
     pub message_id: Option<String>,
     pub after_message_id: Option<String>,
@@ -1303,10 +1303,22 @@ pub async fn resume_room(
 
 pub async fn get_room_message(
     Path((room_id, message_id)): Path<(String, String)>,
+    headers: HeaderMap,
     State(state): State<Arc<HubState>>,
-) -> ApiResult<flock_core::ChatMessage> {
-    let message = state.store.get_message(&message_id)?
-        .filter(|message| message.room_id == room_id)
+) -> ApiResult<Value> {
+    let Json(history) = get_room_messages(
+        Path(room_id),
+        Query(RoomMessagesQuery {
+            message_id: Some(message_id),
+            ..Default::default()
+        }),
+        headers,
+        State(state),
+    )
+    .await?;
+    let message = history["messages"]
+        .get(0)
+        .cloned()
         .ok_or_else(|| FlockError::NotFound("unknown message in this room".into()))?;
     Ok(Json(message))
 }

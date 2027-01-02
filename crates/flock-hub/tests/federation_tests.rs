@@ -4728,6 +4728,10 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
         "reply remapped from origin room_id must mirror back to Mac's room-mac-1"
     );
 
+    // Complete the previous injection before reusing this exact session.
+    let initial_prompt = win_injected.lock().unwrap()[0].1.clone();
+    win_ws_tx.finish_dsh_turn(&initial_prompt).await;
+
     // Reusing one adapter session across rounds must retain each request's own ID.
     for round in 1..=2 {
         let content = format!("Streaming round {round}");
@@ -4777,23 +4781,39 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
             .find(|m| m.content == content)
             .unwrap();
         assert_ne!(received.id, sent.message_id);
+        let prompt = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(prompt) = win_injected
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, prompt)| prompt["message_id"] == received.id)
+                    .map(|(_, prompt)| prompt.clone())
+                {
+                    break prompt;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("each round must reach the DSH adapter");
+        assert_eq!(prompt["session_id"], "win-dsh-sess-1");
         let mut origin_ui = node_mac.state.ui_tx.subscribe();
-        win_ws_tx
-            .send(WsAdapterMessage::StreamDelta {
-                peer_id: "dsh".into(),
-                session_id: "win-dsh-sess-1".into(),
-                room_id: Some(win_room_id.clone()),
-                message_id: Some(received.id.clone()),
-                kind: StreamDeltaKind::Text,
-                delta: content.clone(),
-                call_id: None,
-                tool_name: None,
-                tool_input: None,
-                tool_output: None,
-                is_error: None,
-            })
-            .await
-            .unwrap();
+        let mut frame = json!(WsAdapterMessage::StreamDelta {
+            peer_id: "dsh".into(),
+            session_id: "win-dsh-sess-1".into(),
+            room_id: Some(win_room_id.clone()),
+            message_id: Some(received.id.clone()),
+            kind: StreamDeltaKind::Text,
+            delta: content.clone(),
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
+        });
+        frame["request_id"] = prompt["request_id"].clone();
+        win_ws_tx.0.send(frame).await.unwrap();
         let delta = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let WsUiEvent::StreamDelta(delta) = origin_ui.recv().await.unwrap()
@@ -4847,8 +4867,8 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
             .await,
             "final reply and stream must correlate to the same request"
         );
+        win_ws_tx.finish_dsh_turn(&prompt).await;
     }
-
 }
 
 #[derive(Clone)]
