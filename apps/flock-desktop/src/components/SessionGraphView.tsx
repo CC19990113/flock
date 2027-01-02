@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, CheckCircle2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, CheckCircle2, Settings2, X } from "lucide-react";
 import { api } from "../api";
 import { fmt } from "../i18n";
 import { usePreferences } from "../PreferencesContext";
@@ -112,6 +112,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const memoryModuleActive = useModuleActive("memory");
   const [vaultOpen, setVaultOpen] = useState(false);
   const [vaultVisited, setVaultVisited] = useState(false);
+  const [embeddingRevision, setEmbeddingRevision] = useState(0);
+  const invalidateRanking = useCallback(() => setEmbeddingRevision(n => n + 1), []);
   const vaultVisible = memoryModuleActive && vaultOpen;
   useEffect(() => {
     if (!memoryModuleActive && vaultOpen) {
@@ -157,6 +159,10 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   // L3 Inspector state
   const [selected, setSelected] = useState<SelectedTarget | null>(null);
+  const [overviewOpen, setOverviewOpen] = useState(false);
+  const overviewId = React.useId();
+  const canShowOverview = online && !selected && !vaultVisible && memoryModuleActive && nodeFilter === "local";
+  const singlePaneOverview = canShowOverview && overviewOpen;
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("context");
   const [windowTurns, setWindowTurns] = useState<number>(4);
   const [budgetChars, setBudgetChars] = useState<number>(12000);
@@ -201,6 +207,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const errorsGenRef = useRef(0);
   const feedRequestGenRef = useRef(0);
   const selectedRef = useRef<SelectedTarget | null>(null);
+  const memoryRef = useRef<HTMLDivElement>(null);
   const workbenchRef = useRef<HTMLDivElement | null>(null);
   const returnRowRef = useRef<string | null>(null);
   const focusTargetRef = useRef<string | null>(null);
@@ -624,7 +631,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
     if (!workbench || workbench.hidden || sharePayload) return;
     if (selected) {
       // On narrow screens the feed is hidden. Dashboard rows also unmount.
-      if (window.innerWidth <= 1020 || focusTargetRef.current?.startsWith("dashboard:")) {
+      if (window.innerWidth < 1024 || focusTargetRef.current?.startsWith("dashboard:")) {
         workbench.querySelector<HTMLElement>(".gm-icon-close")?.focus({ preventScroll: true });
       }
     } else if (returnRowRef.current) {
@@ -736,6 +743,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
   const runSearch = useCallback((term: string, mode: SearchMode, onlyErrors: boolean, record = false) => {
     if (!online) return;
     const clean = term.trim();
+    setOverviewOpen(false);
     setVaultOpen(false);
     setErrorMsg(null);
     resetFeed();
@@ -763,7 +771,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       if (response.operation !== snapshot.operation) throw new Error("Invalid memory response");
       const page = readFeedPage(response, offset, previous, retry?.hubId);
       setFeed(page);
-      if (!previous && window.innerWidth > 1020) {
+      if (!previous && window.innerWidth >= 1024) {
         const card = page.cards[0];
         const hit = page.hits[0];
         if (card) handleSelectRecallCard(card, feedKey(card));
@@ -816,8 +824,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   // Keyboard shortcuts: Cmd/Ctrl+K focus, Up/Down navigate cards, Esc close/clear
   useEffect(() => {
+    const settings = workbenchRef.current?.closest('[data-slot="settings-center"]');
     const onKeyDown = (e: KeyboardEvent) => {
-      if (sharePayload || vaultVisible || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (sharePayload || vaultVisible) return;
+      if (settings && (!(e.target instanceof Element) || !memoryRef.current?.contains(e.target))) return;
+      const modals = document.querySelectorAll('dialog[open], [aria-modal="true"]');
+      if (Array.from(modals).some(modal => modal !== settings)) return;
       const row = e.target instanceof HTMLElement && e.target.hasAttribute("data-memory-row") ? e.target : null;
       if (row && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.repeat &&
           !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
@@ -837,7 +849,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           }
         }
       }
-      const action = memoryShortcut(e);
+      const action = memoryShortcut(e, settings);
       if (!action) return;
       if (action === "focus") {
         e.preventDefault();
@@ -867,6 +879,12 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       else if ("seq" in item) handleSelectHit(item, feedKey(item));
       else handleSelectRecent(item);
     };
+    // Let local controls consume keys first, then handle Escape before the
+    // settings shell's window listener, regardless of effect registration order.
+    if (settings) {
+      document.addEventListener("keydown", onKeyDown);
+      return () => document.removeEventListener("keydown", onKeyDown);
+    }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
@@ -891,6 +909,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   const handleNodeChange = (node: string) => {
     if (node === nodeFilter || !online) return;
+    setOverviewOpen(false);
     invalidateIndex();
     setStatus(null);
     resetFeed();
@@ -1188,7 +1207,7 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
 
   const diagnostic = (message: string | null) => memoryError(message, resolvedLocale) ?? null;
   const workbench = (
-    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden bg-background p-4 text-foreground flock-glow-bg sm:px-5 sm:py-4">
+    <div ref={memoryRef} className="flex h-full min-h-0 flex-col gap-3 overflow-hidden bg-background p-4 text-foreground flock-glow-bg sm:px-5 sm:py-4">
       <MemoryCommandDeck
         online={online}
         query={query}
@@ -1261,9 +1280,20 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
       {vaultVisited && (
         <div className="min-h-0 flex-1 overflow-hidden" hidden={!vaultVisible}>
           <MemoryVaultPanel online={online && memoryModuleActive} lang={resolvedLocale === "zh-CN" ? "zh" : "en"}
+            embeddingRevision={embeddingRevision}
             localWorkspaces={nodeFilter === "local" ? workspaces.map(ws => ws.workspace) : []}
+            fallbackRetrieval={feed?.cards.length ? feed.retrieval : undefined}
             fallbackCards={feed?.cards.length ? feed.cards : recentErrors} />
         </div>
+      )}
+      {canShowOverview && (
+        <Button size="sm" variant="outline" className="self-start lg:hidden"
+          aria-expanded={singlePaneOverview} aria-controls={overviewId}
+          onClick={() => setOverviewOpen(open => !open)}>
+          {singlePaneOverview ? <ArrowLeft aria-hidden="true" /> : <Settings2 aria-hidden="true" />}
+          {singlePaneOverview ? (resolvedLocale === "zh-CN" ? "返回记忆列表" : "Back to memories")
+            : (resolvedLocale === "zh-CN" ? "概览与模型设置" : "Overview and model settings")}
+        </Button>
       )}
       <div
         className={cn(
@@ -1273,7 +1303,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         ref={workbenchRef}
         hidden={vaultVisible}
       >
-        <div className={cn("min-h-0 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs", selected && "hidden lg:flex")}>
+        <div className={cn("min-h-0 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs",
+          (selected || singlePaneOverview) && "hidden lg:flex")}>
           <MemoryFeed
           online={online}
           status={status}
@@ -1321,9 +1352,10 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
         </div>
 
         <aside
+          id={overviewId}
           className={cn(
             "min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs",
-            selected ? "flex" : "hidden lg:flex"
+            selected || singlePaneOverview ? "flex" : "hidden lg:flex"
           )}
         >
           {selected && online && (
@@ -1346,6 +1378,8 @@ export const SessionGraphView: React.FC<SessionGraphViewProps> = ({
           {!selected || !online ? (
             <MemoryDashboard
               online={online}
+              onEmbeddingChange={invalidateRanking}
+              showModelSettings={memoryModuleActive && nodeFilter === "local"}
               errorMsg={diagnostic(metaError ?? metaRetryError ?? workspaceError ?? dashboardError)}
               warnings={showTimeline ? mergeWarnings(warnings, feed) : warnings}
               busy={retryingMeta || recentErrorsLoading || loadingMoreResults}

@@ -102,7 +102,7 @@ function mockScreen(api: object) {
     fmt: (s: string, fields: Record<string, string>) => s.replace(/\{(\w+)\}/g, (_, k) => fields[k]),
   }));
   vi.doMock("../../../src/PreferencesContext", () => ({
-    usePreferences: () => ({ t: { sessiongraph: labels, wizard: labels, app: labels }, resolvedLocale: "en" }),
+    usePreferences: () => ({ t: { sessiongraph: labels, wizard: labels, app: labels, modules: labels }, resolvedLocale: "en" }),
   }));
   vi.doMock("../../../src/components/ui/Tooltip", () => ({ UiTooltip: pass, UiTooltipProvider: pass }));
   vi.doMock("../../../src/components/Dropdown", () => ({ SelectDropdown: () => null }));

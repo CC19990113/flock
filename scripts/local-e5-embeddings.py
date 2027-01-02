@@ -27,8 +27,15 @@ ANCHORS = [
 
 def load(directory):
     tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
-    tokenizer.enable_truncation(max_length=512)
-    tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
+    if hasattr(tokenizer, "compile"):
+        # tokenizers 1.x freezes the configured pipeline before batch encoding.
+        from tokenizers import Padding, Truncation
+        tokenizer.truncation = Truncation(max_length=512)
+        tokenizer.padding = Padding(pad_id=1, pad_token="<pad>")
+        tokenizer = tokenizer.compile()
+    else:
+        tokenizer.enable_truncation(max_length=512)
+        tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 4
     opts.inter_op_num_threads = 1

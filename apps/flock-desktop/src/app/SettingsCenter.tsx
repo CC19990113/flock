@@ -904,7 +904,8 @@ export function SettingsCenter({
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented && !event.repeat &&
+          !event.isComposing && event.keyCode !== 229) {
         // Don't swallow Escape when a nested dialog/popover is open above SettingsCenter.
         const nestedModal = document.querySelector(
           '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="popover-content"], [data-slot="select-content"], [data-slot="dropdown-menu-content"]'

@@ -18,7 +18,7 @@ use axum::{
         header::{CONTENT_TYPE, ETAG, IF_MATCH},
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use flock_core::{FlockError, ModuleId};
 use flock_sessiongraph::vault;
@@ -27,7 +27,13 @@ pub use flock_sessiongraph::vault::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+mod refiner;
 
 pub const DEFAULT_STALENESS_DAYS: u64 = 30;
 pub const CONTEXT_TOKEN_LIMIT: usize = 1_000;
@@ -343,6 +349,24 @@ fn collect_if_match(headers: &HeaderMap) -> flock_core::Result<Option<HeaderValu
         .transpose()
 }
 
+/// Health checks and proxied requests share this private transport. The Hub's
+/// public HTTP client can use a proxy or follow redirects to other hosts.
+pub(crate) fn loopback_client() -> flock_core::Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(3))
+                // Allow a 120s refiner deadline plus model startup and local I/O.
+                .timeout(Duration::from_secs(150))
+                .build()
+        })
+        .as_ref()
+        .map_err(|e| FlockError::Internal(format!("creating Memory client: {e}")))
+}
+
 /// Proxies a Memory v2 HTTP request to the running `flock-memory` loopback sidecar.
 /// Preserves `If-Match` on outbound requests and `ETag`, `Content-Type`,
 /// `x-flock-memory-sync`, and HTTP status codes on responses.
@@ -356,10 +380,15 @@ pub(crate) async fn call_memory_sidecar(
 ) -> flock_core::Result<SidecarProxyResponse> {
     let ep = state.modules.require_endpoint(ModuleId::Memory).await?;
     let url = format!("{}{path_and_query}", ep.base_url);
-    let mut req = state
-        .http_client
+    // Only forward the explicit public allowlist below. A Refiner callback
+    // is minted here, never copied from an inbound HTTP request.
+    let callback = refiner::Callback::open(state, &method, path_and_query, body.as_deref()).await;
+    let mut req = loopback_client()?
         .request(method, &url)
         .bearer_auth(&ep.token);
+    if let Some(callback) = &callback {
+        req = req.header("x-flock-refiner-callback", callback.header.clone());
+    }
     if let Some(val) = if_match {
         req = req.header(IF_MATCH, val);
     }
@@ -371,9 +400,11 @@ pub(crate) async fn call_memory_sidecar(
     if let Some(bytes) = body {
         req = req.body(bytes);
     }
+    let path = path_and_query.split('?').next().unwrap_or_default();
     let resp = req.send().await.map_err(|err| {
         FlockError::Internal(format!(
-            "memory sidecar request to {path_and_query} failed: {err}"
+            "memory sidecar request to {path} failed: {}",
+            err.without_url()
         ))
     })?;
     let status = resp.status();
@@ -391,7 +422,8 @@ pub(crate) async fn call_memory_sidecar(
         .await
         .map_err(|err| {
             FlockError::Internal(format!(
-                "failed reading memory sidecar response for {path_and_query}: {err}"
+                "failed reading memory sidecar response for {path}: {}",
+                err.without_url()
             ))
         })?
         .to_vec();
@@ -501,6 +533,15 @@ async fn review(
     proxy_route(state, Method::POST, uri, headers, Some(body)).await
 }
 
+async fn update_proxy(
+    State(state): State<Arc<HubState>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_route(state, Method::PUT, uri, headers, Some(body)).await
+}
+
 pub async fn maintenance(
     State(state): State<Arc<HubState>>,
     uri: Uri,
@@ -510,12 +551,16 @@ pub async fn maintenance(
     proxy_route(state, Method::POST, uri, headers, Some(body)).await
 }
 
-/// Both GETs use the Hub's normal authentication layer.
+/// Read routes use the Hub's normal authentication layer.
 pub fn memory_v2_read_router() -> Router<Arc<HubState>> {
     Router::new()
         .route("/api/v1/sessiongraph/vault", get(vault_get))
         .route("/api/v1/sessiongraph/vault-search", get(vault_get))
         .route("/api/v1/sessiongraph/context", get(context_get))
+        .route("/api/v1/memory/embedding/status", get(vault_get))
+        .route("/api/v1/memory/embedding/catalog", get(vault_get))
+        .route("/api/v1/memory/refiner/config", get(vault_get))
+        .route("/api/v1/memory/refiner/peers", get(vault_get))
 }
 
 /// Merge before applying require_admin_middleware, including for dry runs.
@@ -530,6 +575,16 @@ pub fn memory_v2_write_router() -> Router<Arc<HubState>> {
             post(vault_consolidate),
         )
         .route("/api/v1/sessiongraph/maintenance", post(maintenance))
+        .route("/api/v1/memory/embedding/config", put(update_proxy))
+        .route("/api/v1/memory/embedding/download", post(review))
+        .route("/api/v1/memory/embedding/backfill", post(review))
+        .route(
+            "/api/v1/memory/embedding/models/{id}",
+            delete(vault_delete),
+        )
+        .route("/api/v1/memory/refiner/config", put(update_proxy))
+        .route("/api/v1/memory/refiner/test", post(review))
+        .route("/api/v1/memory/refiner/summarize", post(review))
 }
 
 pub fn memory_v2_router() -> Router<Arc<HubState>> {
@@ -669,9 +724,32 @@ mod tests {
             );
         }
 
+        for (method, path) in [
+            ("PUT", "embedding/config"),
+            ("POST", "embedding/download"),
+            ("POST", "embedding/backfill"),
+            ("DELETE", "embedding/models/id"),
+            ("PUT", "refiner/config"),
+            ("POST", "refiner/test"),
+            ("POST", "refiner/summarize"),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/v1/memory/{path}"))
+                .extension(AuthRole::Peer)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            assert_eq!(
+                oneshot(app.clone(), request).await.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {path}"
+            );
+        }
+
         // Read route reaches the proxy layer and returns 503 (module_required), not 403.
         let res = oneshot(
-            app,
+            app.clone(),
             Request::builder()
                 .method("GET")
                 .uri("/api/v1/sessiongraph/vault")
@@ -682,6 +760,113 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         let _ = Extension(AuthRole::Peer);
+    }
+
+    #[tokio::test]
+    async fn refiner_callbacks_are_bound_to_one_request_and_expire_on_drop() {
+        use super::refiner::Callback;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = sandbox_state(dir.path());
+        let first = Callback::open(&hub, &Method::GET, "/api/v1/memory/refiner/peers", None)
+            .await
+            .unwrap();
+        let second = Callback::open(
+            &hub,
+            &Method::POST,
+            "/api/v1/memory/refiner/summarize",
+            None,
+        )
+        .await
+        .unwrap();
+        let (port, token) = first.header.to_str().unwrap().split_once(' ').unwrap();
+        let (_, other) = second.header.to_str().unwrap().split_once(' ').unwrap();
+        let client = loopback_client().unwrap();
+        let url = format!("http://127.0.0.1:{port}/api/v1");
+        let peers = || client.get(format!("{url}/peers"));
+        assert_eq!(
+            peers().bearer_auth(other).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            peers().bearer_auth(token).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        let response = client
+            .post(format!("{url}/review"))
+            .bearer_auth(token)
+            .json(&json!({"peer_id":"reviewer","prompt":"prompt"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let old_token = token.to_string();
+        drop(first);
+        if let Ok(response) = peers().bearer_auth(old_token).send().await {
+            assert_eq!(response.status(), StatusCode::GONE);
+        }
+        assert!(hub.store.list_rooms().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_refiner_callback_cancels_pending_review_and_blocks_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = sandbox_state(dir.path());
+        let reviewer = serde_json::from_value(json!({
+            "id":"reviewer","display_name":"Reviewer","harness_kind":"dsh"
+        }))
+        .unwrap();
+        hub.store.upsert_peer(&reviewer).unwrap();
+        let (handle, _requests) = crate::ws::rpc_tests::channel("reviewer");
+        hub.ws_bus.register("reviewer".into(), handle).await;
+        let root = dir.path().join("memory");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("refiner.json"),
+            json!({"mode":"flock_agent","features":{"summarize":true},
+                   "flock_agent":{"peer_id":"reviewer","timeout_secs":60}})
+            .to_string(),
+        )
+        .unwrap();
+        let grant = refiner::Callback::open(
+            &hub,
+            &Method::POST,
+            "/api/v1/memory/refiner/summarize",
+            None,
+        )
+        .await
+        .unwrap();
+        let (port, token) = grant.header.to_str().unwrap().split_once(' ').unwrap();
+        let send = || {
+            loopback_client()
+                .unwrap()
+                .post(format!("http://127.0.0.1:{port}/api/v1/review"))
+                .bearer_auth(token)
+                .json(&json!({"peer_id":"reviewer","prompt":"summarize this note"}))
+                .send()
+        };
+        let pending = tokio::spawn(send());
+        let room = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(room) = hub.store.list_rooms().unwrap().pop()
+                    && hub.hub_inbox.has_room_waiter(&room.id)
+                {
+                    break room;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(send().await.unwrap().status(), StatusCode::CONFLICT);
+        drop(grant);
+        let response = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert!(!hub.hub_inbox.has_room_waiter(&room.id));
+        assert_eq!(hub.store.list_rooms().unwrap().len(), 1);
     }
 
     #[cfg(unix)]
@@ -735,6 +920,13 @@ class H(http.server.BaseHTTPRequestHandler):
             }, {"ETag": '"tag-v1"'})
         if self.path.startswith("/api/v1/sessiongraph/context"):
             return self._reply(200, {"context": "hello", "note_ids": [], "tokens": 5, "truncated": False})
+        if self.path in [
+            "/api/v1/memory/embedding/status",
+            "/api/v1/memory/embedding/catalog",
+            "/api/v1/memory/refiner/config",
+            "/api/v1/memory/refiner/peers",
+        ]:
+            return self._reply(200, {"proxied": self.path}, {"ETag": '"tag-memory-get"'})
         self._reply(404, {"status": 404, "error": "not found"})
     def do_POST(self):
         if not self._auth():
@@ -750,6 +942,24 @@ class H(http.server.BaseHTTPRequestHandler):
             return self._reply(200, {"etag": "tag-v3", "dry_run": body.get("dry_run", False)}, {"ETag": '"tag-v3"'})
         if self.path == "/api/v1/sessiongraph/maintenance":
             return self._reply(200, {"ok": True, "status": "ok", "details": "ok", "warnings": [], "action": body["action"]})
+        if self.path in [
+            "/api/v1/memory/embedding/download",
+            "/api/v1/memory/embedding/backfill",
+            "/api/v1/memory/refiner/test",
+            "/api/v1/memory/refiner/summarize",
+        ]:
+            return self._reply(200, {"proxied": self.path})
+        self._reply(404, {"status": 404, "error": "not found"})
+    def do_PUT(self):
+        if not self._auth():
+            return self._reply(401, {"status": 401, "error": "unauthorized"})
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        if self.path in [
+            "/api/v1/memory/embedding/config",
+            "/api/v1/memory/refiner/config",
+        ]:
+            return self._reply(200, {"proxied": self.path}, {"ETag": '"tag-memory-put"'})
         self._reply(404, {"status": 404, "error": "not found"})
     def do_DELETE(self):
         if not self._auth():
@@ -760,6 +970,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 {"deleted": True, "id": "note-1", "etag": "tag-v4"},
                 {"ETag": '"tag-v4"', "x-flock-memory-sync": "pending"},
             )
+        if self.path == "/api/v1/memory/embedding/models/fixture":
+            return self._reply(200, {"proxied": self.path})
         self._reply(404, {"status": 404, "error": "not found"})
     def log_message(self, *a): pass
 
@@ -869,7 +1081,7 @@ srv.shutdown()
 
         // POST maintenance
         let res = oneshot(
-            app,
+            app.clone(),
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/sessiongraph/maintenance")
@@ -879,6 +1091,36 @@ srv.shutdown()
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
+
+        // Memory embedding/refiner proxy routes preserve the sidecar body.
+        for (method, uri, body) in [
+            ("GET", "/api/v1/memory/embedding/status", Body::empty()),
+            ("GET", "/api/v1/memory/embedding/catalog", Body::empty()),
+            ("PUT", "/api/v1/memory/embedding/config", Body::from("{}")),
+            ("POST", "/api/v1/memory/embedding/download", Body::from("{}")),
+            ("DELETE", "/api/v1/memory/embedding/models/fixture", Body::empty()),
+            ("POST", "/api/v1/memory/embedding/backfill", Body::from("{}")),
+            ("GET", "/api/v1/memory/refiner/config", Body::empty()),
+            ("GET", "/api/v1/memory/refiner/peers", Body::empty()),
+            ("PUT", "/api/v1/memory/refiner/config", Body::from("{}")),
+            ("POST", "/api/v1/memory/refiner/test", Body::from("{}")),
+            ("POST", "/api/v1/memory/refiner/summarize", Body::from("{}")),
+        ] {
+            let res = oneshot(
+                app.clone(),
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK, "{method} {uri}");
+            let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["proxied"], uri);
+        }
 
         state.modules.shutdown_all(&state).await;
     }

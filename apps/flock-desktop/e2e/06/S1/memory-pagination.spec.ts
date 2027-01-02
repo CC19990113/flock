@@ -2,6 +2,8 @@ import { expect, test } from "../../shared/desktop";
 import { button, feed, openMemory, rows, sg, submit, type OffsetPage } from "../../shared/pr7Scenario";
 import type { SearchMode } from "../../../src/components/memory/memoryUtils";
 
+const titlesFor = (page: import("@playwright/test").Page, mode: SearchMode) =>
+  rows(page, mode).locator(mode === "touched" ? "span[title]" : ".gm-card-title");
 const first = { ids: ["shared", "second"], truncated: true };
 const overlap = { ids: ["second", "third"], truncated: false };
 const last = { ids: ["fourth"], truncated: false };
@@ -12,7 +14,7 @@ for (const mode of ["recall", "search", "touched"] as const) {
   test(mode + " merges an overlapping offset page once in server order", async ({ desktop, page }) => {
     const scenario = await openMemory(desktop, { offsetPlan: { [mode]: { 0: first, 2: overlap } } }, 900);
     await submit(page, "build", mode);
-    const titles = rows(page, mode).locator(".gm-card-title");
+    const titles = titlesFor(page, mode);
     await expect(titles).toHaveText(names(mode, first.ids));
     const more = button(feed(page), sg.loadMoreResultsBtn);
     await more.click();
@@ -39,7 +41,7 @@ for (const mode of ["recall", "search", "touched"] as const) {
     await page.clock.setFixedTime(now + 5000);
     await more.click();
     await expect.poll(() => scenario.requests(mode).map(q => q.offset)).toEqual([0, 2, 4]);
-    await expect(rows(page, mode).locator(".gm-card-title")).toHaveText(names(mode, [...first.ids, "third", "fourth"]));
+    await expect(titlesFor(page, mode)).toHaveText(names(mode, [...first.ids, "third", "fourth"]));
     expect(scenario.requests(mode).map(q => q.since)).toEqual(Array(3).fill(now - 86_400_000));
     await expect(more).toHaveCount(0);
   });
@@ -52,11 +54,11 @@ test("a failed offset read retains its rows and succeeds on the same cursor", as
   await expect(more).toBeEnabled();
   scenario.failOnce = { search: 503 };
   await more.click();
-  await expect(page.locator(".gm-notice-bar.error")).toContainText("search unavailable");
+  await expect(feed(page).getByRole("alert")).toContainText("search unavailable");
   await expect(rows(page, "search")).toHaveCount(2);
   await more.click();
   await expect(rows(page, "search")).toHaveCount(3);
-  await expect(page.locator(".gm-notice-bar.error")).toHaveCount(0);
+  await expect(feed(page).getByRole("alert")).toHaveCount(0);
   expect(scenario.requests("search").map(q => q.offset)).toEqual([0, 2, 2]);
   expect(scenario.requests("search")[1]).toEqual(scenario.requests("search")[2]);
 });
@@ -74,7 +76,7 @@ for (const [reason, blocked] of Object.entries(pauses)) {
     await submit(page);
     const more = button(feed(page), sg.loadMoreResultsBtn);
     await more.click();
-    const paused = feed(page).locator('.gm-feed-footer[role="status"]');
+    const paused = feed(page).getByRole("status").filter({ has: button(page, "Retry page") });
     await expect(paused).toBeVisible();
     await expect(paused.locator("span").first()).not.toBeEmpty();
     await expect(more).toHaveCount(0);
@@ -83,7 +85,7 @@ for (const [reason, blocked] of Object.entries(pauses)) {
     expect(before.slice(0, 2)).toEqual(names("recall", first.ids));
     scenario.failOnce = { recall: 503 };
     await retry.click();
-    await expect(page.locator(".gm-notice-bar.error")).toContainText("recall unavailable");
+    await expect(feed(page).getByRole("alert")).toContainText("recall unavailable");
     await expect(rows(page).locator(".gm-card-title")).toHaveText(before);
     await expect(retry).toBeEnabled();
     pages[2] = { ...overlap, truncated: true, nextOffset: 4 };

@@ -12,6 +12,10 @@ npm install -g @flock-hub/memory
 npx @flock-hub/memory --help
 ```
 
+The installer downloads one executable for Windows x64, macOS arm64 or x64, or Linux arm64 or x64 with glibc. It checks the file against the release SHA-256 manifest. The executable includes ONNX Runtime for local embeddings. Model files are separate.
+
+On Windows, the executable also loads the system DirectML and DXCore libraries and the x64 Microsoft Visual C++ runtime. If startup fails with a missing `MSVCP140` or `VCRUNTIME140` DLL, install the x64 Microsoft Visual C++ Redistributable.
+
 ## Quick Start
 
 ```bash

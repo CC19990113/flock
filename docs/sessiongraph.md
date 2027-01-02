@@ -1,6 +1,6 @@
 # SessionGraph 与 Flock Memory v2
 
-[English](#english) · [联邦协议](federation-protocol.md) · [运维手册](operations-runbook.md) · [本机语义检索和迁移](memory-reliability.md) · [评测报告](memory-evaluation.md)
+[English](#english) · [联邦协议](federation-protocol.md) · [运维手册](operations-runbook.md) · [记忆模型与检索](memory-models.md) · [恢复与迁移](memory-reliability.md) · [评测报告](memory-evaluation.md)
 
 SessionGraph 从多个接入端检索会话，先展示摘要，再按需展开原文。Flock Memory v2 把长期笔记保存在 Markdown Vault，使用 schema 7 的 SQLite 索引检索历史。
 
@@ -236,7 +236,7 @@ Markdown 先提交，SQLite 同步失败不会撤销已发布的修改。检查 
 
 - **读取**　`MemoryHeader` 只有 `metadata, path, age_days, is_stale, staleness_notice`。单篇版本取完整笔记的 `etag`。新笔记的 `staleness_days` 默认 30，年龄严格超过阈值才标记 `stale`。
 - **并发**　读取快照后在写请求的 `If-Match` 中回传 HTTP ETag。该条件可省略，建议始终带上。支持多个候选值。修改或删除已有笔记也可用单篇版本，`*` 仅匹配存在的目标。新建使用快照版本，应用整理计划使用预演版本。遇到 409 或 412，重读并合并后再提交。
-- **路径与删除**　拒绝路径穿越、越界链接、绝对路径和 Windows 设备名。删除只移除选中的本机笔记并更新 Markdown 索引及对应的 SQLite 记录，不级联删除其他笔记、来源或远端副本。底层返回 `propagates_remote=false`。
+- **路径与删除**　工作区可传完整的项目绝对路径，Vault 会将其转换为项目分区名。笔记文件名和目录名仍拒绝绝对路径、路径穿越、越界链接和 Windows 设备名。删除只移除选中的本机笔记并更新 Markdown 索引及对应的 SQLite 记录，不级联删除其他笔记、来源或远端副本。底层返回 `propagates_remote=false`。
 - **写入门禁**　`scan_for_secrets` 配合默认 `SecretPolicy::Reject` 拒绝疑似敏感内容。共享笔记还有额外的内容检查。
 
 ### 根索引和 Auto-Dream
@@ -252,6 +252,8 @@ Markdown 先提交，SQLite 同步失败不会撤销已发布的修改。检查 
 ### 从本机历史学习
 
 在桌面端打开 **Markdown 记忆库 → 从历史会话学习**。选择 SessionGraph 索引中的完整工作区路径，再填写接收笔记的 Vault 分区名。两者需要分别指定，避免同名目录自动合并。发布后，使用这个分区名请求启动上下文。
+
+开启[记忆精炼](memory-models.md#精炼建议)的 `learn` 后，HTTP 预览还可将候选文本发给选定的模型或同伴。返回的 `refiner` 只包含建议，审批仍以本机候选和预览版本为准。
 
 预览按需在本机运行。它从完全匹配该路径的最近 100 个符合条件的会话中，每个取最后 256 条索引记录，最多检查 500 条未截断的短用户消息。排除房间、带父会话标识的记录和标记为子代理、插件或合成的会话。只识别明确的中英文表达，例如「我偏好简洁的中文回复」「项目决定采用 SQLite」「以后统一用 pnpm」。会漏掉改写和隐含语义，请逐条核对。相同建议在同一会话只计一次，优先显示支持会话多的建议。候选只在内存中生成，不写草稿或检索表。
 
@@ -311,6 +313,8 @@ flock sessiongraph context --workspace repo --budget-tokens 256 --adaptive
 | `GET /api/v1/sessiongraph/context` | 按工作区生成启动上下文 | `context --workspace <name>` |
 | `POST /api/v1/sessiongraph/maintenance` | 快检、回收空间或按时间裁剪 | `maintenance quick-check`、`maintenance vacuum`、`maintenance prune` |
 
+向量模型、索引回填与精炼预览使用单独的 [`/api/v1/memory` 接口](memory-models.md#rest-api)。检索仍走 `vault-search`，响应的 `retrieval` 和每条笔记的 `score_breakdown` 可用于检查本次查询是否使用了向量。
+
 ### HTTP 请求与返回值
 
 下表省略 `/api/v1/sessiongraph` 前缀。成功返回 200。GET 用查询参数，POST 用 JSON。字段大小写以实际序列化为准。
@@ -324,6 +328,7 @@ ConsolidateReport { etag, snapshot_etag?, memory_md, would_remove, dry_run, scan
 
 | 请求 | 参数和结果 |
 | --- | --- |
+| `GET /vault-search` | 必填 `query`，可传 `workspace, agent, limit, history`。启用 `history=true` 时需提供不含末尾分隔符的完整工作区绝对路径。返回 `{kind, retrieval, total, notes, truncated, history?}`。历史证据仅按工作区筛选。 |
 | `GET /vault` | `id, scope, type, workspace, agent, query, stale_only, staleness_days, offset, limit` 均可选。`limit` 默认及最大 200。返回快照，`total` 为分页前匹配数，`stale` 表示匹配项中有过期笔记。筛选不缩小根索引或快照 ETag 的范围。 |
 | `POST /vault` | 必填 `scope, type, content`，别名 `kind, body`。可传 `id, title, workspace, agent, tags, draft, staleness_days`。命名作用域仅传对应名称。无 `id` 时自动生成。返回 `MemoryVaultSaveResponse`。 |
 | `DELETE /vault/{id}` | 同名时传 `scope` 及对应的 `workspace` 或 `agent`。返回 `{deleted, id, etag}`。上述三个端点的 HTTP ETag 和顶层 `etag` 都表示响应时的快照。 |
@@ -361,7 +366,7 @@ Vault 的 `MemoryError` 返回 `{status, error}`。400 表示参数、路径、�
 
 ## English
 
-[Federation protocol](federation-protocol.md#english) · [Operations runbook](operations-runbook.md#english)
+[Federation protocol](federation-protocol.md#english) · [Operations runbook](operations-runbook.md#english) · [Memory models and search](memory-models.md#english)
 
 SessionGraph retrieves past decisions across harnesses. Start with a compact card and open the session or event for detail. Flock Memory v2 stores durable notes in a Markdown Vault and uses a schema 7 SQLite index for history.
 
@@ -597,7 +602,7 @@ Notes live under `global/<type>/<id>.md`, `workspaces/<workspace>/<type>/<id>.md
 
 - **Review**　`MemoryHeader` contains only `metadata, path, age_days, is_stale, staleness_notice`. Read the full note for its `etag`. For new notes, `staleness_days` defaults to 30. Age must exceed the threshold to set `stale`.
 - **Concurrency**　Send the HTTP snapshot ETag in the optional `If-Match` header on each write. Multiple candidates are accepted. For updates and deletes, the existing note ETag also works. `*` matches an existing target only. Use a snapshot for creation and the preview ETag for consolidation. On 409 or 412, reload and reconcile before retrying.
-- **Paths and deletion**　Traversal, escaping links, absolute paths and Windows device names are rejected. Deleting a local note updates the Markdown indexes and corresponding SQLite row and leaves other notes, source files and remote copies alone. The engine returns `propagates_remote=false`.
+- **Paths and deletion**　The Vault converts an absolute workspace path to a project partition. Note filenames and directory names still reject traversal, escaping links, absolute paths and Windows device names. Deleting a local note updates the Markdown indexes and corresponding SQLite row and leaves other notes, source files and remote copies alone. The engine returns `propagates_remote=false`.
 - **Write gate**　`scan_for_secrets` and the default `SecretPolicy::Reject` reject suspected sensitive content. Shared notes have an additional content check.
 
 #### Root index and Auto-Dream
@@ -613,6 +618,8 @@ Standalone save, delete, migration, recovery, `consolidate` and `conflicts` use 
 #### Learn from local history
 
 Open **Markdown Memory Vault → Learn from history**. Choose the exact local SessionGraph workspace path and a separate Vault workspace name. The standalone command `flock-memory learn --source-workspace /dev/repo --workspace repo` previews suggestions as JSON. After review, append `--approve <id> --if-match <etag>` or `--dismiss <id> --if-match <etag>`. Use the latest response version for each decision. A 412 requires a fresh preview.
+
+With `learn` enabled in the [Memory Refiner](memory-models.md#refiner-previews), HTTP previews can also send candidate text to the selected model or peer. The optional `refiner` field contains suggestions only. Approval still uses the local candidates and preview version.
 
 Learning excludes Grok `subagents` logs. Antigravity `USER_INPUT` accepts `USER_EXPLICIT` and legacy records without `source`. Unresolved truncations are marked `clipped`. Older Antigravity sessions are excluded until the next ordinary index reparses them.
 
@@ -657,6 +664,8 @@ Desktop shows ten archived revisions per page and clears pending confirmations w
 | `GET /api/v1/sessiongraph/context` | Build workspace startup context | `context --workspace <name>` |
 | `POST /api/v1/sessiongraph/maintenance` | Check, reclaim space or prune by age | `maintenance quick-check`, `maintenance vacuum`, `maintenance prune` |
 
+Use the [`/api/v1/memory` routes](memory-models.md#rest-api) for model configuration, indexing jobs and Refiner previews. Search still uses `vault-search`. Inspect `retrieval` and each note’s `score_breakdown` to see how vectors contributed.
+
 #### HTTP requests and responses
 
 Paths below omit `/api/v1/sessiongraph`. Success returns 200. GET uses query parameters and POST uses JSON. Field names below preserve wire casing.
@@ -670,6 +679,7 @@ ConsolidateReport { etag, snapshot_etag?, memory_md, would_remove, dry_run, scan
 
 | Request | Parameters and result |
 | --- | --- |
+| `GET /vault-search` | Requires `query`. Optional `workspace, agent, limit, history`. For `history=true`, supply an absolute workspace path without a trailing separator. Returns `{kind, retrieval, total, notes, truncated, history?}`. History is scoped by workspace only. |
 | `GET /vault` | Optional `id, scope, type, workspace, agent, query, stale_only, staleness_days, offset, limit`. The default and maximum `limit` are 200. Returns a snapshot with pre-pagination `total` and `stale` if any match is stale. Filters leave the root index and snapshot ETag global. |
 | `POST /vault` | Requires `scope, type, content`. Aliases include `kind, body`. Optional `id, title, workspace, agent, tags, draft, staleness_days`. Supply the matching name only for a named scope. Omitting `id` generates one. Returns `MemoryVaultSaveResponse`. |
 | `DELETE /vault/{id}` | Disambiguate with `scope` and the corresponding `workspace` or `agent`. Returns `{deleted, id, etag}`. These three endpoints return the resulting snapshot version in both the HTTP ETag and top-level `etag`. |

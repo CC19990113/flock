@@ -68,6 +68,7 @@ flowchart LR
 - 纯 Rust 只读增量索引 9 个接入端的原生会话记录与纯指针 `flock_rooms`（不重复复制消息正文，完整房间消息保存在 `flock.db` FTS5）。
 - 内置中文二元组分词 + BM25 排序，支持按需提取原始工作记录（`/work-record`），帮助 Agent 在派活前先对齐历史上下文。
 - [SessionGraph 与 Flock Memory v2](./docs/sessiongraph.md) 介绍 L1–L4 检索、Markdown Vault 编辑、Auto-Dream 预演和 `flock_memory`。执行 [v4→v7 迁移](./docs/sessiongraph.md#从-v4-到-v7)前，先检查 [`scan_with_health` 与 Hub 扫描限制](./docs/sessiongraph.md#扫描健康状态)。
+- [记忆模型与检索](./docs/memory-models.md)介绍如何试用离线检索、安装 ONNX 模型、选择要建立向量索引的历史工作区，以及预览精炼建议。
 - 跨机权限与排序见[联邦协议](./docs/federation-protocol.md)。macOS 和 Windows 更新、`flock doctor` 的六项会话记忆检查与索引维护见[运维手册](./docs/operations-runbook.md)。
 
 ### 5. 统一 MCP 网关与 Skills 资产中心

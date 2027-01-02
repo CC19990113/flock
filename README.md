@@ -68,6 +68,7 @@ flowchart LR
 - Pure-Rust read-only incremental indexing across all 9 harnesses plus pointer-only `flock_rooms` (never duplicating message bodies; full room transcripts live in `flock.db` FTS5).
 - Built-in Chinese bigram tokenization + BM25 ranking and on-demand raw `/work-record` extraction let agents align on past decisions before delegating tasks.
 - [SessionGraph & Flock Memory v2](./docs/sessiongraph.md#english) covers L1–L4 retrieval, Markdown Vault edits, Auto-Dream previews and `flock_memory`. Before [v4→v7 migration](./docs/sessiongraph.md#from-v4-to-v7), review [`scan_with_health` and the Hub scanner limitation](./docs/sessiongraph.md#scan-health).
+- [Memory models and search](./docs/memory-models.md#english) shows how to try offline search, install an ONNX model, opt into history indexing and preview Refiner suggestions.
 - See the [federation protocol](./docs/federation-protocol.md#english) for permissions and ranking, and the [operations runbook](./docs/operations-runbook.md#english) for macOS and Windows updates, the six Session Memory checks in `flock doctor` and index maintenance.
 
 ### 5. Unified MCP Gateway & Skills Hub

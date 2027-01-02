@@ -213,6 +213,7 @@ jobs:
             cargo build --release --locked --target "$target" -p flock-worktree-cli -p flock-memory-module
             stage_module "$PWD" "$PWD/target" "$target" "$SIGN_MODE" flock-worktree worktree
             stage_module "$PWD" "$PWD/target" "$target" "$SIGN_MODE" flock-memory memory
+            python3 scripts/tests/memory-release.py "dist/flock-memory-$target"
           done
 
       - name: Sign, notarize and verify macOS payloads
@@ -350,6 +351,9 @@ jobs:
           FLOCK_WEB_DIST_DIR: ${{ github.workspace }}/apps/flock-desktop/dist
         run: cargo build --release --locked -p flock-cli -p flock-iroh-gateway -p flock-worktree-cli -p flock-memory-module
 
+      - name: Verify the standalone Windows Memory executable
+        run: python scripts/tests/memory-release.py target/release/flock-memory.exe
+
       - name: Stage Windows bundled resources
         shell: pwsh
         run: |
@@ -484,6 +488,7 @@ jobs:
           for binary in flock-worktree flock-memory flock-iroh-gateway; do
             install -m 755 "target/${{ matrix.target }}/release/$binary" "dist/release-linux/$binary-${{ matrix.target }}"
           done
+          python3 scripts/tests/memory-release.py "dist/release-linux/flock-memory-${{ matrix.target }}"
           ls -lh dist/release-linux/
 
       - name: Upload Linux CLI and module artifacts

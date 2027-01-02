@@ -58,7 +58,7 @@ test("parseSha256ForAsset parses standard and binary-mode checksum lines", () =>
 
 test("downloadBinary verifies SHA-256 for raw binary asset and rejects tampering", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flock-memory-raw-test-"));
-  const fakeBytes = Buffer.from("#!/bin/sh\necho flock-memory-mock-$1\nexit 0\n");
+  const fakeBytes = Buffer.from('console.log("flock-memory-mock-" + process.argv[2]); process.exitCode = 7;\n');
   const rawName = rawBinaryNameFor("darwin", "arm64");
   const realHash = crypto.createHash("sha256").update(fakeBytes).digest("hex");
 
@@ -82,7 +82,7 @@ test("downloadBinary verifies SHA-256 for raw binary asset and rejects tampering
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const destBin = path.join(tmpDir, "out", "flock-memory");
+  const destBin = path.join(tmpDir, "out", "flock-memory.cjs");
 
   try {
     const installed = await downloadBinary({
@@ -95,12 +95,13 @@ test("downloadBinary verifies SHA-256 for raw binary asset and rejects tampering
     assert.equal(installed, destBin);
     assert.ok(fs.existsSync(destBin));
 
-    // Verify bin/flock-memory.js forwards stdout and exit code via FLOCK_MEMORY_BINARY_PATH.
-    const runRes = spawnSync(process.execPath, [BIN_SHIM, "ok"], {
-      env: { ...process.env, FLOCK_MEMORY_BINARY_PATH: destBin },
+    // Use the host Node executable to run the downloaded fixture on Windows and Unix.
+    if (process.platform !== "win32") fs.accessSync(installed, fs.constants.X_OK);
+    const runRes = spawnSync(process.execPath, [BIN_SHIM, installed, "ok"], {
+      env: { ...process.env, FLOCK_MEMORY_BINARY_PATH: process.execPath },
       encoding: "utf8",
     });
-    assert.equal(runRes.status, 0);
+    assert.equal(runRes.status, 7, runRes.stderr);
     assert.equal(runRes.stdout.trim(), "flock-memory-mock-ok");
 
     serveTampered = true;

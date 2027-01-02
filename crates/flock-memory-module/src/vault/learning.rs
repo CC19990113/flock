@@ -774,6 +774,7 @@ impl VaultStore {
             )
         })?;
         let expected = IfMatch::parse(expected)?;
+        let mut vector_delete_keys = Vec::new();
         let mut report = self.with_image(true, |image| {
             let ignored = Dismissals::read(&self.root, &req)?;
             let mut report = self.learning_plan(&req, &image, &ignored)?;
@@ -810,6 +811,7 @@ impl VaultStore {
                         MemoryError::conflict("replacement must be in the reviewed topic")
                     })?;
                 let key = prior.note.key();
+                vector_delete_keys.push(key.clone());
                 next.remove(&key);
                 revisions.push(conflicts::Revision::Archive(&image.notes[&key]));
             }
@@ -825,6 +827,7 @@ impl VaultStore {
             report.replaced = targets.to_vec();
             Ok(report)
         })?;
+        self.delete_note_vectors(vector_delete_keys);
         if report.published.is_some() {
             self.sync_after_publish(&mut report.warnings);
         }
@@ -838,8 +841,20 @@ pub(super) async fn handler(
     payload: Payload<LearningRequest>,
 ) -> Result<Response> {
     let Json(req) = payload.map_err(invalid_json)?;
+    let preview = matches!(req.action, Action::Preview);
     let tag = condition(&headers)?;
+    let store_state = Arc::clone(&state);
     let report =
-        blocking(move || VaultStore::from_state(&state).learn(req, tag.as_deref())).await?;
-    Ok(tagged(&report.etag, &report))
+        blocking(move || VaultStore::from_state(&store_state).learn(req, tag.as_deref())).await?;
+    if !preview || report.candidates.is_empty() {
+        return Ok(tagged(&report.etag, &report));
+    }
+    let text = report
+        .candidates
+        .iter()
+        .map(|candidate| candidate.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let input = refiner::LearnRefineInput { text };
+    Ok(refinement::preview(&state, &report.etag, &report, input).await)
 }

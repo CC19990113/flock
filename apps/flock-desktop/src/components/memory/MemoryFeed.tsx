@@ -32,6 +32,7 @@ import type {
 } from "../../types";
 import { feedKey, validFile, type FeedPage } from "../../features/sessiongraph/query/model/feed";
 import { MemoryWarnings } from "./MemoryDashboard";
+import { hasRenderableScoreBreakdown, RetrievalBadge, ScoreBreakdownPill } from "./MemoryRetrievalBadges";
 import { HighlightedSnippet } from "./MarkdownLite";
 import {
   buildCardDigestMarkdown,
@@ -143,6 +144,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
   entryKindLabel,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const locale = resolvedLocale === "zh-CN" ? "zh" : "en";
   const isTouchedMode = searchMode === "touched";
   const isQueryMode = activeQuery.length > 0 || isTouchedMode;
 
@@ -324,7 +326,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
 
           {/* Source Quick Filter Strip */}
           {sourceStats.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label={t.sessiongraph.sourceLabel}>
               <button
                 type="button"
                 className={cn(
@@ -633,22 +635,24 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   chars: feed?.totalChars ?? 0,
                 })}
               </span>
-              <UiTooltip content={vectorUsed === true ? t.sessiongraph.modeRecallHint : degradedReason || vectorStatus || "BM25"}>
-                <Badge
-                  variant={vectorUsed === true ? "default" : "secondary"}
-                  className={cn(
-                    "font-mono text-[10px]",
-                    vectorUsed === true && "bg-indigo-500/14 text-indigo-700 dark:bg-indigo-400/20 dark:text-indigo-200"
-                  )}
-                >
-                  {vectorUsed === true
-                    ? (resolvedLocale === "zh-CN" ? "混合检索 · 512d RRF" : "Hybrid · 512d RRF")
-                    : degradedReason || vectorStatus
-                      ? `BM25 · ${degradedReason || vectorStatus}`
-                      : "BM25"}
-                  {vectorUsed === true && typeof vectorCount === "number" ? ` (${vectorCount})` : ""}
-                </Badge>
-              </UiTooltip>
+              {feed?.retrieval ? <RetrievalBadge retrieval={feed.retrieval} /> : (
+                <UiTooltip content={vectorUsed === true ? t.sessiongraph.modeRecallHint : degradedReason || vectorStatus || "BM25"}>
+                  <Badge
+                    variant={vectorUsed === true ? "default" : "secondary"}
+                    className={cn(
+                      "font-mono text-[10px]",
+                      vectorUsed === true && "bg-indigo-500/14 text-indigo-700 dark:bg-indigo-400/20 dark:text-indigo-200"
+                    )}
+                  >
+                    {vectorUsed === true
+                      ? (resolvedLocale === "zh-CN" ? "混合检索 · 512d RRF" : "Hybrid · 512d RRF")
+                      : degradedReason || vectorStatus
+                        ? `BM25 · ${degradedReason || vectorStatus}`
+                        : "BM25"}
+                    {vectorUsed === true && typeof vectorCount === "number" ? ` (${vectorCount})` : ""}
+                  </Badge>
+                </UiTooltip>
+              )}
             </div>
             {truncated && <Badge variant="secondary">{t.sessiongraph.truncatedNote}</Badge>}
           </div>
@@ -678,6 +682,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                   typeof card.matchSignals?.termCoverage === "number" && Number.isFinite(card.matchSignals.termCoverage)
                     ? Math.round(card.matchSignals.termCoverage * 100)
                     : null;
+                const hasScoreBreakdown = hasRenderableScoreBreakdown(card.score_breakdown);
 
                 return (
                   <article
@@ -720,6 +725,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                       </div>
                     </div>
 
+                    <ScoreBreakdownPill score={card.score_breakdown} locale={locale} />
                     <div className="flex flex-col gap-1.5 text-xs leading-relaxed">
                       {segments.length > 0 ? (
                         segments.map((seg, i) =>
@@ -787,14 +793,14 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                         <span className="rounded-md bg-secondary/80 px-1.5 py-0.5 font-mono text-muted-foreground">
                           {`seq ${card.startSeq}..${card.endSeq}`}
                         </span>
-                        {exactAnd && (
+                        {!hasScoreBreakdown && exactAnd && (
                           <UiTooltip content={t.sessiongraph.signalExactAndTooltip}>
                             <span className="rounded-md bg-emerald-500/14 px-1.5 py-0.5 font-medium text-emerald-800 dark:bg-emerald-400/18 dark:text-emerald-200">
                               {t.sessiongraph.signalExactAnd}
                             </span>
                           </UiTooltip>
                         )}
-                        {termCoverage !== null && termCoverage > 0 && !exactAnd && (
+                        {!hasScoreBreakdown && termCoverage !== null && termCoverage > 0 && !exactAnd && (
                           <UiTooltip
                             content={fmt(t.sessiongraph.signalCoverageTooltip, {
                               pct: termCoverage,
@@ -805,7 +811,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                             </span>
                           </UiTooltip>
                         )}
-                        {bm25Rank != null && (
+                        {!hasScoreBreakdown && bm25Rank != null && (
                           <UiTooltip
                             content={fmt(t.sessiongraph.signalBm25Tooltip, {
                               rank: bm25Rank,
@@ -816,7 +822,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                             </span>
                           </UiTooltip>
                         )}
-                        {vecScore != null && (
+                        {!hasScoreBreakdown && vecScore != null && (
                           <UiTooltip
                             content={fmt(t.sessiongraph.signalVecTooltip, {
                               score: vecScore.toFixed(2),
@@ -886,6 +892,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                 total: totalHits,
               })}
             </span>
+            <RetrievalBadge retrieval={feed?.retrieval} />
             {truncated && <Badge variant="secondary">{t.sessiongraph.truncatedNote}</Badge>}
           </div>
 
@@ -939,6 +946,7 @@ export const MemoryFeed: React.FC<MemoryFeedProps> = ({
                     <div className="text-xs leading-relaxed text-foreground/90 break-words [&_mark.sg-highlight]:rounded-xs [&_mark.sg-highlight]:bg-indigo-500/20 [&_mark.sg-highlight]:px-0.5 [&_mark.sg-highlight]:font-medium [&_mark.sg-highlight]:text-indigo-900 dark:[&_mark.sg-highlight]:bg-indigo-400/28 dark:[&_mark.sg-highlight]:text-indigo-100">
                       <HighlightedSnippet text={hit.snippet} />
                     </div>
+                    <ScoreBreakdownPill score={hit.score_breakdown} locale={locale} />
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px]">

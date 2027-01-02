@@ -1,8 +1,8 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Desktop } from "../../shared/desktop";
-import { visit } from "../../shared/navigation";
+
 import {
-  button, graphPath, kinds, MemoryScenario, policyMarker, scopes,
+  button, graphPath, kinds, MemoryScenario, policyMarker, scopes, visitMemorySettings,
   type ConsolidateRequest, type MaintenanceRequest, type MemoryVaultKind, type MemoryVaultSaveResponse,
   type MemoryVaultScope, type MemoryVaultSnapshot, type VaultDraft, type VaultOptions,
 } from "../../shared/pr7Scenario";
@@ -251,13 +251,10 @@ async function openVault(desktop: Desktop, options: VaultOptions) {
   const scenario = new MemoryScenario(desktop, "normal", { vault: options });
   await scenario.vault.install();
   await desktop.open();
-  await visit(page, "sessiongraph");
-  const main = page.getByRole("main");
-  // The panel can be embedded in the dashboard or reached by a workbench control.
-  const panel = main.getByRole("region", { name: "Markdown Memory Vault" });
-  const entry = main.getByRole("tab", { name: /vault/i }).or(main.getByRole("button", { name: /vault/i }));
-  await expect(panel.or(entry).first()).toBeVisible();
-  if (!await panel.isVisible()) await entry.click();
+  await visitMemorySettings(page);
+  const settings = page.getByRole("dialog", { name: "Settings Center" });
+  await button(settings, "Memory vault").click();
+  const panel = settings.getByRole("region", { name: "Markdown Memory Vault" });
   await expect(panel).toBeVisible();
   await expect.poll(() => scenario.exchanges.filter(x => x.operation === "vault" && x.response).length).toBeGreaterThan(0);
   return { scenario, panel };
@@ -267,10 +264,10 @@ async function openVault(desktop: Desktop, options: VaultOptions) {
 test("Vault UI filters notes, edits with If-Match and deletes only after confirmation", async ({ desktop }) => {
   const note = draft("shared", "project", "Desktop handoff checklist");
   const { panel, scenario } = await openVault(desktop, { seed: [draft(), note] });
-  await expect(panel.locator("button.gm-card .gm-card-title")).toHaveCount(2);
+  await expect(panel.locator("button[aria-pressed][id] > span:first-child")).toHaveCount(2);
   await panel.getByRole("tablist", { name: "Scope" }).getByRole("tab", { name: "Shared" }).click();
   await panel.getByRole("tablist", { name: "Kind" }).getByRole("tab", { name: "Project" }).click();
-  await expect(panel.locator("button.gm-card .gm-card-title")).toHaveText([note.title]);
+  await expect(panel.locator("button[aria-pressed][id] > span:first-child")).toHaveText([note.title]);
   const read = scenario.exchanges.filter(x => x.operation === "vault").at(-1)!;
   expect(Object.fromEntries(new URL(read.url).searchParams)).toMatchObject({ scope: "shared", kind: "project" });
   const [stored] = (read.response!.json as MemoryVaultSnapshot).notes;
@@ -300,10 +297,10 @@ test("Vault UI keeps a rejected draft and saves its correction", async ({ deskto
   await button(panel, "Save").click();
   await expect(panel.getByRole("alert")).toContainText("Write rejected");
   await expect(body).toHaveValue(policyMarker);
-  await expect(panel.locator("button.gm-card")).toHaveCount(0);
+  await expect(panel.locator("button[aria-pressed][id]")).toHaveCount(0);
   await body.fill("Use the checklist");
   await button(panel, "Save").click();
-  await expect(panel.locator("button.gm-card .gm-card-title")).toHaveText(["New checklist"]);
+  await expect(panel.locator("button[aria-pressed][id] > span:first-child")).toHaveText(["New checklist"]);
   expect(scenario.exchanges.filter(x => x.operation === "save").map(x => x.response?.status)).toEqual([422, 200]);
 });
 
@@ -318,7 +315,7 @@ for (const failure of ["missing", "offline"] as const) {
     expect(scenario.exchanges.find(x => x.operation === "vault")?.response?.status).toBe(failure === "missing" ? 404 : 0);
     scenario.vault.options[failure] = false;
     await button(panel, "Retry connection").click();
-    await expect(panel.locator("button.gm-card .gm-card-title")).toHaveText(["Build guide"]);
+    await expect(panel.locator("button[aria-pressed][id] > span:first-child")).toHaveText(["Build guide"]);
     await expect(button(panel, "New note")).toBeEnabled();
     expect(scenario.exchanges.filter(x => ["save", "delete", "maintenance", "consolidate"].includes(x.operation))).toEqual([]);
   });

@@ -1,3 +1,5 @@
+import type { MemoryRetrieval, MemoryScoreBreakdown } from "./components/memory/memoryModelApi";
+
 export type HarnessKind =
   | "antigravity"
   | "dsh_desktop"
@@ -1087,6 +1089,7 @@ export interface SessionGraphQueryRequest {
 }
 
 export interface SessionGraphHit {
+  score_breakdown?: MemoryScoreBreakdown;
   sessionId: string;
   source: string;
   title?: string;
@@ -1133,6 +1136,7 @@ export interface SessionGraphVectorInfo {
 }
 
 export interface SessionGraphSearchResponse extends SessionGraphWarnings, SessionGraphPageInfo {
+  retrieval?: MemoryRetrieval;
   operation: "search";
   hits: SessionGraphHit[];
   total: number;
@@ -1147,6 +1151,7 @@ export interface SessionGraphRecallMatchSignals {
 }
 
 export interface SessionGraphRecallCard {
+  score_breakdown?: MemoryScoreBreakdown;
   source: string;
   sessionId: string;
   workspace: string;
@@ -1176,6 +1181,7 @@ export interface SessionGraphRemoteError {
 }
 
 export interface SessionGraphRecallResponse extends SessionGraphWarnings, SessionGraphPageInfo, SessionGraphVectorInfo {
+  retrieval?: MemoryRetrieval;
   operation: "recall";
   cards: SessionGraphRecallCard[];
   total: number;
@@ -1315,6 +1321,7 @@ export interface SessionGraphTraceResponse {
 }
 
 export interface SessionGraphIndexResponse {
+  retrieval?: MemoryRetrieval;
   indexPath: string;
   added: number;
   updated: number;
@@ -2026,7 +2033,15 @@ export interface WorkspaceRevision {
   content: string;
 }
 
+export interface RefinerAdvice<T> {
+  advisory_only: true;
+  source: "local_model" | "flock_agent" | "deterministic";
+  fallback_reason: string | null;
+  value: T;
+}
+
 export interface WorkspaceReviewReport {
+  refiner?: RefinerAdvice<{ explanation: string; recommendation: string; keep_ids: string[] }>;
   etag: string;
   conflicts: WorkspaceRevision[][];
   archived: WorkspaceRevision[];
@@ -2046,6 +2061,9 @@ export interface RelatedRule extends WorkspaceRevision {
 }
 
 export interface LearningReport {
+  refiner?: RefinerAdvice<{
+    candidates: { type: MemoryVaultKind; content: string; topic?: string; rationale?: string }[];
+  }>;
   etag: string;
   scanned: number;
   truncated: boolean;
@@ -2067,6 +2085,7 @@ export interface LearningReport {
 // Hubs serialize the note kind as either "type" or "kind". Older notes can
 // identify themselves by path or slug and store the Markdown in "body".
 export interface MemoryVaultNote {
+  score_breakdown?: MemoryScoreBreakdown;
   id?: string;
   key?: string;
   slug?: string;
@@ -2114,6 +2133,7 @@ export interface MemoryVaultMemoryMdBudget {
 export type MemoryVaultWarning = string;
 
 export interface MemoryVaultSnapshot extends MemoryVaultMemoryMdBudget {
+  retrieval?: MemoryRetrieval;
   notes: MemoryVaultNote[];
   total: number;
   etag: string;
@@ -2134,6 +2154,7 @@ export interface MemoryVaultSaveResponse extends MemoryVaultMemoryMdBudget {
 export type MemoryVaultUpsertResponse = MemoryVaultNote | MemoryVaultSaveResponse;
 
 export interface MemoryVaultListQuery {
+  id?: string;
   scope?: MemoryVaultScope | "all";
   q?: string;
   type?: MemoryVaultKind;
@@ -2144,6 +2165,35 @@ export interface MemoryVaultListQuery {
   stale_only?: boolean;
   staleness_days?: number;
   limit?: number;
+}
+
+export interface MemoryVaultSearchQuery {
+  query: string;
+  workspace?: string;
+  agent?: string;
+  history?: boolean;
+  limit?: number;
+}
+
+// Search returns references, never the Markdown body or the version required for editing.
+export type MemoryVaultSearchHit = Pick<MemoryVaultNote,
+  "scope" | "workspace" | "agent" | "type" | "title" | "updated_at" | "stale" | "score_breakdown"
+> & { id: string };
+
+export interface MemoryVaultSearchResponse {
+  kind: "vault";
+  notes: MemoryVaultSearchHit[];
+  total?: number;
+  truncated: boolean;
+  retrieval: MemoryRetrieval;
+  history?: {
+    cards: SessionGraphRecallCard[];
+    total?: number;
+    truncated?: boolean;
+    retrieval?: "hybrid" | "default";
+    degraded?: boolean;
+    reason?: string;
+  };
 }
 
 export interface MemoryVaultConsolidateRequest {
@@ -2159,6 +2209,7 @@ export interface MemoryVaultHubConsolidateRequest {
 }
 
 export interface MemoryVaultConsolidateResponse {
+  refiner?: RefinerAdvice<{ groups: { title: string; summary: string; note_ids: string[] }[] }>;
   etag?: string;
   snapshot_etag?: string;
   summary?: string;
