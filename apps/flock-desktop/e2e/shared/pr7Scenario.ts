@@ -140,14 +140,18 @@ const unavailable = (operation: Operation, status: Fault) => ({
   status, json: { error: operation + " unavailable (" + status + ")" },
 });
 
-export async function visitMemorySettings(page: Page) {
+export async function openMemoryPanel(page: Page) {
   await button(page, "Open Settings Center").click();
   await button(page.getByRole("dialog"), "Memory").click();
+}
+
+export async function visitMemorySettings(page: Page) {
+  await openMemoryPanel(page);
   await expect(page.locator(".gm-workbench")).toBeVisible();
   await settle(page);
 }
 
-function mockMemoryShell(desktop: Desktop, peers = [peer]) {
+export function mockMemoryShell(desktop: Desktop, peers = [peer]) {
   for (const endpoint of ["schedules", "approvals"]) {
     desktop.http.set("GET /api/v1/" + endpoint, () => ({ json: [] }));
   }

@@ -34,6 +34,11 @@ function mockProject(desktop: Desktop) {
   }
 }
 
+function projectPanel(page: Page) {
+  // A room channel can keep its own tab panel mounted behind Settings.
+  return page.locator('[data-slot="project-center"]').getByRole("tabpanel");
+}
+
 async function openProjects(page: Page, label: string) {
   await page.keyboard.press("Control+,");
   const settings = page.getByRole("dialog");
@@ -102,7 +107,7 @@ test("adds the first repository explicitly, reuses its worktree and passes the e
   await page.screenshot({ path: info.outputPath("project-add-zh.png") });
   expect(writes).toHaveLength(0);
   await button("创建工作树").click();
-  await expect(page.getByRole("tabpanel")).toContainText(checkout.record.path);
+  await expect(projectPanel(page)).toContainText(checkout.record.path);
   expect(writes).toEqual([{ repo_root: root, name: "review", no_artifacts: true }]);
   await button("全部项目").click();
   await button("添加项目").click();
@@ -147,7 +152,7 @@ test("creates an additional checkout in the selected project and keeps the previ
   await name.fill("review");
   expect(writes).toHaveLength(0);
   await button("创建工作树").click();
-  const trees = page.getByRole("tabpanel").getByRole("article");
+  const trees = projectPanel(page).getByRole("article");
   await expect(trees).toHaveCount(2);
   await expect(trees.first()).toContainText("flock/review");
   await expect(button("刷新")).toBeEnabled();
@@ -297,13 +302,13 @@ test("finds exact items across many projects, remembers the query and opens only
   await expect(search).toBeFocused();
   await search.fill("release-signing");
   await search.press("Enter");
-  await expect(page.getByRole("tabpanel").getByRole("article").first()).toContainText("feature/release-signing");
+  await expect(projectPanel(page).getByRole("article").first()).toContainText("feature/release-signing");
   await button("全部项目").click();
   await search.fill("发布讨论");
   await expect(button("房间 · 发布讨论")).toBeVisible();
   await search.fill("observer");
   await button("Agent · Observer").click();
-  await expect(page.getByRole("tabpanel").getByRole("article").first()).toContainText("observer");
+  await expect(projectPanel(page).getByRole("article").first()).toContainText("observer");
   await button("全部项目").click();
   await search.fill("release");
   await button("更多匹配项 (1)").click();
@@ -339,7 +344,7 @@ test("binds new rooms to the chosen worktree only while its workspace is unchang
   await desktop.open({ preferences: { locale: "zh-CN" } });
   await page.getByRole("button", { name: "打开项目中心" }).click();
   await page.getByRole("group", { name: repoRoot }).getByRole("button", { name: "工作树", exact: true }).click();
-  const panel = page.getByRole("tabpanel");
+  const panel = projectPanel(page);
   await page.screenshot({ path: info.outputPath("project-worktree-zh.png") });
   await panel.getByRole("button", { name: "新建房间" }).click();
   const dialog = page.getByRole("dialog", { name: "新建房间" });
@@ -405,8 +410,9 @@ test("closing the panel during creation cannot submit twice or navigate away fro
   } finally {
     finish();
   }
-  await expect(page.getByRole("button", { name: /\/code\/flock/ })).toBeVisible();
-  await expect(page.getByRole("tabpanel")).toHaveCount(0);
+  const projects = page.locator('[data-slot="project-center"]');
+  await expect(projects.getByRole("button", { name: /\/code\/flock/ })).toBeVisible();
+  await expect(projectPanel(page)).toHaveCount(0);
   expect(desktop.requests.filter(req => req === "POST /api/v1/worktrees")).toHaveLength(1);
 });
 

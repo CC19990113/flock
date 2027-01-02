@@ -1,13 +1,13 @@
 import { test, expect, type Desktop } from "../../shared/desktop";
-import { getMessages } from "../../../src/i18n";
+import { button, mockMemoryShell, openMemoryPanel, sg } from "../../shared/pr7Scenario";
 import { raw, recall, warning, west, windowPage } from "../../../tests/ui/06/S1/cases";
 import type { SessionGraphQueryRequest } from "../../../src/types";
 
-const { app, sessiongraph: sg } = getMessages("en");
 const endpoint = "POST /api/v1/sessiongraph/query";
 
 async function openQuery(desktop: Desktop, read: (request: SessionGraphQueryRequest) => unknown) {
   const { page } = desktop;
+  mockMemoryShell(desktop);
   const defaultRead = desktop.http.get(endpoint)!;
   desktop.http.set(endpoint, async (url, body) => {
     const request: SessionGraphQueryRequest = JSON.parse(body ?? "{}");
@@ -15,8 +15,8 @@ async function openQuery(desktop: Desktop, read: (request: SessionGraphQueryRequ
     return { json: await read(request) };
   });
   await desktop.open({ preferences: { locale: "en" } });
-  await page.getByRole("button", { name: app.tabs.sessiongraph.nav, exact: true }).click();
-  const main = page.getByRole("main");
+  await openMemoryPanel(page);
+  const main = page.locator("[data-query-layout]");
   await main.getByRole("combobox", { name: sg.nodeLabel, exact: true }).click();
   await page.getByRole("option", { name: sg.nodeAll }).click();
   await main.getByPlaceholder(sg.searchPlaceholder).fill("build");
@@ -29,7 +29,7 @@ test.describe("SessionGraph query workspace", () => {
     (process.env.VITE_FLOCK_UI_SESSIONGRAPH ?? "1") === "1", "Requires the grouped shell and query page");
 
   test("keyboard signals, node-bound preview, collapse during read and return focus", async ({ desktop, page }) => {
-    await page.setViewportSize({ width: 900, height: 620 });
+    await page.setViewportSize({ width: 1180, height: 720 });
     const reads: string[] = [];
     let release!: () => void;
     const delayed = new Promise<void>(resolve => { release = resolve; });
@@ -45,6 +45,7 @@ test.describe("SessionGraph query workspace", () => {
       }
       return windowPage;
     });
+    await expect(page.locator('[data-query-layout="drawer"]')).toBeVisible();
     await expect(rows).toHaveCount(2);
     await expect(page.getByText(sg.degradedBadge)).toBeVisible();
     await expect(page.getByText(/South.*timeout/)).toBeVisible();
@@ -54,7 +55,7 @@ test.describe("SessionGraph query workspace", () => {
     await expect(rows.first().getByText(/Vector similarity.*Unavailable/)).toBeVisible();
     const trigger = rows.nth(1).locator("[data-anchor-trigger]");
     await trigger.click();
-    const dialog = page.getByRole("dialog");
+    const dialog = page.getByRole("dialog").filter({ has: page.locator("[data-query-preview]") });
     await expect(dialog.getByText(sg.loadingWindow)).toBeVisible();
     await expect.poll(() => reads).toEqual(["hub-w"]);
     await page.keyboard.press("Escape");
@@ -84,9 +85,9 @@ test.describe("SessionGraph query workspace", () => {
     const inspector = page.locator("[data-query-preview]");
     await inspector.getByRole("button", { name: sg.expandToolBtn }).click();
     await expect(inspector.locator("code")).toContainText("command");
-    await page.getByRole("button", { name: app.tabs.rooms.nav }).first().click();
+    await button(page, "Close settings").click();
     await expect(inspector).toHaveCount(0);
-    await page.getByRole("button", { name: app.tabs.sessiongraph.nav, exact: true }).click();
+    await openMemoryPanel(page);
     await expect(page.getByPlaceholder(sg.searchPlaceholder)).toHaveValue("build");
     await expect(inspector.getByText("running", { exact: true })).toBeVisible();
     await expect(inspector.locator("code")).toHaveCount(0);

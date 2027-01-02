@@ -48,7 +48,7 @@ test("registers a separate checkout and reopens the same project without changin
     button("Create worktree").click(),
   ]);
   expect(response.status()).toBe(200);
-  const panel = page.getByRole("tabpanel");
+  const panel = page.getByRole("tabpanel", { name: "Worktrees", exact: true });
   await expect(panel).toContainText(expected);
   await expect(panel).toContainText("flock/preview");
   const snapshot = (await worktrees()).worktrees;
@@ -114,13 +114,13 @@ test("corrects an invalid repository and a branch conflict without losing the fo
   await symlink(root, alias, process.platform === "win32" ? "junction" : "dir");
   await path.fill(alias);
   expect((await create()).ok()).toBe(true);
-  await expect(page.getByRole("tabpanel")).toContainText("flock/another");
+  await expect(page.getByRole("tabpanel", { name: "Worktrees", exact: true })).toContainText("flock/another");
   await expect(page.getByRole("heading", { name: "Desktop 项目" })).toBeVisible();
   await button("New worktree").click();
   await expect(path).toHaveValue(root);
   await name.fill("further");
   expect((await create()).ok()).toBe(true);
-  const trees = page.getByRole("tabpanel").getByRole("article");
+  const trees = page.getByRole("tabpanel", { name: "Worktrees", exact: true }).getByRole("article");
   await expect(trees).toHaveCount(2);
   await expect(trees.first()).toContainText("flock/further");
   await expect(trees.last()).toContainText("flock/another");
