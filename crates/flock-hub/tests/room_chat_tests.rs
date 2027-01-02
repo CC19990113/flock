@@ -92,6 +92,202 @@ fn assert_room_update(events: &mut Receiver<WsUiEvent>, expected: &Room) {
 }
 
 #[tokio::test]
+async fn autonomous_room_call_cannot_add_an_outside_peer_or_publish_partial_state() {
+    let state = hub();
+    let room = state
+        .store
+        .create_room(Some("Planning"), &["alpha".into()], None, None)
+        .unwrap();
+    let mut events = state.ui_tx.subscribe();
+    let mut req = message(&room.id);
+    req.from_peer = Some("alpha-alias".into());
+    req.room_title = Some("must not change".into());
+    req.targets = vec![
+        existing("human", "ignored"),
+        existing("@beta-alias", "review"),
+    ];
+    let error = validate_and_enqueue(&state, req).await.unwrap_err();
+    assert!(
+        matches!(error, FlockError::PermissionDenied(ref msg) if msg.contains("not a member")),
+        "{error}"
+    );
+    assert!(
+        state
+            .store
+            .list_room_messages(&room.id, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(state.store.list_deliveries(None, 10).unwrap().is_empty());
+    assert_eq!(state.store.get_room(&room.id).unwrap().unwrap(), room);
+    assert!(events.try_recv().is_err());
+
+    state
+        .store
+        .set_room_members(&room.id, &["alpha".into(), "beta".into()])
+        .unwrap();
+    let mut allowed = message(&room.id);
+    allowed.from_peer = Some("alpha-alias".into());
+    allowed.targets = vec![existing("@beta-alias", "review")];
+    let sent = validate_and_enqueue(&state, allowed).await.unwrap();
+    assert_eq!(sent.deliveries.len(), 1);
+    assert_eq!(sent.deliveries[0].target_peer, "beta");
+}
+
+#[tokio::test]
+async fn autonomous_nonmember_cannot_invoke_a_room_member() {
+    let state = hub();
+    let room = state
+        .store
+        .create_room(None, &["beta".into()], None, None)
+        .unwrap();
+    let mut req = message(&room.id);
+    req.from_peer = Some("alpha".into());
+    req.targets = vec![existing("beta", "review")];
+    assert!(matches!(
+        validate_and_enqueue(&state, req).await,
+        Err(FlockError::PermissionDenied(_))
+    ));
+    assert!(state.store.list_deliveries(None, 10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn autonomous_new_room_bootstraps_both_participants_and_preserves_its_result() {
+    let state = hub();
+    let mut req = message("");
+    req.room_id = None;
+    req.from_peer = Some("alpha".into());
+    req.targets = vec![existing("beta", "review")];
+    let sent = validate_and_enqueue(&state, req).await.unwrap();
+    let room = state.store.get_room(&sent.room_id).unwrap().unwrap();
+    assert_eq!(room.members, ["alpha", "beta"]);
+    let (published, _) = state
+        .store
+        .write_room_summary(
+            &room.id,
+            "alpha",
+            Some(flock_store::RoomSummaryDraft {
+                content: "Current result".into(),
+                source_message_id: Some(sent.message_id),
+                completed: vec![],
+                open_issues: vec![],
+                next_steps: vec![],
+                conclusion: None,
+            }),
+            Some(0),
+            None,
+        )
+        .unwrap();
+    let mut reply = message(&room.id);
+    reply.from_peer = Some("beta".into());
+    reply.content = "Reviewed the evidence".into();
+    reply.targets = vec![existing("human", "ignored")];
+    validate_and_enqueue(&state, reply).await.unwrap();
+    assert_eq!(
+        state.store.get_room(&room.id).unwrap().unwrap().summary,
+        published.summary
+    );
+}
+
+#[tokio::test]
+async fn room_summary_http_rejects_missing_peer_and_scopes_source_reads() {
+    let state = HubState::with_tokens(
+        FlockStore::open_in_memory().unwrap(),
+        Some("test-peer".into()),
+        Some("test-admin".into()),
+    );
+    let room = state
+        .store
+        .create_room(None, &["chatgpt".into()], None, None)
+        .unwrap();
+    let other = state
+        .store
+        .create_room(None, &["claude".into()], None, None)
+        .unwrap();
+    state
+        .store
+        .insert_message(&ChatMessage {
+            id: "summary-source".into(),
+            room_id: room.id.clone(),
+            from_peer: "human".into(),
+            from_session: None,
+            content: "Evidence".into(),
+            reply_to: None,
+            hop_count: 0,
+            attachments: vec![],
+            created_at: 1,
+            token_usage: None,
+        })
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = flock_hub::build_router(state.clone());
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/api/v1/rooms/{}", room.id);
+    let denied = client
+        .patch(&url)
+        .bearer_auth("test-peer")
+        .json(&serde_json::json!({"members":["chatgpt","claude"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied = client
+        .put(format!("{url}/summary"))
+        .bearer_auth("test-peer")
+        .json(&serde_json::json!({"content":"forged"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(
+        state
+            .store
+            .get_room(&room.id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .is_none()
+    );
+    let published = client
+        .put(format!("{url}/summary"))
+        .bearer_auth("test-admin")
+        .json(&serde_json::json!({"content":"Conclusion","source_message_id":"summary-source"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(published.status(), StatusCode::OK);
+    let published: Room = published.json().await.unwrap();
+    assert_eq!(published.summary.unwrap().updated_by, "human");
+    let read = client
+        .get(format!("{url}/messages/summary-source"))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    let foreign = client
+        .get(format!(
+            "http://{address}/api/v1/rooms/{}/messages/summary-source",
+            other.id
+        ))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    task.abort();
+}
+
+#[tokio::test]
 async fn create_rejects_invalid_members_before_creating_a_room() {
     let state = hub();
     for members in [
@@ -292,6 +488,32 @@ async fn create_validates_first_then_links_a_real_worktree_and_defaults_the_cwd(
         state.store.get_room(&room.id).unwrap().unwrap().default_cwd,
         room.default_cwd
     );
+
+    let explicit = TargetRoute {
+        peer_id: "alpha".into(),
+        session_strategy: SessionStrategy::New {
+            title: Some("explicit".into()),
+            cwd: other.default_cwd.clone(),
+        },
+        model: None,
+    };
+    let mut req = message(&other.id);
+    req.targets = vec![explicit.clone()];
+    let sent = validate_and_enqueue(&state, req).await.unwrap();
+    let draft = serde_json::from_value(serde_json::json!({
+        "op_id":"explicit-checkout", "content":"inspect", "targets":["alpha"], "routes":[explicit]
+    }))
+    .unwrap();
+    let preview = flock_hub::room_policy::resolve_human_channel(&state, &other.id, &draft)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            &preview.plan.targets[0].session_strategy,
+            &sent.deliveries[0].session_strategy
+        ),
+        (&explicit.session_strategy, &explicit.session_strategy)
+    );
 }
 
 #[tokio::test]
@@ -342,6 +564,16 @@ async fn update_room_updates_members_clears_cwd_preserves_worktree_and_hydrates(
 #[tokio::test]
 async fn broadcast_reuses_room_sessions_before_starting_sessions_in_the_room_workspace() {
     let state = hub();
+    state
+        .store
+        .upsert_session(
+            &serde_json::from_value(serde_json::json!({
+                "peer_id": "alpha", "session_id": "planning", "workspace_path": "/project",
+                "updated_at": 10,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
     let room = state
         .store
         .create_room(

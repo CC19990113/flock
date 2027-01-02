@@ -21,7 +21,8 @@ use bundled::isolated_test_sessiongraph;
 #[cfg(feature = "bundled-adapters")]
 pub use bundled::{default_installer_registry, new_sessiongraph_engine};
 use flock_core::{
-    ApplyResult, CommandLogEntry, DEFAULT_IDLE_SLEEP_MINUTES, DispatchPreference, DoctorReport,
+    ApplyResult, ChannelMessage, ChatMessage, CommandLogEntry, DEFAULT_IDLE_SLEEP_MINUTES,
+    DeliveryRecord, DeliveryStatus, DispatchPreference, DoctorReport, SessionStrategy,
     FlockError, HarnessDetection, HarnessKind, HarnessRuntimeAdapter, HarnessTarget, InboundMode,
     PeerEndpoint, PeerProfile, PeerStatusSummary, Result, RunState, SessionFilter,
     SessionGraphProgressPayload, SessionGraphSourceProgress, SessionGraphSyncRequest,
@@ -796,6 +797,7 @@ impl HubState {
             &ws_bus,
             &ui_tx,
             &queue_notify,
+            &hub_inbox,
             &approval_broker,
             &mut runtime_adapters,
         );
@@ -805,6 +807,8 @@ impl HubState {
                 &mut asset_paths,
                 crate::plugins::Hooks {
                     ws: ws_bus.clone(),
+                    store: store.clone(),
+                    active_sessions: Arc::clone(&hub_inbox.active_room_peer_sessions),
                     approval: crate::approvals::build_codex_interactive_callback(
                         approval_broker.clone(),
                         store.clone(),
@@ -1369,7 +1373,7 @@ impl HubState {
         let rid = room_id.trim();
         let pid = peer_id.trim();
         let sid = session_id.trim();
-        if rid.is_empty() || pid.is_empty() || sid.is_empty() || sid.starts_with("__new__:") {
+        if rid.is_empty() || pid.is_empty() || sid.is_empty() || flock_core::is_new_session_key(sid) {
             return;
         }
         let mut map = self
@@ -1395,10 +1399,126 @@ impl HubState {
             .cloned()
     }
 
+    /// Creation is synchronous. Refuse injection if the session is unavailable
+    /// or the original queue reservation is no longer ours.
+    pub(crate) fn bind_created_session(&self, claim: &DeliveryRecord, sid: &str) -> Result<()> {
+        if !self.bind_discovered_session(claim, sid)? {
+            return Err(FlockError::InvalidRequest(
+                "create_session returned a session unavailable for this delivery".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bind only the original, already started reservation. CLI discovery
+    /// and final outcomes may ignore a late or conflicting report.
+    pub(crate) fn bind_discovered_session(
+        &self,
+        claim: &DeliveryRecord,
+        sid: &str,
+    ) -> Result<bool> {
+        let guard = self.lock_delivery_updates();
+        if !crate::queue::auto_session_is_available(
+            &self.store,
+            &self.active_room_peer_sessions,
+            &claim.room_id,
+            &claim.target_peer,
+            sid,
+        ) {
+            return Ok(false);
+        }
+        // Goal and federated worker dispatches can use ephemeral deliveries.
+        // They must pass the same room check even without a row to update.
+        let Some(row) = self.store.get_delivery(&claim.id)? else {
+            return Ok(true);
+        };
+        if &row != claim
+            || row.status != DeliveryStatus::Dispatched
+            || row.wait_reason.is_some()
+            || row.target_session.as_deref().is_some_and(|s| !flock_core::is_new_session_key(s))
+            || matches!(row.session_strategy, SessionStrategy::Existing { .. })
+        {
+            return Ok(false);
+        }
+
+        // Binding alone never confirms delivery.
+        let mut next = row.clone();
+        next.target_session = Some(sid.to_owned());
+        let Some(updated) = self.store.update_delivery_if_current(&row, &next, false)? else {
+            return Ok(false);
+        };
+        // A newly launched CLI may report its native ID long before the
+        // session list refreshes. Associate only this successful binding
+        // with the published checkout. A concurrent registration wins.
+        let project = match &row.session_strategy {
+            SessionStrategy::New { cwd, .. } => cwd.clone(),
+            SessionStrategy::Auto => self.store.delivery_workspace(&row)?,
+            SessionStrategy::Existing { .. } => None,
+        };
+        if let Some(path) = project.filter(|p| !flock_core::is_scratch_workspace(p)) {
+            let now = now_unix_secs();
+            self.store.remember_session_workspace(&SessionRef {
+                peer_id: row.target_peer.clone(),
+                session_id: sid.to_owned(),
+                workspace_path: Some(path),
+                title: None,
+                run_state: RunState::Busy,
+                busy_since: Some(now),
+                updated_at: now,
+                summary: None,
+                stalled: false,
+            })?;
+        }
+        self.record_active_room_peer_session(&row.room_id, &row.target_peer, sid);
+        drop(guard);
+        self.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+        Ok(true)
+    }
+
+    pub fn broadcast_message_created(&self, message: ChatMessage) {
+        self.broadcast_channel_message(message, WsUiEvent::MessageCreated);
+    }
+
+    pub(crate) fn broadcast_message_updated(&self, message: ChatMessage) {
+        self.broadcast_channel_message(message, WsUiEvent::MessageUpdated);
+    }
+
+    fn broadcast_channel_message(
+        &self,
+        message: ChatMessage,
+        event: fn(ChannelMessage) -> WsUiEvent,
+    ) {
+        let channel_id = match self.store.message_channel_id(&message.room_id, &message.id) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                tracing::warn!(
+                    room_id = %message.room_id,
+                    message_id = %message.id,
+                    "skipping UI message with unknown channel"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    room_id = %message.room_id,
+                    message_id = %message.id,
+                    %error,
+                    "failed to read stored channel_id for UI event"
+                );
+                return;
+            }
+        };
+        self.broadcast_ui(event(ChannelMessage {
+            message,
+            channel_id,
+        }));
+    }
+
     pub fn broadcast_ui(&self, event: WsUiEvent) {
         if let WsUiEvent::StreamDelta(ref delta) = event
             && let Some(ref rid) = delta.room_id
         {
+            crate::federation::bind_inbound_goal_session(self, delta);
             self.record_active_room_peer_session(rid, &delta.peer_id, &delta.session_id);
         }
         self.webhooks
@@ -1490,9 +1610,23 @@ impl HubState {
         (inbound_mode, can_push, supports_pull_inbox)
     }
 
+    fn remote_node_id_for_profile(&self, profile: &PeerProfile) -> Result<Option<String>> {
+        match &profile.endpoint {
+            PeerEndpoint::Remote {
+                remote_hub_id: Some(hub_id),
+                ..
+            } => Ok(self
+                .store
+                .get_remote_hub(hub_id)?
+                .and_then(|hub| hub.remote_node_id)),
+            _ => Ok(None),
+        }
+    }
+
     async fn build_peer_summary(&self, profile: PeerProfile) -> Result<PeerStatusSummary> {
         let is_cloud = matches!(profile.endpoint, PeerEndpoint::CloudPull { .. });
         let is_remote = matches!(profile.endpoint, PeerEndpoint::Remote { .. });
+        let remote_node_id = self.remote_node_id_for_profile(&profile)?;
         let online = self.is_peer_online(&profile).await;
         let (inbound_mode, can_push_inbound, supports_pull_inbox) =
             self.peer_inbound_capabilities(&profile).await;
@@ -1529,6 +1663,7 @@ impl HubState {
             .count_remote_waiting_deliveries(Some(&profile.id))?;
         Ok(PeerStatusSummary {
             profile: redact_peer_profile(profile),
+            remote_node_id,
             online,
             active_sessions,
             queued_deliveries,
@@ -1714,6 +1849,7 @@ impl HubState {
         for profile in peers {
             let is_cloud = matches!(profile.endpoint, PeerEndpoint::CloudPull { .. });
             let is_remote = matches!(profile.endpoint, PeerEndpoint::Remote { .. });
+            let remote_node_id = self.remote_node_id_for_profile(&profile)?;
             let (inbound_mode, can_push_inbound, supports_pull_inbox) = if is_cloud {
                 (InboundMode::PullInbox, false, true)
             } else if is_remote {
@@ -1746,6 +1882,7 @@ impl HubState {
                 .count_remote_waiting_deliveries(Some(&profile.id))?;
             out.push(PeerStatusSummary {
                 profile: redact_peer_profile(profile),
+                remote_node_id,
                 online: false,
                 active_sessions,
                 queued_deliveries,

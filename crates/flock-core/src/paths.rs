@@ -10,6 +10,37 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 2000;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 3000;
 
+/// Compare recorded routing paths without resolving them on a different host.
+pub fn workspace_paths_match(a: &str, b: &str) -> bool {
+    fn norm(p: &str) -> String {
+        let t = p.trim().replace('\\', "/");
+        let t = t.trim_end_matches('/');
+        if t.is_empty() {
+            "/".to_string()
+        } else {
+            t.to_string()
+        }
+    }
+    norm(a) == norm(b)
+}
+
+/// A legacy create_session ACK may omit the path. If the adapter reports a
+/// directory, it must agree with the requested one before sending any input.
+pub fn check_created_workspace(requested: Option<&str>, created: &serde_json::Value) -> Result<()> {
+    if let Some(expected) = requested.filter(|s| !s.trim().is_empty()) {
+        for key in ["workspace_path", "cwd"] {
+            if let Some(actual) = created[key].as_str().filter(|p| !p.trim().is_empty())
+                && !workspace_paths_match(actual, expected)
+            {
+                return Err(crate::FlockError::InvalidRequest(
+                    "create_session returned a different workspace".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Accepts only an existing absolute workspace on this host.
 /// Windows drive paths with a spurious leading slash are never local.
 pub fn local_workspace_dir(raw: &str) -> Option<&str> {

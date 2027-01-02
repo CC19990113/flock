@@ -1,12 +1,12 @@
 import { expect, test } from "../../shared/desktop";
 import { settle } from "../../shared/navigation";
-import { app, button, choose, feed, inspect, openMemory, pane, rows, sg, submit } from "../../shared/pr7Scenario";
+import { app, button, choose, feed, inspect, openMemory, pane, rows, sg, sourceStrip, submit } from "../../shared/pr7Scenario";
 
 for (const operation of ["recall", "search", "touched"] as const) {
   test(operation + " exposes a 503 and retries the identical query", async ({ desktop, page }) => {
     const scenario = await openMemory(desktop, { failOnce: { [operation]: 503 } });
     await submit(page, "build", operation);
-    const error = page.locator(".gm-notice-bar.error");
+    const error = feed(page).getByRole("alert");
     await expect(error).toContainText(operation + " unavailable");
     await expect(rows(page, operation)).toHaveCount(0);
     await page.locator(".gm-submit-btn").click();
@@ -21,7 +21,7 @@ for (const operation of ["recall", "search", "touched"] as const) {
 test("timeline 503 can be retried by returning to the original source", async ({ desktop, page }) => {
   const scenario = await openMemory(desktop, { faults: { timeline: 503 } });
   await expect.poll(() => scenario.requests("timeline").length).toBeGreaterThan(0);
-  await expect(feed(page).locator(".gm-recent-section .gm-empty-inline")).toBeVisible();
+  await expect(feed(page).getByRole("alert")).toBeVisible();
   delete scenario.faults.timeline;
   await choose(page, sg.sourceLabel, sg.sources.kimi);
   await expect(rows(page, "timeline")).toContainText(sg.sources.kimi);
@@ -50,13 +50,13 @@ test("status 503 leaves navigation usable and a new node loads fresh metadata", 
   const scenario = await openMemory(desktop, { faults: { status: 503 } });
   const status = () => scenario.exchanges.filter(x => x.operation === "status");
   await expect.poll(() => status().at(-1)?.response?.status).toBe(503);
-  await expect(page.locator(".gm-telemetry")).toContainText(sg.statsNotIndexed);
+  await expect(page.locator(".gm-command-deck")).toContainText("Index status unknown");
   delete scenario.faults.status;
   await choose(page, sg.nodeLabel, "East lab (east)");
   await expect(rows(page, "timeline")).toContainText("East lab record");
   expect(status().at(-1)?.response?.status).toBe(200);
   expect(new URL(status().at(-1)!.url).searchParams.get("node")).toBe("east");
-  await expect(page.locator(".gm-source-chip")).toHaveCount(11);
+  await expect(sourceStrip(page).getByRole("button")).toHaveCount(12);
 });
 
 test("a disconnected desktop locks writes and reconnect never replays them", async ({ desktop, page }) => {
@@ -66,7 +66,7 @@ test("a disconnected desktop locks writes and reconnect never replays them", asy
   const reindex = deck.getByTitle(sg.reindexBtn, { exact: true });
   const setup = deck.getByTitle(sg.setupSourcesBtn, { exact: true });
   await reindex.click();
-  await expect(page.locator(".gm-notice-bar.ok")).toBeVisible();
+  await expect(deck.getByRole("status")).toBeVisible();
   await expect(reindex).toBeEnabled();
   const before = desktop.socketOpens;
   await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
@@ -91,7 +91,7 @@ test("an open send draft cannot be posted offline or auto-sent on reconnect", as
   await page.clock.install();
   const scenario = await inspect(desktop);
   await button(rows(page), sg.sendToCollabBtn).click();
-  const dialog = page.getByRole("dialog");
+  const dialog = page.getByRole("dialog", { name: sg.sendDialogTitle });
   const send = button(dialog, sg.sendSubmitBtn);
   await dialog.locator("textarea").fill("Keep draft");
   await expect(send).toBeEnabled();
@@ -113,7 +113,7 @@ test("session 503 retries the selected anchor", async ({ desktop, page }) => {
   const error = pane(page).locator(".gm-inspector-error");
   await expect(error).toContainText("session unavailable");
   await button(error, app.retry).click();
-  await expect(pane(page).locator(".gm-transcript")).toContainText("Local anchor");
+  await expect(pane(page).getByRole("tabpanel")).toContainText("Local anchor");
   await expect(error).toHaveCount(0);
   const requests = scenario.requests("session");
   expect(requests).toHaveLength(2);
@@ -128,9 +128,9 @@ for (const earlier of [true, false]) {
     scenario.failOnce = { session: 503 };
     await pager.click();
     await expect(inspector.locator(".gm-inspector-error")).toContainText("session unavailable");
-    await expect(inspector.locator(".gm-msg-seq")).toHaveText(["#10", "#11", "#12"]);
+    await expect(inspector.locator(".gm-msg").getByText(/^#\d+$/)).toHaveText(["#10", "#11", "#12"]);
     await pager.click();
-    await expect(inspector.locator(".gm-msg-seq")).toHaveText(earlier
+    await expect(inspector.locator(".gm-msg").getByText(/^#\d+$/)).toHaveText(earlier
       ? ["#8", "#9", "#10", "#11", "#12"] : ["#10", "#11", "#12", "#13", "#14"]);
     await expect(inspector.locator(".gm-inspector-error")).toHaveCount(0);
     const requests = scenario.requests("session");
@@ -144,7 +144,7 @@ test("event 503 leaves the rest of the window readable and retries only the even
   const scenario = await inspect(desktop, { failOnce: { event: 503 } });
   const inspector = pane(page);
   await button(inspector, sg.expandToolBtn).click();
-  await expect(inspector.locator(".gm-raw-detail")).toContainText("event unavailable");
+  await expect(inspector.getByRole("alert")).toContainText("event unavailable");
   await expect(inspector).toContainText("Local anchor");
   await button(inspector, app.retry).click();
   await expect(inspector.locator(".gm-raw-pre")).toContainText("demo");

@@ -68,6 +68,7 @@ flowchart LR
 - 纯 Rust 只读增量索引 9 个接入端的原生会话记录与纯指针 `flock_rooms`（不重复复制消息正文，完整房间消息保存在 `flock.db` FTS5）。
 - 内置中文二元组分词 + BM25 排序，支持按需提取原始工作记录（`/work-record`），帮助 Agent 在派活前先对齐历史上下文。
 - [SessionGraph 与 Flock Memory v2](./docs/sessiongraph.md) 介绍 L1–L4 检索、Markdown Vault 编辑、Auto-Dream 预演和 `flock_memory`。执行 [v4→v7 迁移](./docs/sessiongraph.md#从-v4-到-v7)前，先检查 [`scan_with_health` 与 Hub 扫描限制](./docs/sessiongraph.md#扫描健康状态)。
+- [记忆模型与检索](./docs/memory-models.md)介绍如何试用离线检索、安装 ONNX 模型、选择要建立向量索引的历史工作区，以及预览精炼建议。
 - 跨机权限与排序见[联邦协议](./docs/federation-protocol.md)。macOS 和 Windows 更新、`flock doctor` 的六项会话记忆检查与索引维护见[运维手册](./docs/operations-runbook.md)。
 
 ### 5. 统一 MCP 网关与 Skills 资产中心
@@ -107,6 +108,10 @@ flowchart LR
 </details>
 
 ### 7. Room Chat 与 `flock worktree`
+
+点击主窗口顶部的「项目」打开项目中心。首次使用时，在「可选模块」安装或启用 Worktree，然后选择「添加项目」，填入 Hub 所在机器上的 Git 仓库根目录。确认预览后点击「创建工作树」，Flock 会新建 `flock/<名称>` 分支和独立的工作目录。未提交的改动留在原目录，默认不复用构建产物。
+
+通过项目名、路径、分支、房间、目标、任务或 Agent 查找项目。点击「需关注」查看要回答、审核或排查的任务。在「工作树」里可以为同一仓库新建工作树，也可以选定工作树来新建房间或目标。任务里提到的 [GitHub PR](./docs/github-pr-intake.md) 可以直接填入 PR 栏。
 
 用 `@peer` 向指定成员发送消息，省略时默认广播给全体成员。Room Chat 会复用各节点在房间中的已有会话。并行构建时，为每个任务分配独立工作区，通过写时复制克隆 `target`，避免争用同一把 Cargo 构建锁。
 

@@ -1100,6 +1100,25 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
   }
 })
 
+test('create_session reports the native workspace even when it differs from the requested path', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({ sessionHeaders: { 'session-created-1': { cwd: '/project/actual' } } })
+  apply(host.ctx, { wsUrl: server.wsUrl })
+  try {
+    await waitFor(() => server.receivedWs.some(m => m.type === 'hello'), 3000, 'hello')
+    const created = await server.sendRpc('create', 'create_session', { cwd: '/project/selected' })
+    assert.equal(created.ok, true)
+    assert.equal((created.result as Record<string, unknown>).workspace_path, '/project/actual')
+    await waitFor(() => server.receivedWs.some(m =>
+      m.type === 'session_state_changed' && m.session_id === 'session-created-1' &&
+      m.workspace_path === '/project/actual'), 2000, 'actual workspace registration')
+    assert.equal(host.promptCalls.length, 0)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
 test('create_session falls back to cwd when workspaceRegistry is absent (never passes both)', async () => {
   const server = await startMockFlockServer()
   const host = createMockHost({ withoutWorkspaceRegistry: true })
@@ -3865,4 +3884,109 @@ test('bridge regression: built and source SessionGraph schemas and request bodie
     assert.deepEqual(body, args)
   }
   assert.deepEqual(parameters[0], parameters[1])
+})
+
+test('injected DSH turns retain their parent, native answer and usage after tool sends in other channels', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost()
+  apply(host.ctx, { wsUrl: server.wsUrl, httpUrl: server.httpUrl })
+  try {
+    await waitFor(() => server.receivedWs.some(m => m.type === 'hello'), 3_000, 'hello')
+    const send = host.registeredTools.get('flock_send')!.def
+    const history = host.registeredTools.get('flock_room_history')!.def
+    const wait = host.registeredTools.get('flock_wait_inbox')!.def
+    for (const id of ['A', 'B']) {
+      const rpc = await server.sendRpc('rpc-' + id, 'inject_prompt', {
+        session_id: id, request_id: 'turn-' + id, message_id: 'parent-' + id,
+        channel_id: 'sub-' + id, room_id: 'source', text: 'Review',
+      })
+      assert.equal(rpc.ok, true)
+      const agent = { session: { id } }
+      host.emitStream({ agent, frame: { type: 'start' } })
+      await send.execute({
+        room_id: 'room-9', channel_id: 'other', targets: [{ peer_id: 'human' }],
+        content: 'progress', attachments: [{ name: 'note.txt', text: 'review' }],
+      }, { agent })
+    }
+    const posted = server.httpRequests.filter(r => r.method === 'POST' && r.url.endsWith('/room-9/messages'))
+    assert.equal(posted.length, 2)
+    for (const req of posted) {
+      const body = req.body as Record<string, unknown>
+      assert.equal(body.channel_id, 'other')
+      assert.deepEqual(body.attachments, [{ name: 'note.txt', text: 'review' }])
+    }
+    for (const id of ['B', 'A']) {
+      const agent = { session: { id } }
+      host.emitStream({ agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'final ' + id } } })
+      host.emitStream({ agent, frame: { type: 'chunk', chunk: {
+        type: 'finish', usage: { inputTokens: 7, outputTokens: id === 'A' ? 11 : 22 },
+      } } })
+      host.emitStream({ agent, frame: { type: 'end' } })
+      const message = await waitFor(
+        () => server.receivedWs.find(m => m.type === 'turn_completed' && m.session_id === id),
+        2_000, 'completion ' + id,
+      )
+      assert.equal(message.room_id, 'source')
+      assert.equal(message.request_id, 'turn-' + id)
+      assert.equal(message.message_id, 'parent-' + id)
+      assert.equal(message.content, 'final ' + id)
+      assert.equal((message.token_usage as Record<string, unknown>).total_tokens, id === 'A' ? 18 : 29)
+      const delta = server.receivedWs.find(m => m.type === 'stream_delta' && m.session_id === id)
+      assert.equal(delta?.room_id, 'source')
+      assert.equal(delta?.message_id, 'parent-' + id)
+      assert.equal(delta?.request_id, 'turn-' + id)
+    }
+    const agent = { session: { id: 'A' } }
+    await history.execute({ room_id: 'room-9', channel_id: 'sub-A' }, { agent })
+    await wait.execute({ room_id: 'room-9', channel_id: 'sub-A' }, { agent })
+    assert.ok(server.httpRequests.some(r => r.url.includes('/messages?channel_id=sub-A')))
+    assert.ok(server.httpRequests.some(r => r.url.includes('/wait?channel_id=sub-A') && r.url.includes('session_id=A')))
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
+test('fast terminal events before the prompt ACK leave DSH idle and release the injected parent', async () => {
+  const server = await startMockFlockServer()
+  const sessions = ['done', 'failed'].map(sessionId => ({ sessionId, title: sessionId, updatedAt: 1700000100 }))
+  const host = createMockHost({
+    sessions,
+    onPrompt: ({ sessionId }) => {
+      const agent = { session: { id: String(sessionId) } }
+      if (sessionId === 'failed') {
+        host.emitStream({ agent, frame: { type: 'error', error: 'early failure' } })
+      } else {
+        host.emitStream({ agent, frame: { type: 'start' } })
+        host.emitStream({ agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'ready' } } })
+        host.emitStream({ agent, frame: { type: 'end' } })
+      }
+    },
+  })
+  apply(host.ctx, { wsUrl: server.wsUrl, httpUrl: server.httpUrl })
+  try {
+    await waitFor(() => server.receivedWs.some(m => m.type === 'hello'), 3_000, 'hello')
+    for (const { sessionId } of sessions) {
+      const ack = await server.sendRpc('inject-' + sessionId, 'inject_prompt', {
+        session_id: sessionId, request_id: 'turn-' + sessionId, message_id: 'parent-' + sessionId,
+        room_id: 'source', text: 'Review',
+      })
+      assert.equal(ack.ok, true)
+    }
+    const list = await server.sendRpc('after-ack', 'list_sessions', {})
+    const states = list.result as Array<{ run_state: string }>
+    assert.deepEqual(states.map(s => s.run_state), ['idle', 'idle'])
+    assert.ok(server.receivedWs.some(m => m.type === 'session_state_changed' &&
+      m.failed_request_id === 'turn-failed' && m.run_state === 'idle'))
+    assert.deepEqual(server.receivedWs.filter(m => m.type === 'turn_completed').map(m => m.request_id), ['turn-done'])
+    const agent = { session: { id: 'failed' } }
+    host.emitStream({ agent, frame: { type: 'start' } })
+    host.emitStream({ agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'private' } } })
+    host.emitStream({ agent, frame: { type: 'end' } })
+    await server.sendRpc('after-local', 'list_sessions', {})
+    assert.equal(server.receivedWs.some(m => m.delta === 'private' || m.content === 'private'), false)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
 })

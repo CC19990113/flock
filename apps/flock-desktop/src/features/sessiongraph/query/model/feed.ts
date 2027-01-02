@@ -12,6 +12,7 @@ export type FeedRequest = SessionGraphQueryRequest & { operation: FeedResponse["
 type FeedItem = SessionGraphRecallCard | SessionGraphHit | SessionGraphTouchedFile | SessionGraphTimelineSession;
 
 export interface FeedPage {
+  retrieval?: SessionGraphSearchResponse["retrieval"];
   cards: SessionGraphRecallCard[];
   hits: SessionGraphHit[];
   files: SessionGraphTouchedFile[];
@@ -92,6 +93,9 @@ export function readFeedPage(
     hasMore: false, candidateCapped: false, snippetsClipped: false,
     ...prior, ...mergeWarnings(prior, response, retryHub),
   };
+  if ((response.operation === "recall" || response.operation === "search") && response.retrieval) {
+    page.retrieval = response.retrieval;
+  }
   const incoming = response.operation === "recall" ? response.cards
     : response.operation === "search" ? response.hits
     : response.operation === "timeline" ? response.sessions : response.files;

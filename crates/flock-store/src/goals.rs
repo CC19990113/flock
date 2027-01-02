@@ -7,6 +7,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+mod requests;
+
 const GOAL_COLUMNS: &str = "id, title, description, acceptance, workspace_path, canonical_workspace, origin_peer, origin_session, room_id, status, callback_mode, lease_timeout_secs, created_at, updated_at, parent_goal_id, parent_task_id, root_goal_id, depth";
 const GOAL_TASK_COLUMNS: &str = "id, goal_id, key, title, instruction, assignee_peer, blocked_by_json, lock_key, verify_cmd, status, summary, question, pending_answer, verify_output, worker_session_id, dispatch_message_id, delivery_id, attempt, retry_count, started_at, lease_expires_at, created_at, updated_at, completion_source, approved_by, workspace_path, projection_json, model, loop_json";
 const GOAL_EVENT_COLUMNS: &str = "id, goal_id, task_id, kind, detail, created_at";
@@ -309,6 +311,9 @@ fn recompute_and_update_goal_status_conn(
         params![goal_id, next_status.as_str(), now_ms],
     )
     .map_err(|e| FlockError::Storage(e.to_string()))?;
+    if changed && next_status == GoalStatus::Completed {
+        requests::publish_completion_on(conn, &goal, &tasks, now_ms)?;
+    }
     Ok(changed)
 }
 
@@ -381,7 +386,56 @@ fn descendant_goal_ids_conn(conn: &Connection, goal_id: &str) -> Result<Vec<Stri
         .map_err(|e| FlockError::Storage(e.to_string()))
 }
 
+/// Called by the request stop transaction, before any waiter can claim more
+/// work or report completion. Keep held locks until the Hub confirms exit.
+pub(crate) fn cancel_request_goals_on(conn: &Connection, request_id: &str, now: i64) -> Result<()> {
+    let linked: Option<String> = conn.query_row(
+        "SELECT g.id FROM goals g JOIN goal_events e ON e.goal_id=g.id
+         JOIN room_message_requests r ON r.room_id=g.room_id AND r.message_id=e.detail
+         WHERE e.kind='request_linked' AND r.request_id=?1 AND r.message_id=?1",
+        params![request_id], |row| row.get(0),
+    ).optional().map_err(|e| FlockError::Storage(e.to_string()))?;
+    if let Some(id) = linked {
+        FlockStore::change_goal_tree_on(conn, &id, TreeAction::Cancel(Some("room request stopped")), true, now)?;
+    }
+    Ok(())
+}
+
+fn linked_goal_id(conn: &Connection, room_id: &str, request_id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT e.goal_id FROM goal_events e JOIN goals g ON g.id = e.goal_id
+         WHERE g.room_id = ?1 AND e.kind = 'request_linked' AND e.detail = ?2",
+        params![room_id, request_id.trim()], |row| row.get(0),
+    ).optional().map_err(|e| FlockError::Storage(e.to_string()))
+}
+
 impl FlockStore {
+    pub fn get_goal_for_request(&self, room_id: &str, request_id: &str) -> Result<Option<GoalDetail>> {
+        let conn = self.lock_conn()?;
+        match linked_goal_id(&conn, room_id, request_id)? {
+            Some(id) => load_goal_detail_conn(&conn, &id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_request_for_goal(&self, room_id: &str, goal_id: &str) -> Result<Option<String>> {
+        self.lock_conn()?.query_row(
+            "SELECT e.detail FROM goal_events e JOIN goals g ON g.id = e.goal_id
+             WHERE g.room_id = ?1 AND e.goal_id = ?2 AND e.kind = 'request_linked'",
+            params![room_id, goal_id], |row| row.get(0),
+        ).optional().map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// Preserve the route chosen at creation even if the peer registry changes.
+    pub fn goal_task_was_remote(&self, task_id: &str) -> Result<bool> {
+        self.lock_conn()?.query_row(
+            // A pre-upgrade task can have a remote cancel receipt but no creation marker.
+            "SELECT EXISTS(SELECT 1 FROM goal_events WHERE task_id = ?1
+             AND kind IN ('remote_target', 'shutdown_pending'))",
+            params![task_id], |row| row.get(0),
+        ).map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     /// Atomically creates the dedicated room, goal, tasks, and initial event in one transaction.
     pub fn create_goal_with_tasks(
         &self,
@@ -390,7 +444,7 @@ impl FlockStore {
         tasks: &[GoalTask],
         initial_event: &GoalEvent,
     ) -> Result<GoalDetail> {
-        self.insert_goal(Some(room), goal, tasks, initial_event)
+        self.create_goal_with_bindings(Some(room), goal, tasks, initial_event, None, &[])
     }
 
     pub fn create_goal_in_room(
@@ -399,16 +453,37 @@ impl FlockStore {
         tasks: &[GoalTask],
         initial_event: &GoalEvent,
     ) -> Result<GoalDetail> {
-        self.insert_goal(None, goal, tasks, initial_event)
+        self.create_goal_with_bindings(None, goal, tasks, initial_event, None, &[])
     }
 
-    fn insert_goal(
+    /// The room claim, DAG, remote targets and request link share one transaction.
+    pub fn create_goal_with_bindings(
         &self,
         new_room: Option<&Room>,
         goal: &Goal,
         tasks: &[GoalTask],
         initial_event: &GoalEvent,
+        request_id: Option<&str>,
+        remote_tasks: &[&str],
     ) -> Result<GoalDetail> {
+        self.create_goal_with_request(new_room, goal, tasks, initial_event, request_id, remote_tasks, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_goal_with_request(
+        &self,
+        new_room: Option<&Room>,
+        goal: &Goal,
+        tasks: &[GoalTask],
+        initial_event: &GoalEvent,
+        request_id: Option<&str>,
+        remote_tasks: &[&str],
+        fingerprint: Option<&str>,
+    ) -> Result<GoalDetail> {
+        let request_id = request_id.map(str::trim);
+        if request_id.is_some_and(|id| id.is_empty() || new_room.is_some()) {
+            return Err(FlockError::InvalidRequest("expected a request ID and existing room".into()));
+        }
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -444,11 +519,24 @@ impl FlockStore {
                 params![goal.room_id], crate::row_to_room,
             ).optional().map_err(|e| FlockError::Storage(e.to_string()))?
                 .ok_or_else(|| FlockError::NotFound("room not found".into()))?;
+            if tasks.iter().any(|t| !room.members.contains(&t.assignee_peer)) {
+                return Err(FlockError::InvalidRequest("goal assignees must be room members".into()));
+            }
+            if !room.archived && let Some(id) = request_id
+                && let Some(existing) = linked_goal_id(&tx, &goal.room_id, id)?
+                && room.goal_id.as_ref() == Some(&existing)
+            {
+                if let Some(hash) = fingerprint {
+                    requests::check_replay_on(&tx, &existing, hash)?;
+                }
+                return load_goal_detail_conn(&tx, &existing)?
+                    .ok_or_else(|| FlockError::Storage("linked goal missing".into()));
+            }
             if room.archived || room.goal_id.is_some() {
                 return Err(FlockError::InvalidRequest("room is archived or already has a goal".into()));
             }
-            if tasks.iter().any(|t| !room.members.contains(&t.assignee_peer)) {
-                return Err(FlockError::InvalidRequest("goal assignees must be room members".into()));
+            if let Some(id) = request_id {
+                requests::check_request_on(&tx, &goal.room_id, id)?;
             }
             tx.execute(
                 "UPDATE rooms SET goal_id = ?1, updated_at = ?2 WHERE id = ?3",
@@ -542,6 +630,11 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         }
 
+        for task in tasks.iter().filter(|t| remote_tasks.contains(&t.id.as_str())) {
+            insert_goal_event_conn(
+                &tx, &goal.id, Some(&task.id), "remote_target", &task.assignee_peer, goal.created_at,
+            )?;
+        }
         tx.execute(
             "INSERT INTO goal_events (id, goal_id, task_id, kind, detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -556,6 +649,12 @@ impl FlockStore {
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
 
+        if let Some(id) = request_id {
+            if let Some(hash) = fingerprint {
+                insert_goal_event_conn(&tx, &goal.id, None, "request_fingerprint", hash, goal.created_at)?;
+            }
+            insert_goal_event_conn(&tx, &goal.id, None, "request_linked", id, goal.created_at)?;
+        }
         tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
         load_goal_detail_conn(&conn, &goal.id)?
             .ok_or_else(|| FlockError::Storage("newly created goal missing".to_string()))
@@ -884,7 +983,10 @@ impl FlockStore {
             .map_err(|e| FlockError::Storage(e.to_string()))?;
 
         let goal_sql = format!(
-            "SELECT {GOAL_COLUMNS} FROM goals WHERE status IN ('active', 'needs_attention') ORDER BY created_at ASC"
+            "SELECT {GOAL_COLUMNS} FROM goals WHERE status IN ('active', 'needs_attention')
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE key='global_paused' AND value IN ('1','true'))
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE key='room_pause:' || goals.room_id)
+             ORDER BY created_at ASC"
         );
         let mut active_goals = Vec::new();
         {
@@ -1207,7 +1309,7 @@ impl FlockStore {
              WHERE id = ?1 AND (?6 IS NULL OR attempt = ?6)
                AND (?6 IS NULL OR ?3 IS NOT NULL OR ?4 IS NOT NULL
                     OR NULLIF(TRIM(?2), '') IS NULL OR NULLIF(TRIM(worker_session_id), '') IS NULL
-                    OR TRIM(worker_session_id) GLOB '__new__:*'
+                    OR TRIM(worker_session_id) = '__new__' OR TRIM(worker_session_id) GLOB '__new__:*'
                     OR TRIM(worker_session_id) = TRIM(?2))
                AND (status IN ('running', 'needs_input') OR
                     (status = 'needs_review' AND
@@ -1297,6 +1399,29 @@ impl FlockStore {
         event_detail: &str,
         now_ms: i64,
     ) -> Result<Option<(GoalDetail, GoalTask, bool)>> {
+        self.transition_attempt_with_findings(
+            task_id, attempt, expected_statuses, new_status, summary, question, verify_output,
+            clear_pending_answer, event_kind, event_detail, now_ms, None,
+        )
+    }
+
+    /// Keep findings and the accepted transition in the same attempt transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_attempt_with_findings(
+        &self,
+        task_id: &str,
+        attempt: Option<u32>,
+        expected_statuses: &[GoalTaskStatus],
+        new_status: GoalTaskStatus,
+        summary: Option<String>,
+        question: Option<String>,
+        verify_output: Option<String>,
+        clear_pending_answer: bool,
+        event_kind: &str,
+        event_detail: &str,
+        now_ms: i64,
+        findings: Option<&[serde_json::Value]>,
+    ) -> Result<Option<(GoalDetail, GoalTask, bool)>> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1366,6 +1491,15 @@ impl FlockStore {
         tx.execute("DELETE FROM goal_locks WHERE task_id = ?1", params![task.id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
 
+        // The status event must stay last for is_turn_end_review and binding checks.
+        if let Some(items) = findings {
+            let detail = serde_json::json!({
+                "version": 1, "attempt": task.attempt, "findings": items,
+            });
+            insert_goal_event_conn(
+                &tx, &task.goal_id, Some(&task.id), "findings", &detail.to_string(), now_ms,
+            )?;
+        }
         insert_goal_event_conn(
             &tx,
             &task.goal_id,
@@ -1424,12 +1558,16 @@ impl FlockStore {
         }
 
         let lock_key = effective_lock_key(&goal, &task);
+        // The immediate answer path claims the same workspace as the normal
+        // scheduler. A pause queues the answer for the original worker.
         let can_claim_now = goal.status != GoalStatus::Paused
             && tx
                 .execute(
                     "INSERT OR IGNORE INTO goal_locks (lock_key, goal_id, task_id, acquired_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![lock_key, goal.id, task.id, now_ms],
+                     SELECT ?1, ?2, ?3, ?4
+                     WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key='global_paused' AND value IN ('1','true'))
+                       AND NOT EXISTS (SELECT 1 FROM meta WHERE key='room_pause:' || ?5)",
+                    params![lock_key, goal.id, task.id, now_ms, goal.room_id],
                 )
                 .map_err(|e| FlockError::Storage(e.to_string()))?
                 > 0;
@@ -1522,6 +1660,7 @@ impl FlockStore {
             )));
         }
 
+        requests::ensure_request_active_on(&tx, goal_id)?;
         let sql = format!("SELECT {GOAL_TASK_COLUMNS} FROM goal_tasks WHERE id = ?1 AND goal_id = ?2");
         let Some(task) = tx
             .query_row(&sql, params![task_id, goal_id], row_to_goal_task)
@@ -1903,6 +2042,18 @@ impl FlockStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let result = Self::change_goal_tree_on(&tx, goal_id, action, cascade, now_ms)?;
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(result)
+    }
+
+    fn change_goal_tree_on(
+        tx: &Connection,
+        goal_id: &str,
+        action: TreeAction<'_>,
+        cascade: bool,
+        now_ms: i64,
+    ) -> Result<(Vec<GoalDetail>, Vec<GoalTask>)> {
         let root = load_goal_conn(&tx, goal_id)?
             .ok_or_else(|| FlockError::NotFound(format!("unknown goal '{goal_id}'")))?;
         if !matches!(action, TreeAction::Cancel(_)) {
@@ -2020,8 +2171,6 @@ impl FlockStore {
                 changed.push(detail);
             }
         }
-        tx.commit()
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok((changed, running))
     }
 
@@ -2040,6 +2189,24 @@ impl FlockStore {
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// A cancellation receipt covers the request only. Keep the lock until recovery.
+    pub fn record_shutdown_pending(&self, task: &GoalTask, accepted: bool, now: i64) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let held: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_tasks t JOIN goal_locks l ON l.task_id = t.id
+             WHERE t.id = ?1 AND t.attempt = ?2 AND t.status != 'running')",
+            params![task.id, task.attempt], |row| row.get(0),
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        if held {
+            let receipt = if accepted { "accepted" } else { "unacknowledged" };
+            insert_goal_event_conn(&tx, &task.goal_id, Some(&task.id), "shutdown_pending",
+                &format!("Remote cancel {receipt} for attempt #{}. Worker exit unconfirmed, lock retained.", task.attempt), now)?;
+        }
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     /// Cleanup belongs to the interrupted attempts, never to a newer dispatch.
@@ -2308,8 +2475,15 @@ impl FlockStore {
         }
 
         // A pause interrupted by restart can still carry its shutdown binding.
-        let mut stopped = self.stopped_tasks_with_locks(i64::MAX)?;
-        stopped.retain(|task| task.loop_state.is_none());
+        let mut stopped = Vec::new();
+        for task in self.stopped_tasks_with_locks(i64::MAX)? {
+            // A restart is not a receipt. Let the shutdown sweep retry remote cancellation.
+            if task.loop_state.is_none()
+                && !(task.delivery_id.is_some() && self.goal_task_was_remote(&task.id)?)
+            {
+                stopped.push(task);
+            }
+        }
         self.release_stopped_task_locks(&stopped)?;
         self.lock_conn()?.execute(
             "DELETE FROM goal_locks WHERE task_id NOT IN (SELECT id FROM goal_tasks)",
@@ -2340,12 +2514,16 @@ mod tests {
             created_at: now,
             updated_at: now,
             goal_id: Some(goal_id.to_string()),
+            summary_rev: 0,
             cloud_opt_in_peers: Vec::new(),
             members: Vec::new(),
             default_cwd: None,
             worktree_id: None,
             peer_sessions: std::collections::HashMap::new(),
             peer_models: std::collections::HashMap::new(),
+            summary: None,
+            authority_hub_id: None,
+            authority_epoch: 0,
         };
         let goal = Goal {
             id: goal_id.to_string(),

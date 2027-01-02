@@ -8,7 +8,7 @@ import { explain, pullUpdates, type Board, type Observation, type PullApi } from
 export interface Assignment {
   peers: readonly PeerStatusSummary[];
   createGoal(request: CreateGoalRequest): Promise<GoalDetail>;
-  openGoal(id: string): void;
+  openGoal(id: string, taskId?: string): void;
 }
 interface Props {
   project: Project; root: string; repo: string; row: Observation; locale: Locale;
@@ -97,10 +97,10 @@ export function PullAssignment({project, root, repo, row, locale, assignment, ap
   }
 
   return <div className="space-y-2 text-xs">
-    {tasks.map(({goal, task}) => <div key={goal.id} className="space-y-1 rounded-lg border border-border p-2.5">
+    {tasks.map(({goal, task}) => <div key={JSON.stringify([goal.id, task.id])} className="space-y-1 rounded-lg border border-border p-2.5">
       <div className="flex flex-wrap items-center gap-2"><Bot size={15} aria-hidden />
         <strong>{goal.title}</strong> @{task.assignee_peer} · {t.statuses[task.status] ?? task.status}
-        <button type="button" className="ml-auto inline-flex items-center gap-1 text-primary hover:underline" onClick={() => assignment.openGoal(goal.id)}>
+        <button type="button" className="ml-auto inline-flex items-center gap-1 text-primary hover:underline" onClick={() => assignment.openGoal(goal.id, task.id)}>
           {zh ? "查看任务" : "View task"}<ArrowUpRight size={14} aria-hidden />
         </button>
       </div>

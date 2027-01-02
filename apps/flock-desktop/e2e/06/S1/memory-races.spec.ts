@@ -29,7 +29,7 @@ for (const change of ["query", "mode", "source", "workspace"] as const) {
       await submit(page);
       await old.started();
       if (change === "query") {
-        await page.locator(".gm-search-clear").click();
+        await button(page, "Clear query").click();
         await submit(page, "ship");
       } else if (change === "mode") await modeButton(page, "search");
       else if (change === "source") await choose(page, sg.sourceLabel, sg.sources.kimi);
@@ -43,8 +43,8 @@ for (const change of ["query", "mode", "source", "workspace"] as const) {
           await expect(rows(page)).toHaveCount(0);
         } else if (change === "query") await expect(cards).toContainText("Local ship digest");
         else if (change === "source") await expect(cards).toContainText(sg.sources.kimi);
-        else await expect(cards.locator(".gm-ws-tag")).toHaveAttribute("title", "/other");
-        await expect(pane(page).locator(".gm-transcript")).toContainText("Local anchor");
+        else await expect(cards.getByTitle("/other", { exact: true })).toHaveAttribute("title", "/other");
+        await expect(pane(page).getByRole("tabpanel")).toContainText("Local anchor");
       };
       await check();
       await old.flush();
@@ -75,7 +75,7 @@ async function loadTab(page: Page, operation: "event" | "touched" | "trace") {
   else await inspector.getByRole("tab", {
     name: operation === "touched" ? sg.inspectorTabFiles : sg.inspectorTabLineage,
   }).click();
-  return inspector.locator({ event: ".gm-raw-pre", touched: ".gm-session-file-path", trace: ".gm-lineage-wrap" }[operation]);
+  return operation === "event" ? inspector.locator(".gm-raw-pre") : inspector.getByRole("tabpanel");
 }
 
 for (const operation of ["event", "touched", "trace"] as const) {
@@ -151,7 +151,7 @@ for (const channel of ["WS", "poll"] as const) {
     try {
       const dialog = await startWizard(desktop, true);
       await expect.poll(() => desktop.requests.filter(r => r === "POST " + sync)).toHaveLength(1);
-      await expect(dialog.locator(".sg-orbit-stage")).toBeVisible();
+      await expect(dialog.getByRole("img", { name: wizard.syncingTitle })).toBeVisible();
       desktop.send({ type: "session_graph_progress", payload: active });
       const current = dialog.getByText(/active-workspace/);
       await expect(current).toBeVisible();

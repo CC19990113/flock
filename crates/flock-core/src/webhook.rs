@@ -1,7 +1,7 @@
 use crate::error::{FlockError, Result};
 use crate::types::{GoalTaskInput, SessionStrategy};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -531,38 +531,53 @@ pub fn validate_webhook_headers(headers: &BTreeMap<String, String>) -> Result<()
             "too many custom headers (max {MAX_WEBHOOK_HEADERS})"
         )));
     }
+    let mut normalized_names = BTreeSet::new();
     for (name, value) in headers {
-        let key = name.trim();
-        if key.is_empty() {
+        if name.is_empty() {
             return Err(FlockError::InvalidRequest(
                 "custom header name cannot be empty".to_string(),
             ));
         }
-        if !key
+        if name.trim() != name {
+            return Err(FlockError::InvalidRequest(
+                "custom header name cannot have surrounding whitespace".to_string(),
+            ));
+        }
+        if !name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*')
+                    || matches!(b, b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+            })
         {
             return Err(FlockError::InvalidRequest(format!(
-                "invalid custom header name '{key}'"
+                "invalid custom header name '{name}'"
             )));
         }
         if value.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
             return Err(FlockError::InvalidRequest(format!(
-                "custom header '{key}' value contains forbidden control characters"
+                "custom header '{name}' value contains forbidden control characters"
             )));
         }
-        let lower = key.to_ascii_lowercase();
+        let lower = name.to_ascii_lowercase();
+        if !normalized_names.insert(lower.clone()) {
+            return Err(FlockError::InvalidRequest(format!(
+                "duplicate custom header name '{name}'"
+            )));
+        }
         if matches!(
             lower.as_str(),
             "host"
                 | "content-length"
                 | "content-type"
+                | "user-agent"
                 | WEBHOOK_SIGNATURE_HEADER
                 | WEBHOOK_EVENT_HEADER
                 | WEBHOOK_DELIVERY_HEADER
         ) {
             return Err(FlockError::InvalidRequest(format!(
-                "custom header '{key}' cannot override reserved header"
+                "custom header '{name}' cannot override reserved header"
             )));
         }
     }

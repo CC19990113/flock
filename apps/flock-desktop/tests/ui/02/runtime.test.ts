@@ -66,7 +66,8 @@ it("validates nested locale keys and parameter sets independently of order and r
 it("rejects damaged and unknown frames before dispatch, including partial snapshots", () => {
   const payload = { rooms: [room], sessions: [], peers: [peer], goals: [goal], paused: false, deliveries: [] };
   const event = { type: "snapshot", payload };
-  expect(WS_EVENT_TYPES).toHaveLength(26);
+  expect(WS_EVENT_TYPES).toHaveLength(27);
+  expect(WS_EVENT_TYPES).toContain("message_updated");
   expect(WS_EVENT_TYPES).toContain("approval_requested");
   expect(WS_EVENT_TYPES).toContain("approval_resolved");
   expect(WS_EVENT_TYPES).toContain("schedule_updated");
@@ -77,6 +78,8 @@ it("rejects damaged and unknown frames before dispatch, including partial snapsh
   expect(decodeWsEvent(withSchedules)).toEqual(withSchedules);
   expect(decodeWsEvent({ type: "schedule_deleted", payload: { id: "daily" } })).toBeTruthy();
   expect(decodeWsEvent({ type: "message_created", payload: message })).toBeTruthy();
+  expect(decodeWsEvent({ type: "message_updated", payload: message })).toBeTruthy();
+  expect(decodeWsEvent({ type: "message_updated", payload: { ...message, channel_id: "" } })).toBeNull();
   expect(decodeWsEvent({ type: "command_logs_cleared" })).toBeTruthy();
   for (const frame of [
     null, {}, { type: "__proto__" }, { type: "new_event" },

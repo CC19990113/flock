@@ -17,8 +17,8 @@ for (const mode of ["recall", "search", "touched"] as const) {
     if (mode === "search") await expect(rows(page, mode).locator("mark")).toHaveText("build");
     if (mode === "recall") await expect(rows(page)).toContainText("Local build digest");
     if (mode === "touched") {
-      await expect(rows(page, mode).locator(".gm-trail-path")).toHaveText("/demo/build-shared.ts");
-      await rows(page, mode).locator(".gm-trail-sessions button").click();
+      await expect(rows(page, mode).getByText("/demo/build-shared.ts", { exact: true })).toHaveText("/demo/build-shared.ts");
+      await rows(page, mode).locator("[data-memory-row]").click();
       await expect(pane(page)).toContainText("Session opening");
       expect(scenario.requests("session")).toEqual([
         { operation: "session", session_id: "shared", start_seq: 0, fold_tools: true, max_chars: 12000 },
@@ -31,8 +31,8 @@ test("timeline opens a whole session without an anchor", async ({ desktop, page 
   const scenario = await openMemory(desktop);
   await expect(rows(page, "timeline")).toContainText("Local record");
   expect(scenario.requests("timeline").at(-1)).toEqual({ operation: "timeline", limit: 24, offset: 0, node: "local" });
-  await rows(page, "timeline").click();
-  await expect(pane(page).locator(".gm-transcript")).toContainText("Session opening");
+  await rows(page, "timeline").locator("[data-memory-row]").click();
+  await expect(pane(page).getByRole("tabpanel")).toContainText("Session opening");
   expect(scenario.requests("session")).toEqual([
     { operation: "session", session_id: "shared", start_seq: 0, fold_tools: true, max_chars: 12000 },
   ]);
@@ -56,7 +56,7 @@ test("source, workspace, 24h and Errors-only compose and Reset clears all four",
   await input(page).fill("build");
   await button(page, sg.errorsOnlyToggle).click();
   await expect(rows(page)).toContainText(sg.sources.kimi);
-  await expect(rows(page).locator(".gm-ws-tag")).toHaveAttribute("title", "/other");
+  await expect(rows(page).getByTitle("/other", { exact: true })).toHaveAttribute("title", "/other");
   expect(scenario.requests("recall")).toEqual([{
     ...expected.recall, source: "kimi", workspace: "/other", since: now - 86_400_000, has_errors: true,
   }]);
@@ -82,9 +82,9 @@ test("role is a search-only kinds filter and can be reset", async ({ desktop, pa
   await submit(page, "build", "search");
   const roles = page.getByRole("group", { name: sg.roleFilterLabel });
   await button(roles, sg.entryKinds.tool).click();
-  await expect(rows(page, "search").locator(".gm-card-foot")).toContainText(sg.entryKinds.tool);
+  await expect(rows(page, "search")).toContainText(sg.entryKinds.tool);
   await button(page, sg.clearFiltersBtn).click();
-  await expect(rows(page, "search").locator(".gm-card-foot")).toContainText(sg.entryKinds.assistant);
+  await expect(rows(page, "search")).toContainText(sg.entryKinds.assistant);
   expect(scenario.requests("search")).toEqual([expected.search, { ...expected.search, kinds: ["tool"] }, expected.search]);
   await modeButton(page, "recall");
   await expect(rows(page)).toBeVisible();
@@ -96,7 +96,7 @@ for (const mode of ["recall", "search"] as const) {
     const term = '中文 <em>示例</em> & "构建" + (a.*)?';
     const scenario = await openMemory(desktop);
     await submit(page, term, mode);
-    const text = rows(page, mode).locator(mode === "recall" ? ".gm-digest-plain" : ".gm-hit-snippet");
+    const text = rows(page, mode);
     await expect(text).toContainText(term);
     await expect(text.locator("em")).toHaveCount(0);
     expect(scenario.requests(mode)).toEqual([{ ...expected[mode], query: term }]);
@@ -112,10 +112,10 @@ test("server order wins over score and only four real file chips plus overflow a
   const cards = rows(page);
   await expect(cards.locator(".gm-card-title")).toHaveText(["Local record", "Local record second"]);
   await expect(cards.locator(".gm-score-pill")).toHaveText(["0.1000", "0.2000"]);
-  await expect(cards.first().locator(".gm-file-chip")).toHaveText(["a.ts", "b.ts", "c.ts", "d.ts", "+1"]);
-  await expect(cards.first().locator(".gm-file-more")).toHaveAttribute("title", "/demo/e.ts");
+  await expect(cards.first().locator(".gm-file-chip")).toHaveText(["a.ts", "b.ts", "c.ts", "d.ts"]);
+  await expect(cards.first().getByText("+1", { exact: true })).toHaveAttribute("title", "/demo/e.ts");
   await expect(feed(page).locator('[title*="/dev/null"]')).toHaveCount(0);
-  await cards.first().locator(".gm-file-chip.clickable").first().click();
+  await cards.first().locator(".gm-file-chip").first().click();
   await expect(rows(page, "touched")).toBeVisible();
   expect(scenario.requests("touched")).toEqual([{ ...expected.touched, query: "a.ts" }]);
 });

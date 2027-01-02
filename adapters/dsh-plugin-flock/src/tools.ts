@@ -512,7 +512,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
   const sendTool: ToolDefinition = {
     name: 'flock_send',
     description:
-      'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Note: calling flock_send suppresses automatic turn_completed fallback text for that turn to prevent closing-chatter echo; call flock_send again if you have additional updates in the same turn. Subagent sessions are isolated and excluded from Flock room streaming.',
+      'Send a non-blocking message to one or more Flock peer targets (antigravity, dsh, chatgpt, claude, grok, codebuddy_cn, zcode, qoder, kimi, or "human" when replying directly in a Flock room) using Auto, Existing { session_id }, or New { title, cwd } session strategies. Automatically attaches this DSH session ID so replies route back to this window. Preserve reply_to within the same channel. For cross-channel help use parent_message_id with channel_id or channel_peers. Subagent sessions are isolated and excluded from Flock room streaming.',
     parameters: {
       type: 'object',
       properties: {
@@ -550,6 +550,12 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           type: 'string',
           description: 'Optional message ID this message replies to.',
         },
+        channel_id: { type: 'string' },
+        channel_peers: { type: 'array', items: { type: 'string' } },
+        parent_message_id: { type: 'string' },
+        purpose: { type: 'string', enum: ['message', 'question', 'progress', 'handoff', 'answer', 'final'] },
+        round_topic: { type: 'string' },
+        attachments: { type: 'array', items: { type: 'object' } },
       },
       required: ['targets', 'content'],
       additionalProperties: false,
@@ -561,6 +567,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         properties: {
           message_id: { type: 'string' },
           room_id: { type: 'string' },
+          channel_id: { type: 'string' },
           deliveries: { type: 'array' },
         },
         required: ['message_id', 'room_id', 'deliveries'],
@@ -593,6 +600,12 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         targets,
         content,
         ...(replyTo !== undefined ? { reply_to: replyTo } : {}),
+        channel_id: readOptionalTrimmedString(args.channel_id),
+        channel_peers: args.channel_peers,
+        parent_message_id: readOptionalTrimmedString(args.parent_message_id),
+        purpose: readOptionalTrimmedString(args.purpose),
+        round_topic: readOptionalTrimmedString(args.round_topic),
+        attachments: args.attachments,
       }
 
       const targetUrl =
@@ -623,6 +636,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
       return {
         message_id: messageId,
         room_id: resolvedRoomId,
+        ...(typeof res?.channel_id === 'string' ? { channel_id: res.channel_id } : {}),
         deliveries: Array.isArray(res?.deliveries) ? res.deliveries : [],
       }
     },
@@ -639,6 +653,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           type: 'string',
           description: 'Optional Flock room ID to long-poll for new messages or replies.',
         },
+        channel_id: { type: 'string' },
         goal_id: {
           type: 'string',
           description: 'Optional Goal ID to long-poll for Goal task progress, attention requests, or completion.',
@@ -674,14 +689,18 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
       }
       const afterMessageId = readOptionalTrimmedString(args.after_message_id)
       const excludePeer = readOptionalTrimmedString(args.peer_id) ?? peerId
+      const sessionId = readOptionalTrimmedString(sessionIdOf(exec.agent))
       const rawTimeout =
         typeof args.timeout_secs === 'number' && Number.isFinite(args.timeout_secs)
           ? Math.floor(args.timeout_secs)
           : 55
       const timeoutSecs = Math.max(1, Math.min(1800, rawTimeout))
       const params = new URLSearchParams()
+      const channelId = readOptionalTrimmedString(args.channel_id)
+      if (channelId && !goalId) params.set('channel_id', channelId)
       if (afterMessageId !== undefined) params.set('after_message_id', afterMessageId)
       if (excludePeer !== '') params.set('exclude_peer', excludePeer)
+      if (sessionId && excludePeer === peerId) params.set('session_id', sessionId)
       params.set('timeout_secs', String(timeoutSecs))
       const httpTimeoutMs = Math.max(requestTimeoutMs, timeoutSecs * 1000 + 5_000)
       const endpoint = goalId
@@ -714,6 +733,7 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
           type: 'string',
           description: 'Room ID to read messages from.',
         },
+        channel_id: { type: 'string' },
         limit: {
           type: 'number',
           description: 'Optional maximum number of recent messages to return.',
@@ -742,7 +762,11 @@ export function createFlockToolDefinitions(options: FlockToolsOptions = {}): Too
         typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0
           ? Math.floor(args.limit)
           : undefined
-      const query = limit !== undefined ? `?limit=${limit}` : ''
+      const params = new URLSearchParams()
+      if (limit) params.set('limit', String(limit))
+      const channelId = readOptionalTrimmedString(args.channel_id)
+      if (channelId) params.set('channel_id', channelId)
+      const query = params.size ? '?' + params.toString() : ''
       const data = await fetchJson(
         `${httpUrl}/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`,
         {

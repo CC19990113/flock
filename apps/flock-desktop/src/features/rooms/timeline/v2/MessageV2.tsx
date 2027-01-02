@@ -45,10 +45,11 @@ import type {
 import type { WorkRecordHeightChange } from "../../record/view/WorkRecord";
 import type { RoomItem } from "../../stream/view";
 import type { DeliveryActions } from "../view/DeliveryGroup";
-import { copyToClipboard, openSession } from "../view/session";
+import { copyToClipboard, localSession, openSession } from "../view/session";
 import { AttachmentsBar } from "./AttachmentsBar";
 import { getTimelineV2Labels } from "./labels";
 import { resolveAvatarUrl, resolveStrictSender } from "./sender";
+import { messageReceipts, requestStage, roomDirection, stopAction, stopStatus, type RoomControl } from "./roomCoord";
 import {
   formatCompactTokens,
   formatUsageTooltip,
@@ -86,13 +87,16 @@ export interface MessageV2Props {
   sessions: SessionRef[];
   peerAvatars?: Record<string, string>;
   replyTarget?: ChatMessage;
+  sourceTarget?: ChatMessage;
   highlighted?: boolean;
   /** Whether a non-human card starts expanded (defaults to false). */
   defaultExpanded?: boolean;
   /** Thread-level expand/collapse-all signal; increments seq on every trigger. */
   expandSignal?: MessageExpandSignal | null;
   deliveries?: readonly DeliveryRecord[];
-  actions: DeliveryActions;
+  actions: DeliveryActions & { readOnly?: boolean };
+  onStopRequest?: (action: RoomControl) => void;
+  onSupplement?: (message: ChatMessage) => void;
   onReply?: (message: ChatMessage) => void;
   onJumpToMessage?: (messageId: string) => void;
   onHeightChange?: (change: WorkRecordHeightChange) => void;
@@ -108,10 +112,11 @@ const DELIVERING_STATUSES = new Set<DeliveryStatus>([
 
 function deriveCardStatus(
   isStreaming: boolean,
+  stage: ReturnType<typeof requestStage>,
   deliveries: readonly DeliveryRecord[] | undefined,
   labels: ReturnType<typeof getTimelineV2Labels>,
 ): {
-  key: "running" | "failed" | "delivering" | "completed";
+  key: "running" | "failed" | "delivering" | "completed" | "cancelled" | Exclude<typeof stage, "unknown">;
   label: string;
   color: "accent" | "danger" | "warning" | "success";
   pulse: boolean;
@@ -123,6 +128,10 @@ function deriveCardStatus(
       color: "accent",
       pulse: true,
     };
+  }
+  if (stage !== "unknown") {
+    return { key: stage, label: labels.direction.stage[stage], pulse: false,
+      color: stage === "delivered" ? "success" : stage === "failed" ? "danger" : "warning" };
   }
   if (deliveries?.some((d) => d.status === "failed")) {
     return {
@@ -139,6 +148,9 @@ function deriveCardStatus(
       color: "warning",
       pulse: false,
     };
+  }
+  if (deliveries?.some((d) => d.status === "cancelled")) {
+    return { key: "cancelled", label: labels.control.status.cancelled, color: "warning", pulse: false };
   }
   return {
     key: "completed",
@@ -174,11 +186,14 @@ export const MessageV2 = memo(function MessageV2({
   sessions,
   peerAvatars,
   replyTarget,
+  sourceTarget,
   highlighted = false,
   defaultExpanded = false,
   expandSignal = null,
-  deliveries,
+  deliveries: queueDeliveries,
   actions,
+  onStopRequest,
+  onSupplement,
   onReply,
   onJumpToMessage,
   onHeightChange,
@@ -208,6 +223,10 @@ export const MessageV2 = memo(function MessageV2({
   }, [expandSignal]);
 
   const message = item.kind === "message" ? item.message : undefined;
+  const deliveries = message ? messageReceipts(message, queueDeliveries) : queueDeliveries;
+  const stage = message ? requestStage(message) : "unknown";
+  const deliveryActions = stage === "stopped" ? { ...actions, readOnly: true } : actions;
+  const stop = message && stage !== "stopped" && onStopRequest ? stopAction(message) : undefined;
   const stream = item.kind === "stream" ? item.stream : undefined;
   const rawFromPeer = message ? message.from_peer : stream?.peer_id;
   const roomId = message ? message.room_id : stream!.room_id;
@@ -231,7 +250,8 @@ export const MessageV2 = memo(function MessageV2({
   const attachments = Array.isArray(message?.attachments)
     ? message.attachments.filter((att) => att && typeof att.name === "string")
     : [];
-  const replyToId = message?.reply_to?.trim() || "";
+  const replyToId = message?.reply_to?.trim();
+  const sourceId = message?.source_message_id?.trim();
   const textContent = stream?.text ?? message?.content ?? "";
   const { foldable, lines } = stream
     ? { foldable: false, lines: 0 }
@@ -255,18 +275,9 @@ export const MessageV2 = memo(function MessageV2({
     isAiReply && Boolean(sessionId || stream || item.steps?.length);
   const canOpenLocal =
     sender.kind === "peer" &&
-    !sender.isRemote &&
+    sender.peer?.endpoint.kind === "local" &&
     sender.harnessKind !== "cloud" &&
-    (isTauriEnv() || Boolean(sessionId));
-
-  const replyTargetSender = replyTarget
-    ? resolveStrictSender(
-        replyTarget.from_peer,
-        peers,
-        labels,
-        t.rooms.humanSender,
-      )
-    : null;
+    (isTauriEnv() ? !!localSession(sender.rawId, sessionId, peers, sessions) : !!sessionId?.trim());
 
   async function handleCopyMessage() {
     const ok = await copyToClipboard(textContent);
@@ -303,37 +314,45 @@ export const MessageV2 = memo(function MessageV2({
     }
   }
 
-  const replyQuote = replyToId ? (
-    <button
+  function referenceButton(kind: "reply" | "source", id: string, target?: ChatMessage) {
+    const label = kind === "reply" ? labels.direction.quote : labels.direction.source;
+    const author = target?.id === id ? resolveStrictSender(target.from_peer, peers, labels, t.rooms.humanSender) : null;
+    return <button
       type="button"
-      onClick={() => {
-        if (replyTarget && onJumpToMessage) onJumpToMessage(replyTarget.id);
-      }}
-      disabled={!replyTarget || !onJumpToMessage}
-      title={replyTarget ? labels.searchLocate : replyToId}
+      data-reference={kind}
+      aria-label={`${label} · ${id}`}
+      onClick={() => onJumpToMessage?.(id)}
+      disabled={!onJumpToMessage}
+      title={onJumpToMessage ? `${labels.searchLocate} · ${label}` : id}
       className={cn(
         "mb-1.5 inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-muted/60 px-2.5 py-1 text-left text-xs text-muted-foreground transition-colors",
-        replyTarget &&
-          onJumpToMessage &&
-          "cursor-pointer hover:bg-primary/10 hover:text-foreground",
+        onJumpToMessage && "cursor-pointer hover:bg-primary/10 hover:text-foreground",
       )}
     >
       <CornerUpLeft className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
-      {replyTarget && replyTargetSender ? (
+      {replyToId && sourceId && replyToId !== sourceId && <span className="shrink-0">{label}</span>}
+      {target && author ? (
         <span className="min-w-0 truncate">
           <strong className="font-semibold text-foreground/85">
-            {replyTargetSender.label}
+            {author.label}
           </strong>{" "}
-          {quoteSnippet(replyTarget.content)}
+          {quoteSnippet(target.content)}
         </span>
       ) : (
         <span className="truncate font-mono text-[11px]">
-          {replyToId.slice(0, 12)}
-          {replyToId.length > 12 ? "…" : ""}
+          {id.slice(0, 12)}
+          {id.length > 12 ? "…" : ""}
         </span>
       )}
-    </button>
-  ) : null;
+    </button>;
+  }
+
+  const replyQuote = (
+    <>
+      {replyToId && referenceButton("reply", replyToId, replyTarget)}
+      {sourceId && sourceId !== replyToId && referenceButton("source", sourceId, sourceTarget)}
+    </>
+  );
 
   const actionButtons = (
     <>
@@ -369,6 +388,14 @@ export const MessageV2 = memo(function MessageV2({
             <span className="hidden sm:inline">{labels.openInApp}</span>
           </Button>
         </span>
+      )}
+      {stop && onStopRequest && (
+        <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-[11px] text-destructive"
+          onPress={() => onStopRequest(stop)}>{labels.control.title.stop}</Button>
+      )}
+      {message?.request_id?.trim() && stage !== "stopped" && sender.isHuman && onSupplement && (
+        <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-[11px] text-primary"
+          onPress={() => onSupplement(message)}>{labels.supplement}</Button>
       )}
       {message && onReply && (
         <span title={labels.reply} className="inline-flex">
@@ -459,6 +486,7 @@ export const MessageV2 = memo(function MessageV2({
             </span>
           </div>
         </div>
+        {message && <Direction message={message} deliveries={deliveries} />}
         {notice && (
           <div role="status" className="px-2 text-[11px] text-muted-foreground">
             {notice}
@@ -470,7 +498,7 @@ export const MessageV2 = memo(function MessageV2({
               <DeliveryPill
                 key={record.id}
                 record={record}
-                actions={actions}
+                actions={deliveryActions}
               />
             ))}
           </div>
@@ -480,7 +508,7 @@ export const MessageV2 = memo(function MessageV2({
   }
 
   // Card-separated, default-collapsed AI replies (and subtle muted cards for system/unknown notices)
-  const cardStatus = deriveCardStatus(Boolean(stream), deliveries, labels);
+  const cardStatus = deriveCardStatus(Boolean(stream), stage, deliveries, labels);
   const formattedTime = formatTimestamp(timestamp, resolvedLocale);
 
   function handleToggleCard(event: MouseEvent<HTMLButtonElement>) {
@@ -658,6 +686,8 @@ export const MessageV2 = memo(function MessageV2({
         </button>
       </MessageHeader>
 
+      {message && <Direction message={message} deliveries={deliveries} />}
+
       {/* Expanded content (omitted entirely while collapsed for crisp scannability & speed) */}
       {cardOpen && (
         <MessageContent className="px-5 pb-4 pt-3.5">
@@ -733,7 +763,7 @@ export const MessageV2 = memo(function MessageV2({
                 <DeliveryPill
                   key={record.id}
                   record={record}
-                  actions={actions}
+                  actions={deliveryActions}
                 />
               ))}
             </div>
@@ -744,12 +774,65 @@ export const MessageV2 = memo(function MessageV2({
   );
 });
 
+function Direction({ message, deliveries }: {
+  message: ChatMessage;
+  deliveries?: readonly DeliveryRecord[];
+}) {
+  const { t, resolvedLocale } = usePreferences();
+  const { direction: labels, control } = getTimelineV2Labels(resolvedLocale);
+  const view = roomDirection(message, deliveries);
+  const stopped = view.stage === "stopped";
+  const purpose = resolvedLocale === "zh-CN"
+    ? { message: "发言", question: "提问", progress: "进度", handoff: "移交", answer: "成员答复", final: "最终交付", system: "系统事件" }
+    : { message: "Message", question: "Question", progress: "Progress", handoff: "Handoff", answer: "Member answer", final: "Final result", system: "System event" };
+  const list = (ids?: string[]) => ids ? ids.join(", ") || labels.none : labels.unknown;
+  const action = view.required === undefined ? labels.unknown : view.required ? labels.yes : labels.no;
+  return (
+    <details data-room-direction="" data-action-required={String(view.required ?? "unknown")}
+      data-request-stage={view.stage} data-root-request-stage={view.rootStage}
+      className="mx-3 my-1 break-words text-xs text-muted-foreground">
+      <summary className="cursor-pointer">
+        {message.purpose && <strong>{purpose[message.purpose]} · </strong>}
+        {view.actor ?? labels.unknown} → {list(view.targets)} · {labels.stage[view.stage]}
+      </summary>
+      <div className="mt-1 space-y-1">
+        {!view.actor && !view.targets && <div>{labels.noProjection}</div>}
+        <div>{labels.replyTo} {view.replyTo ?? labels.unknown} · {labels.actionFor} {list(view.actionFor)}</div>
+        {view.pendingFor && <div>{labels.pendingFor} {list(view.pendingFor)}</div>}
+        <div>{labels.required} {action} · {labels.claimedNow} {view.claimedNow === undefined
+          ? labels.unknown : view.claimedNow ? labels.claimed : labels.unclaimed}</div>
+        <div>{labels.request} {view.request ?? labels.unknown} · {labels.turn} {view.turn ?? labels.unknown}</div>
+        {message.from_session && <div>{message.from_peer} · {message.from_session}</div>}
+        {message.root_request_id && <div>{resolvedLocale === "zh-CN" ? "根请求" : "Root request"} · {message.root_request_id}
+          {view.rootStage && <> · {labels.stage[view.rootStage]}</>}</div>}
+        {message.parent_turn_id && <div>{resolvedLocale === "zh-CN" ? "父执行" : "Parent turn"} · {message.parent_turn_id}</div>}
+        {message.round_id && <div>{resolvedLocale === "zh-CN" ? "讨论轮次" : "Discussion round"} · {message.round_id}</div>}
+        {message.return_peer && <div>{resolvedLocale === "zh-CN" ? "回程" : "Return to"} · {[
+          message.return_peer, message.return_session, message.return_channel_id, message.return_message_id,
+        ].filter(Boolean).join(" · ")}</div>}
+        {view.receipts.map(d => {
+          const outcome = stopped ? stopStatus(d.status) : undefined;
+          return <div key={d.id} data-target-status={d.status} data-stop-status={outcome}>
+            {[d.target_peer, d.target_session, d.model, t.rooms.deliveryStatus[d.status] ?? labels.unknown,
+              outcome && control.stopStatus[outcome], d.remote_wait_reason || d.wait_reason, d.last_error].filter(Boolean).join(" · ")}
+          </div>;
+        })}
+        {view.missing.map(peer => (
+          <div key={peer} data-target-status="unknown" data-stop-status={stopped ? "unconfirmed" : undefined}>
+            {peer} · {stopped ? control.stopStatus.unconfirmed : labels.unknown} ({labels.noReceipt})
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 function DeliveryPill({
   record,
   actions,
 }: {
   record: DeliveryRecord;
-  actions: DeliveryActions;
+  actions: MessageV2Props["actions"];
 }) {
   const { t, resolvedLocale } = usePreferences();
   const { online, sleeping } = useDesktop();
@@ -768,7 +851,7 @@ function DeliveryPill({
     record.status === "waiting_idle" ||
     record.status === "debouncing" ||
     record.status === "dispatched";
-  const handler = canRetry
+  const handler = actions.readOnly ? undefined : canRetry
     ? actions.onRetryDelivery
     : canCancel
       ? actions.onCancelDelivery

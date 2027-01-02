@@ -89,8 +89,9 @@ function match(
   reply: string | undefined,
   history: boolean,
 ): RoomStream | undefined {
+  const channel = clean(message.channel_id) || "main";
   const candidates = Object.values(room.snapshot.liveStreams)
-    .filter(stream => stream.peer_id === message.from_peer);
+    .filter(stream => stream.peer_id === message.from_peer && (!stream.channel_id || stream.channel_id === channel));
 
   if (reply) {
     const exact = candidates.filter(stream => stream.message_id === reply);
@@ -167,13 +168,18 @@ export function createRoomStore(now: () => number = Date.now) {
     if ((!delta.kind || delta.kind === "text" || delta.kind === "thinking") &&
         (typeof delta.delta !== "string" || !delta.delta)) return;
     const request = clean(delta.message_id) || null;
-    const key = streamKey(roomId, peer_id, session_id, request);
+    const channel = clean(delta.channel_id);
+    // A request ID is unique within a room. Session-only turns need a
+    // channel discriminator when several channels share the same session.
+    const key = !request && channel ? JSON.stringify([roomId, peer_id, session_id, null, channel])
+      : streamKey(roomId, peer_id, session_id, request);
     const room = getRoom(roomId);
     if (request && room.closedRequests.has(key)) return;
 
     const { liveStreams } = room.snapshot;
     const time = now();
     const current = liveStreams[key];
+    if (current?.channel_id && channel && current.channel_id !== channel) return;
     if (!current) room.started.set(key, time);
     const next = appendDelta(current ?? {
       key, peer_id, session_id, room_id: roomId, message_id: request,
@@ -183,7 +189,7 @@ export function createRoomStore(now: () => number = Date.now) {
     const rowKey = current?.rowKey ?? `stream:${++nextTurn}:${key}`;
     room.snapshot = {
       ...room.snapshot, roomId,
-      liveStreams: { ...liveStreams, [key]: { ...next, rowKey } },
+      liveStreams: { ...liveStreams, [key]: { ...next, rowKey, ...(channel && { channel_id: channel }) } },
     };
     notify(roomId);
   }
@@ -212,6 +218,8 @@ export function createRoomStore(now: () => number = Date.now) {
     const sessionId = session ?? stream?.session_id;
     if (requestId && sessionId) {
       const key = streamKey(roomId, message.from_peer, sessionId, requestId);
+      const liveChannel = room.snapshot.liveStreams[key]?.channel_id;
+      if (liveChannel && liveChannel !== (clean(message.channel_id) || "main")) return;
       if (room.closedRequests.has(key)) return;
       room.closedRequests.set(key, id);
     }

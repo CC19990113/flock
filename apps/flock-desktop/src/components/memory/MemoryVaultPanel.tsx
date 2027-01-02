@@ -3,7 +3,12 @@ import { BookOpen, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { api, ApiError, createVaultApi } from "../../api";
 import { LearningReview } from "./LearningReview";
 import { ConflictReview } from "./ConflictReview";
+import { MemoryVaultSearch } from "./MemoryVaultSearch";
+import { noteId, noteKey } from "./vaultIdentity";
+import { RetrievalBadge, ScoreBreakdownPill } from "./MemoryRetrievalBadges";
+import type { MemoryRetrieval, MemoryScoreBreakdown } from "./memoryModelApi";
 import { Badge } from "@/components/ui/badge";
+import { ConsolidationAdvice } from "./MemoryAdvice";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -13,6 +18,7 @@ import type {
   MemoryVaultScope,
   MemoryVaultKind,
   MemoryVaultNote,
+  MemoryVaultSearchHit,
   MemoryVaultSnapshot,
   MemoryVaultSaveRequest,
   MemoryVaultUpsertResponse,
@@ -31,15 +37,19 @@ export type {
 
 const scopes = ["global", "workspace", "agent", "shared"] as const;
 const kinds = ["user", "feedback", "project", "reference"] as const;
-type RecallCard = { title?: string; digest: string; source?: string; sessionId?: string };
+type RecallCard = {
+  title?: string; digest: string; source?: string; sessionId?: string; score_breakdown?: MemoryScoreBreakdown;
+};
 type Client = (url: string, init: RequestInit) => Promise<Response>;
 type Lang = "en" | "zh";
 export interface MemoryVaultPanelProps {
+  embeddingRevision?: number;
   localWorkspaces?: readonly string[];
   client?: Client;
   online?: boolean;
   lang?: Lang;
   fallbackCards?: readonly RecallCard[];
+  fallbackRetrieval?: MemoryRetrieval;
   recallCards?: readonly RecallCard[];
 }
 
@@ -70,8 +80,7 @@ const labels = {
     reference: "参考",
   },
 };
-const noteId = (n: MemoryVaultNote) => n.id || n.key || n.slug || n.path;
-const rowKey = (n: MemoryVaultNote, index: number) => noteId(n) ?? index;
+const rowKey = (n: MemoryVaultNote, index: number) => noteKey(n) ?? index;
 const noteKind = (n: MemoryVaultNote) => n.kind ?? n.type;
 const noteBody = (n: MemoryVaultNote) => n.body ?? n.content;
 
@@ -508,6 +517,7 @@ function Outcome({ result, zh }: { result: Result; zh: boolean }) {
           "Note deleted"
         )}
       </div>
+      {report?.dry_run && <ConsolidationAdvice zh={zh} advice={report.refiner} />}
       <Warnings items={report?.warnings ?? result.warnings} />
     </>
   );
@@ -530,10 +540,12 @@ function asError(error: unknown) {
 
 export function MemoryVaultPanel({
   localWorkspaces = [],
+  embeddingRevision = 0,
   client,
   online = true,
   lang = "en",
   fallbackCards,
+  fallbackRetrieval,
   recallCards,
 }: MemoryVaultPanelProps) {
   const id = useId();
@@ -549,6 +561,7 @@ export function MemoryVaultPanel({
   const [kind, setKind] = useState<MemoryVaultKind | "all">("all");
   const [snapshot, setSnapshot] = useState<MemoryVaultSnapshot | null>(null);
   const [selection, setSelection] = useState<string | number>();
+  const [opened, setOpened] = useState<MemoryVaultSearchHit>();
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<VaultError | null>(null);
@@ -578,7 +591,12 @@ export function MemoryVaultPanel({
     }
     vault
       .vaultList(
-        {
+        opened ? {
+          id: opened.id,
+          scope: opened.scope,
+          workspace: opened.workspace ?? undefined,
+          agent: opened.agent ?? undefined,
+        } : {
           scope: scope === "all" ? undefined : scope,
           kind: kind === "all" ? undefined : kind,
         },
@@ -587,6 +605,11 @@ export function MemoryVaultPanel({
       .then(data => {
         if (read.signal.aborted) return;
         if (!Array.isArray(data?.notes) || !data.notes.every(validNote)) throw new VaultError(502, "");
+        // Never fall through to another note if an older Hub ignores the ID filter.
+        if (opened) {
+          const exact = data.notes.filter(n => n.draft !== true && noteKey(n) === noteKey(opened));
+          data = { ...data, notes: exact.length === 1 ? exact : [], total: exact.length === 1 ? 1 : 0 };
+        }
         setSnapshot({
           ...data,
           total: Math.max(count(data.total) ?? 0, data.notes.length),
@@ -605,16 +628,16 @@ export function MemoryVaultPanel({
       writing.current?.abort();
       writing.current = null;
     };
-  }, [vault, online, scope, kind, revision]);
+  }, [vault, online, scope, kind, revision, opened]);
 
   const notes =
     snapshot?.notes.filter(
-      n => (scope === "all" || n.scope === scope) && (kind === "all" || noteKind(n) === kind)
+      n => !!opened || ((scope === "all" || n.scope === scope) && (kind === "all" || noteKind(n) === kind))
     ) ?? [];
   const selected = notes.find((note, i) => rowKey(note, i) === selection) ?? notes[0];
   const confirm = !!deleteTarget && deleteTarget === selected;
-  const originalId = draft?.original && noteId(draft.original);
-  const latest = originalId && notes.find(note => noteId(note) === originalId);
+  const originalKey = draft?.original && noteKey(draft.original);
+  const latest = originalKey && notes.find(note => noteKey(note) === originalKey);
   const busy = !online || loading || !!pending || learning;
   const scoped = filteredOnly && (scope !== "all" || kind !== "all");
   const conflict = error?.status === 409 || error?.status === 412;
@@ -625,7 +648,7 @@ export function MemoryVaultPanel({
     if (!restoreAction.current || draft || confirm || pending || loading) return;
     const action = restoreAction.current;
     restoreAction.current = null;
-    const missing = action === "edit" && selection != null && selected && noteId(selected) !== selection;
+    const missing = action === "edit" && selection != null && selected && noteKey(selected) !== selection;
     const target = action === "list" || missing ? (selected ? "note0" : "new") : action;
     const trigger = document.getElementById(id + target);
     const fallback = document.getElementById(id) ?? document.getElementById(id + "vault");
@@ -641,6 +664,16 @@ export function MemoryVaultPanel({
     setResult(null);
     setCompare(!!draft?.original);
     setRevision(n => n + 1);
+  }
+
+  function openResult(hit?: MemoryVaultSearchHit) {
+    restoreAction.current = "list";
+    setLoading(true);
+    setSnapshot(null);
+    setResult(null);
+    setError(null);
+    setOpened(hit && { ...hit });
+    if (hit) setSelection(noteKey(hit));
   }
 
   function edit(original?: MemoryVaultNote) {
@@ -734,6 +767,7 @@ export function MemoryVaultPanel({
           }
           restoreAction.current = "list";
           setSelection(undefined);
+          setOpened(undefined);
           setDeleteTarget(undefined);
           setResult({ action });
         } else if (draft) {
@@ -745,10 +779,13 @@ export function MemoryVaultPanel({
           const savedId = validNote(note) && noteId(note);
           if (!savedId || (targetId && savedId !== targetId)) throw new VaultError(502, "");
           restoreAction.current = draft.original ? "edit" : "new";
-          setSelection(savedId);
+          setSelection(noteKey(note));
           setResult({ action, warnings: "note" in saved ? saved.warnings : undefined });
-          if (scope !== "all") setScope(draft.scope);
-          if (kind !== "all") setKind(draft.kind);
+          if (opened) setOpened({ ...note, id: savedId });
+          else {
+            if (scope !== "all") setScope(draft.scope);
+            if (kind !== "all") setKind(draft.kind);
+          }
           setDraft(undefined);
         }
       }
@@ -789,7 +826,7 @@ export function MemoryVaultPanel({
             {zh ? "记忆库 v2" : "Memory v2"}
           </Badge>
         </div>
-        {snapshot && !offline && (
+        {snapshot && !offline && !opened && (
           <Button
             type="button"
             size="sm"
@@ -854,6 +891,7 @@ export function MemoryVaultPanel({
               {zh ? "重试连接" : "Retry connection"}
             </Button>
           </div>
+          <RetrievalBadge retrieval={fallbackRetrieval} />
           {!cards.length && (
             <p className="text-xs text-muted-foreground">
               {zh ? "暂无召回卡片" : "No recall cards available"}
@@ -865,6 +903,7 @@ export function MemoryVaultPanel({
                 <strong className="text-xs font-semibold text-foreground">
                   {card.title || card.source || card.sessionId}
                 </strong>
+                <ScoreBreakdownPill score={card.score_breakdown} locale={lang} />
                 <div className="text-xs text-muted-foreground">{card.digest}</div>
               </article>
             ))}
@@ -872,7 +911,17 @@ export function MemoryVaultPanel({
         </div>
       ) : (
         <>
-          <div className="flex flex-col gap-2 rounded-xl bg-secondary/35 p-3">
+          <MemoryVaultSearch zh={zh} disabled={busy || locked || confirm || conflict}
+            workspaces={localWorkspaces} search={vault.vaultSearch} onOpen={openResult}
+            revision={revision + embeddingRevision} />
+          {opened ? (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <Button type="button" size="sm" variant="outline" disabled={locked} onClick={() => openResult()}>
+                {zh ? "返回筛选列表" : "Back to filtered list"}
+              </Button>
+              <span id={id + "opened"}>{[labels[lang][opened.scope], opened.workspace, opened.agent, opened.id].filter(Boolean).join(" · ")}</span>
+            </div>
+          ) : <div className="flex flex-col gap-2 rounded-xl bg-secondary/35 p-3">
             <FilterTabs
               choices={["all", ...scopes]}
               value={scope}
@@ -903,7 +952,7 @@ export function MemoryVaultPanel({
                 setDeleteTarget(undefined);
               }}
             />
-          </div>
+          </div>}
 
           {error && (
             <div
@@ -943,10 +992,10 @@ export function MemoryVaultPanel({
           )}
 
           <div
-            role="tabpanel"
+            role={opened ? "region" : "tabpanel"}
             tabIndex={0}
             id={id}
-            aria-labelledby={id + "scope" + scope + " " + id + "kind" + kind}
+            aria-labelledby={opened ? id + "opened" : id + "scope" + scope + " " + id + "kind" + kind}
             aria-busy={busy}
             className="gm-recent-section flex flex-col gap-3.5 outline-none"
           >
@@ -954,6 +1003,7 @@ export function MemoryVaultPanel({
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <strong className="font-mono text-xs font-semibold text-foreground">MEMORY.md</strong>
+                  <RetrievalBadge retrieval={snapshot.retrieval} />
                   <Age item={snapshot} zh={zh} />
                 </div>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1000,7 +1050,8 @@ export function MemoryVaultPanel({
                   <div className="flex max-h-[420px] flex-col gap-1.5 overflow-y-auto pr-0.5">
                     {!notes.length && (
                       <p role="status" className="rounded-xl bg-secondary/35 p-4 text-center text-xs text-muted-foreground">
-                        {zh ? "没有符合筛选条件的笔记" : "No notes match these filters"}
+                        {opened ? (zh ? "未找到该已发布笔记，请重新检索。" : "Published note not found. Search again.")
+                          : (zh ? "没有符合筛选条件的笔记" : "No notes match these filters")}
                       </p>
                     )}
                     {notes.map((note, i) => {
@@ -1051,6 +1102,7 @@ export function MemoryVaultPanel({
                             )}
                             <Age item={note} zh={zh} />
                           </span>
+                          <ScoreBreakdownPill score={note.score_breakdown} locale={lang} />
                         </button>
                       );
                     })}
@@ -1200,13 +1252,13 @@ export function MemoryVaultPanel({
                       </>
                     ) : (
                       <span className="text-xs text-muted-foreground">
-                        {zh ? "新建笔记以开始记录" : "Create a note to get started"}
+                        {!opened && (zh ? "新建笔记以开始记录" : "Create a note to get started")}
                       </span>
                     )}
                   </div>
                 </div>
 
-                <div className="gm-card-foot flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-3">
+                {!opened && <div className="gm-card-foot flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-3">
                   <div className="flex flex-col gap-0.5">
                     <strong className="text-xs font-semibold text-foreground">Auto-Dream</strong>
                     <span className="text-[11px] text-muted-foreground">
@@ -1275,7 +1327,7 @@ export function MemoryVaultPanel({
                             : "Apply consolidation"}
                     </Button>
                   </div>
-                </div>
+                </div>}
               </>
             )}
           </div>

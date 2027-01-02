@@ -2,11 +2,12 @@ use crate::auth::{AuthRole, SessionGraphCapability};
 use crate::goal::CallerIdentity;
 use crate::inbox::{
     DEFAULT_ANTIGRAVITY_WAIT_SECS, DEFAULT_PULL_INBOX_WAIT_SECS, MAX_WAIT_INBOX_SECS,
+    format_room_messages,
 };
 use crate::memory_v2::{
     self, ConsolidateRequest, MemoryError, MemoryVaultSnapshot, VaultNote, VaultUpsertRequest,
 };
-use crate::queue::validate_and_enqueue;
+use crate::queue::{ChannelSendRequest, validate_and_enqueue_channel};
 use crate::state::HubState;
 use axum::http;
 #[cfg(test)]
@@ -199,28 +200,16 @@ fn resolve_peer_token(state: &HubState, raw: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
-fn caller_peer_from_ctx(state: &HubState, ctx: &RequestContext<RoleServer>) -> Option<String> {
-    let parts = ctx.extensions.get::<http::request::Parts>()?;
-    let mut hdr_values = parts.headers.get_all("x-flock-peer").iter();
-    if let Some(first) = hdr_values.next() {
-        // Reject ambiguous multi-value or comma/whitespace-combined proxy headers.
-        if hdr_values.next().is_some() {
-            return None;
-        }
-        if let Ok(raw) = first.to_str() {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                if trimmed.trim_start_matches('@').is_empty()
-                    || trimmed
-                        .bytes()
-                        .any(|b| b == b',' || b.is_ascii_whitespace())
-                {
-                    return None;
-                }
-                return Some(resolve_peer_token(state, trimmed));
-            }
-        }
-    }
+fn caller_peer_from_ctx(
+    state: &HubState,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<Option<String>, ErrorData> {
+    let Some(parts) = ctx.extensions.get::<http::request::Parts>() else {
+        return Ok(None);
+    };
+    let header = crate::routes::peer_from_headers(&parts.headers).map_err(map_flock_err)?
+        .map(|peer| resolve_peer_token(state, peer));
+    let mut query_peer = None;
     if let Some(query) = parts.uri.query() {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=')
@@ -228,13 +217,22 @@ fn caller_peer_from_ctx(state: &HubState, ctx: &RequestContext<RoleServer>) -> O
             {
                 let decoded = percent_decode_query_value(v);
                 let trimmed = decoded.trim();
-                if !trimmed.is_empty() {
-                    return Some(resolve_peer_token(state, trimmed));
+                if trimmed.is_empty() {
+                    return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                        "empty peer query parameter".into(),
+                    )));
                 }
+                let peer = resolve_peer_token(state, trimmed);
+                if query_peer.is_some() || header.as_ref().is_some_and(|h| h != &peer) {
+                    return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                        "ambiguous MCP peer identity".into(),
+                    )));
+                }
+                query_peer = Some(peer);
             }
         }
     }
-    None
+    Ok(header.or(query_peer))
 }
 
 fn resolve_mcp_send_caller(
@@ -250,72 +248,49 @@ fn resolve_mcp_send_caller(
             "MCP flock_send does not allow federation callers".into(),
         )));
     }
-    let transport_peer = caller_peer_from_ctx(state, ctx);
+    let transport_peer = caller_peer_from_ctx(state, ctx)?;
     let param_peer = params_from_peer
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|raw| resolve_peer_token(state, raw));
 
-    match role {
-        AuthRole::Peer => {
-            if transport_peer
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("human"))
-                || param_peer
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case("human"))
-            {
-                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
-                    "peer credentials cannot claim human identity over /mcp".into(),
-                )));
-            }
-            if let (Some(tp), Some(pp)) = (transport_peer.as_deref(), param_peer.as_deref())
-                && tp != pp
-            {
-                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
-                    "from_peer must match x-flock-peer / ?peer=".into(),
-                )));
-            }
-        }
-        AuthRole::Admin => {
-            if transport_peer
-                .as_deref()
-                .is_some_and(|p| !p.eq_ignore_ascii_case("human"))
-                && param_peer
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case("human"))
-            {
-                return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
-                    "non-human peer context cannot claim human identity in from_peer".into(),
-                )));
-            }
-        }
-        AuthRole::Federation => unreachable!(),
+    if let (Some(transport), Some(param)) = (transport_peer.as_deref(), param_peer.as_deref())
+        && transport != param
+    {
+        return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+            "from_peer must match x-flock-peer / ?peer=".into(),
+        )));
+    }
+    let session_id = params_from_session.map(str::trim).filter(|sid| !sid.is_empty());
+    let session_owner = session_id
+        .map(|sid| {
+            state.store.find_unique_peer_by_session(
+                sid,
+                params_room_id.map(str::trim).filter(|s| !s.is_empty()),
+            )
+        })
+        .transpose()
+        .map_err(map_flock_err)?
+        .flatten();
+    let resolved = transport_peer.or(param_peer).or_else(|| session_owner.clone());
+    if let (Some(session_id), Some(owner)) = (session_id, session_owner)
+        && resolved.as_deref() != Some(owner.as_str())
+    {
+        return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+            format!("from_session '{session_id}' belongs to peer '{owner}', which does not match the caller identity"),
+        )));
     }
 
-    let resolved = match role {
-        AuthRole::Peer => transport_peer.or(param_peer),
-        AuthRole::Admin => param_peer.or(transport_peer),
-        AuthRole::Federation => unreachable!(),
-    }
-    .or_else(|| {
-        let sid = params_from_session
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let room_hint = params_room_id.map(str::trim).filter(|s| !s.is_empty());
-        state
-            .store
-            .find_unique_peer_by_session(sid, room_hint)
-            .ok()
-            .flatten()
-    });
-
-    resolved.ok_or_else(|| {
+    let peer = resolved.ok_or_else(|| {
         ErrorData::invalid_params(
             "missing peer identity: connect to /mcp?peer=<peer_id>, provide x-flock-peer header, or pass from_peer (MCP never defaults to human)",
             None,
         )
-    })
+    })?;
+    if peer == "human" && role == AuthRole::Admin && session_id.is_none() {
+        return Ok(peer);
+    }
+    crate::routes::registered_message_peer(state, &peer).map_err(map_flock_err)
 }
 
 fn auth_role_from_ctx(ctx: &RequestContext<RoleServer>) -> AuthRole {
@@ -345,7 +320,7 @@ fn mcp_gateway_caller(
             "MCP gateway does not allow federation callers".into(),
         )));
     }
-    let peer_id = caller_peer_from_ctx(state, ctx);
+    let peer_id = caller_peer_from_ctx(state, ctx)?;
     if role != AuthRole::Admin && peer_id.is_none() {
         return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
             "MCP peer identity is required for non-admin callers".into(),
@@ -359,7 +334,7 @@ fn goal_caller_from_mcp_ctx(
     ctx: &RequestContext<RoleServer>,
 ) -> Result<CallerIdentity, ErrorData> {
     let role = auth_role_from_ctx(ctx);
-    let Some(peer_raw) = caller_peer_from_ctx(state, ctx) else {
+    let Some(peer_raw) = caller_peer_from_ctx(state, ctx)? else {
         return Err(ErrorData::invalid_params(
             "missing peer identity: connect to /mcp?peer=<peer_id> or provide x-flock-peer header (MCP never defaults to human)",
             None,
@@ -394,6 +369,11 @@ fn map_flock_err(err: flock_core::FlockError) -> ErrorData {
         flock_core::FlockError::NotFound(msg) => {
             ErrorData::invalid_params(msg, Some(json!({ "code": "not_found" })))
         }
+        flock_core::FlockError::Conflict(msg) => ErrorData::new(
+            ErrorCode(-32010),
+            format!("conflict: {msg}"),
+            Some(json!({ "code": "conflict", "http_status": 409 })),
+        ),
         flock_core::FlockError::ModuleRequired {
             module,
             message,
@@ -1041,7 +1021,7 @@ pub struct McpAttachment {
 pub struct McpTargetRoute {
     /// Target peer ID or configured alias (e.g. "dsh", "antigravity", "chatgpt", "claude" or alias "cc", "grok", "codebuddy_cn", "zcode" / "zc", "qoder" / "qodercli", "kimi" / "kimi-code", "pi" / "pi-code" / "pi-agent" / "pi-coding-agent", or "human" when replying directly to a human-initiated room message).
     pub peer_id: String,
-    /// Session routing strategy. For a new code or repository task, pass {"kind":"new","cwd":"/abs/path"} or an explicit {"kind":"existing","session_id":"..."}. For a reply to an existing room message via `reply_to`, omit this field to use automatic reply affinity, or pass {"kind":"existing","session_id":"<sender_session_id>"}. Never pass {"kind":"new"} when replying.
+    /// Session routing strategy. For a new code or repository task, pass {"kind":"new","cwd":"/abs/path"} or an explicit {"kind":"existing","session_id":"..."}. For a reply to an existing room message via `reply_to`, omit this field to use automatic reply affinity, or pass {"kind":"existing","session_id":"<sender_session_id>"}. Use {"kind":"new","cwd":"/abs/path"} to explicitly start a separate working session.
     #[serde(default)]
     pub session_strategy: Option<Value>,
     /// Optional per-invocation model override passed to the harness CLI/RPC without modifying any local config files. Omit (or pass empty string) to keep the harness default. Supported: chatgpt, claude, pi, kimi, qoder, codebuddy_cn, grok, antigravity (CLI mode). Rejected on dsh_desktop, zcode, and antigravity app_only.
@@ -1060,6 +1040,12 @@ pub struct SendParams {
     /// Optional room ID to continue an existing conversation thread.
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Existing channel in this room. Defaults to main; replies inherit their parent's channel.
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    /// Explicit participant set (peer IDs/aliases, excluding human). Selects or creates a room-readable channel; targets only control whom to wake.
+    #[serde(default)]
+    pub channel_peers: Option<Vec<String>>,
     /// Concise descriptive conversation title chosen by the AI (e.g. "Fix Flock topbar zoom"). Provide when starting a new room or naming a room with a placeholder title.
     #[serde(default)]
     pub room_title: Option<String>,
@@ -1070,6 +1056,15 @@ pub struct SendParams {
     /// Optional message ID being replied to.
     #[serde(default)]
     pub reply_to: Option<String>,
+    /// Source for a handoff into another channel of the same room. Do not use reply_to across channels.
+    #[serde(default)]
+    pub parent_message_id: Option<String>,
+    /// Stable discussion topic within the same root request. Reuse it for reciprocal handoffs.
+    #[serde(default)]
+    pub round_topic: Option<String>,
+    /// message, question, progress, handoff, answer or final. A final must address the source of this execution.
+    #[serde(default)]
+    pub purpose: Option<String>,
     /// Optional structured attachments.
     #[serde(default)]
     pub attachments: Option<Vec<McpAttachment>>,
@@ -1079,9 +1074,37 @@ pub struct SendParams {
 pub struct RoomHistoryParams {
     /// Room ID to inspect.
     pub room_id: String,
+    /// Optional channel filter. Omit for all room-visible messages across channels.
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    /// Fetch a single source message in the room, optionally checking its channel.
+    #[serde(default)]
+    pub message_id: Option<String>,
+    /// Read the next page after this message in chronological order.
+    #[serde(default)]
+    pub after_message_id: Option<String>,
+    /// Read an earlier page ending just before this message.
+    #[serde(default)]
+    pub before_message_id: Option<String>,
     /// Maximum number of recent messages to return (default 50).
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomSummaryOperation {
+    Get,
+    Set,
+    Clear,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RoomSummaryParams {
+    pub operation: RoomSummaryOperation,
+    pub room_id: String,
+    #[serde(flatten)]
+    pub fields: crate::routes::RoomSummaryRequest,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1105,12 +1128,15 @@ pub struct ReportStatusParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WaitInboxParams {
-    /// Optional Antigravity conversation/session ID to listen on (Antigravity native background wakeup; also receives Goal attention wakeups for Goals created by this session).
+    /// Required for native Antigravity inbox waits and to claim deliveries bound to a session. Room and goal observers may omit it.
     #[serde(default)]
     pub session_id: Option<String>,
     /// Optional Flock room ID to long-poll for new replies from other peers (supported for all peers: Antigravity, DSH, Codex, Claude, Grok, CodeBuddy CN, ZCode, Qoder, Kimi Code, and Pi).
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Room channel to wait on (defaults to main). The anchor must be in this channel.
+    #[serde(default)]
+    pub channel_id: Option<String>,
     /// Optional Goal ID to long-poll for Goal progress, task completions, attention/approval requests, or terminal completion across all peers.
     #[serde(default)]
     pub goal_id: Option<String>,
@@ -2253,7 +2279,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). Supports optional per-target `model` override (passed per invocation via CLI/RPC without modifying any local config file; omit to keep the harness default). For a new code or repository task, use session_strategy={\"kind\":\"new\",\"cwd\":\"/abs/path\"} or {\"kind\":\"existing\",\"session_id\":\"...\"}. For a reply to an existing room message, include room_id and reply_to, omit session_strategy for automatic reply affinity, or use {\"kind\":\"existing\",\"session_id\":\"<sender_session_id>\"}. Never use {\"kind\":\"new\"} for replies. Responses include `hints` when workspace info is missing."
+        description = "Send a non-blocking message to one or more Flock peer targets (by peer ID or alias, or \"human\"). Supports optional per-target `model` override (passed per invocation via CLI/RPC without modifying any local config file; omit to keep the harness default). For a new code or repository task, use session_strategy={\"kind\":\"new\",\"cwd\":\"/abs/path\"} or {\"kind\":\"existing\",\"session_id\":\"...\"}. For a reply to an existing room message, include room_id and reply_to, omit session_strategy for automatic reply affinity, or use {\"kind\":\"existing\",\"session_id\":\"<sender_session_id>\"}. For a transfer to a different channel, pass parent_message_id and optional round_topic without reply_to. Responses include `hints` when workspace info is missing."
     )]
     pub async fn flock_send(
         &self,
@@ -2294,51 +2320,88 @@ impl FlockMcpServer {
                 .collect()
         });
 
-        let resp = validate_and_enqueue(
+        let resp = validate_and_enqueue_channel(
             &self.state,
-            SendMessageRequest {
-                from_peer: Some(from_peer),
-                from_session: params.from_session,
-                room_id: params.room_id,
-                room_title: params.room_title,
-                targets,
-                content: params.content,
-                reply_to: params.reply_to,
-                attachments,
+            ChannelSendRequest {
+                channel_id: params.channel_id,
+                channel_peers: params.channel_peers,
+                parent_message_id: params.parent_message_id,
+                round_topic: params.round_topic,
+                purpose: params.purpose,
+                request: SendMessageRequest {
+                    from_peer: Some(from_peer),
+                    from_session: params.from_session,
+                    room_id: params.room_id,
+                    room_title: params.room_title,
+                    targets,
+                    content: params.content,
+                    reply_to: params.reply_to,
+                    attachments,
+                },
             },
         )
         .await
         .map_err(map_flock_err)?;
 
-        json_result(
-            serde_json::to_value(&resp)
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
-        )
+        json_result(crate::routes::channel_send_payload(&self.state, &resp).map_err(map_flock_err)?)
     }
 
     #[tool(description = "Fetch recent message history and room metadata for a Flock room.")]
     pub async fn flock_room_history(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<RoomHistoryParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let room = self
-            .state
-            .store
-            .get_room(&params.room_id)
-            .map_err(map_flock_err)?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(format!("unknown room '{}'", params.room_id), None)
-            })?;
-        let limit = params.limit.unwrap_or(50).clamp(1, 500);
-        let messages = self
-            .state
-            .store
-            .list_room_messages(&params.room_id, limit)
-            .map_err(map_flock_err)?;
-        json_result(json!({
-            "room": room,
-            "messages": messages,
-        }))
+        let observer = caller_peer_from_ctx(&self.state, &ctx)?;
+        let history = crate::routes::room_history(
+            &self.state,
+            &params.room_id,
+            crate::routes::RoomMessagesQuery {
+                message_id: params.message_id,
+                after_message_id: params.after_message_id,
+                before_message_id: params.before_message_id,
+                channel_id: params.channel_id,
+                limit: Some(params.limit.unwrap_or(50)),
+            },
+            observer.as_deref(),
+        )
+        .map_err(map_flock_err)?;
+        json_result(history)
+    }
+
+    #[tool(
+        description = "Get, set or clear a room summary. Set requires content. Supply source_message_id as evidence and the current summary_rev as base_rev, including after a clear. Only human or the coordinator can publish a round conclusion. Other members may send a proposal via flock_send. Retry the same edit with its original idempotency_key."
+    )]
+    pub async fn flock_room_summary(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<RoomSummaryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let role = auth_role_from_ctx(&ctx);
+        let room = match params.operation {
+            RoomSummaryOperation::Get => {
+                if role == AuthRole::Federation {
+                    return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                        "federation credentials cannot access local room summaries".into(),
+                    )));
+                }
+                crate::routes::lookup_room(&self.state, &params.room_id)
+            }
+            RoomSummaryOperation::Set | RoomSummaryOperation::Clear => {
+                let peer = caller_peer_from_ctx(&self.state, &ctx)?;
+                crate::routes::write_room_summary(
+                    &self.state,
+                    &params.room_id,
+                    role,
+                    peer.as_deref(),
+                    params.fields,
+                    params.operation == RoomSummaryOperation::Clear,
+                )
+                .await
+            }
+        }
+        .map_err(map_flock_err)?;
+        json_result(json!(room))
     }
 
     #[tool(
@@ -2447,7 +2510,7 @@ impl FlockMcpServer {
     }
 
     #[tool(
-        description = "Long-poll wait for incoming Flock messages or Goal progress. Supports ALL peers: pass `goal_id` (or `room_id` + optional `after_message_id`) to wait for Goal events or room replies (returns `status_snapshot` on timeout so long tasks can safely re-arm), omit both on Antigravity for native `session_id` background wakeup (300s default, up to 1800s), or omit on other peers for pull-inbox."
+        description = "Long-poll wait for incoming Flock messages or Goal progress. Supports ALL peers: pass `goal_id` (or `room_id` + optional `after_message_id`) to wait for Goal events or room replies (returns `status_snapshot` on timeout so long tasks can safely re-arm), omit both and supply the exact Antigravity `session_id` for native background wakeup (300s default, up to 1800s), or omit on other peers for pull-inbox."
     )]
     pub async fn flock_wait_inbox(
         &self,
@@ -2464,14 +2527,29 @@ impl FlockMcpServer {
             .active_waiters
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _waiter_guard = ActiveWaiterGuard(Arc::clone(&self.state.active_waiters));
+        if params.channel_id.is_some()
+            && (params.room_id.as_deref().is_none_or(|r| r.trim().is_empty())
+                || params.goal_id.as_deref().is_some_and(|g| !g.trim().is_empty()))
+        {
+            return Err(ErrorData::invalid_params("channel_id requires a room wait", None));
+        }
 
-        let caller_peer = params
+        let declared_peer = params
             .peer_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|raw| resolve_peer_token(&self.state, raw))
-            .or_else(|| caller_peer_from_ctx(&self.state, &ctx));
+            .map(|raw| resolve_peer_token(&self.state, raw));
+        let transport_peer = caller_peer_from_ctx(&self.state, &ctx)?;
+        if auth_role_from_ctx(&ctx) == AuthRole::Federation
+            || matches!((&declared_peer, &transport_peer), (Some(declared), Some(transport)) if declared != transport)
+        {
+            return Err(map_flock_err(flock_core::FlockError::PermissionDenied(
+                "peer_id must match the authorized MCP caller".into(),
+            )));
+        }
+        let caller_peer = transport_peer.or(declared_peer);
+        self.state.hub_inbox.attach_delivery_state(&self.state).map_err(map_flock_err)?;
 
         if let Some(goal_id) = params
             .goal_id
@@ -2509,19 +2587,23 @@ impl FlockMcpServer {
                 let recent = self
                     .state
                     .store
-                    .list_room_messages(&detail.goal.room_id, 5)
+                    .list_room_messages_in_channel(&detail.goal.room_id, flock_core::MAIN_CHANNEL_ID, 5)
                     .unwrap_or_default();
                 return json_result(json!({
                     "goal_id": detail.goal.id,
                     "room_id": detail.goal.room_id,
                     "peer_id": caller_peer,
                     "timed_out": false,
-                    "messages": format_wait_messages(&recent),
+                    "messages": format_room_messages(
+                        &self.state.store,
+                        &recent,
+                        caller_peer.as_deref(),
+                    ),
                     "goal": crate::inbox::compact_goal_snapshot(&detail),
                 }));
             }
 
-            let res = self
+            let mut res = self
                 .state
                 .hub_inbox
                 .wait_room_messages(
@@ -2534,26 +2616,14 @@ impl FlockMcpServer {
                 )
                 .await
                 .map_err(map_flock_err)?;
-            if !res.messages.is_empty()
-                && let Some(ref peer_id) = caller_peer
-            {
-                let ids: Vec<String> = res.messages.iter().map(|m| m.id.clone()).collect();
-                crate::inbox::ack_consumed_room_deliveries(
-                    &self.state,
-                    peer_id,
-                    params.session_id.as_deref(),
-                    &detail.goal.room_id,
-                    &ids,
-                )
-                .await;
-            }
+            res.acknowledge(&self.state, flock_core::MAIN_CHANNEL_ID, params.session_id.as_deref()).await;
             let latest_detail = self
                 .state
                 .store
                 .get_goal_detail(goal_id)
                 .map_err(map_flock_err)?
                 .unwrap_or(detail);
-            let messages = format_wait_messages(&res.messages);
+            let messages = res.formatted(&self.state.store);
             let mut payload = json!({
                 "goal_id": latest_detail.goal.id,
                 "room_id": latest_detail.goal.room_id,
@@ -2591,12 +2661,14 @@ impl FlockMcpServer {
                 .timeout_secs
                 .unwrap_or(default_secs)
                 .clamp(1, MAX_WAIT_INBOX_SECS);
-            let res = self
+            let channel_id = params.channel_id.as_deref().unwrap_or(flock_core::MAIN_CHANNEL_ID);
+            let mut res = self
                 .state
                 .hub_inbox
-                .wait_room_messages(
+                .wait_room_messages_in_channel(
                     &self.state.store,
                     room_id,
+                    channel_id,
                     caller_peer.as_deref(),
                     params.session_id.as_deref(),
                     params.after_message_id.as_deref(),
@@ -2604,30 +2676,20 @@ impl FlockMcpServer {
                 )
                 .await
                 .map_err(map_flock_err)?;
-            if !res.messages.is_empty()
-                && let Some(ref peer_id) = caller_peer
-            {
-                let ids: Vec<String> = res.messages.iter().map(|m| m.id.clone()).collect();
-                crate::inbox::ack_consumed_room_deliveries(
-                    &self.state,
-                    peer_id,
-                    params.session_id.as_deref(),
-                    room_id,
-                    &ids,
-                )
-                .await;
-            }
-            let messages = format_wait_messages(&res.messages);
+            res.acknowledge(&self.state, channel_id, params.session_id.as_deref()).await;
+            let messages = res.formatted(&self.state.store);
             let mut payload = json!({
                 "room_id": res.room_id,
+                "channel_id": channel_id,
                 "peer_id": res.peer_id,
                 "timed_out": res.timed_out,
                 "messages": messages,
             });
             if res.timed_out {
-                let snapshot = crate::inbox::build_room_wait_snapshot(
+                let snapshot = crate::inbox::build_channel_wait_snapshot(
                     &self.state,
                     room_id,
+                    channel_id,
                     caller_peer.as_deref(),
                 )
                 .await;
@@ -2648,9 +2710,9 @@ impl FlockMcpServer {
             let res = self
                 .state
                 .hub_inbox
-                .wait_peer_inbox(peer, timeout_secs)
+                .wait_local_pull(&self.state, peer, params.session_id.as_deref(), timeout_secs)
                 .await;
-            let messages = format_wait_messages(&res.messages);
+            let messages = res.formatted(&self.state.store);
             return json_result(json!({
                 "peer_id": res.peer_id,
                 "timed_out": res.timed_out,
@@ -2658,27 +2720,34 @@ impl FlockMcpServer {
             }));
         }
 
+        // Native waits consume a session's messages. The most recently active
+        // session may belong to another window, so it cannot identify this caller.
+        let session_id = params
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty() && !flock_core::is_new_session_key(sid))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "native Antigravity inbox requires an explicit session_id; use room_id or goal_id to observe without claiming a session",
+                    None,
+                )
+            })?;
         let adapter = self.state.antigravity_adapter();
-        let session_id = match params.session_id.as_deref() {
-            Some(sid) => sid.to_string(),
-            None => resolve_latest_antigravity_session(&self.state, &adapter)
-                .await
-                .ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        "session_id was omitted and no active Antigravity session is registered yet; pass session_id explicitly or pass room_id/goal_id for room/goal waiting",
-                        None,
-                    )
-                })?,
-        };
         let timeout_secs = params
             .timeout_secs
             .unwrap_or(DEFAULT_ANTIGRAVITY_WAIT_SECS)
             .clamp(1, MAX_WAIT_INBOX_SECS);
         let resp = adapter
-            .wait_inbox(&session_id, timeout_secs)
+            .wait_inbox(session_id, timeout_secs)
             .await
             .map_err(map_flock_err)?;
-        let messages = format_wait_messages(&resp.messages);
+        let messages = crate::inbox::format_native_messages(
+            &self.state.store,
+            &resp.messages,
+            "antigravity",
+            &resp.session_id,
+        );
         let mut payload = json!({
             "session_id": resp.session_id,
             "timed_out": resp.timed_out,
@@ -2847,7 +2916,7 @@ impl FlockMcpServer {
                 let wait_cursor = self
                     .state
                     .store
-                    .list_room_messages(&detail.goal.room_id, 1)
+                    .list_room_messages_in_channel(&detail.goal.room_id, flock_core::MAIN_CHANNEL_ID, 1)
                     .ok()
                     .and_then(|mut v| v.pop())
                     .map(|m| m.id);
@@ -3094,7 +3163,7 @@ impl FlockMcpServer {
                 )
             })?,
         };
-        let peer_id = caller_peer_from_ctx(&self.state, &ctx)
+        let peer_id = caller_peer_from_ctx(&self.state, &ctx)?
             .or_else(|| {
                 params
                     .from_peer
@@ -3453,7 +3522,7 @@ fn compact_goal_detail_json(detail: &flock_core::GoalDetail) -> Value {
     })
 }
 
-const MCP_INSTRUCTIONS: &str = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context', workspace='<full path or configured Vault partition>'). Search published local rules with flock_memory(action='index', mode='vault', query='...', workspace='<path or partition>'). Use mode='combined' with an exact absolute workspace for separate history evidence. Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools.";
+const MCP_INSTRUCTIONS: &str = "Flock multi-harness communication hub & unified MCP gateway. Use flock_roster (check inbound_mode: push_gui | push_cli | pull_inbox), flock_list_sessions, flock_send, flock_wait_inbox (goal_id, room_id + after_message_id, or Antigravity session_id, includes status_snapshot on timeout), flock_room_history, flock_room_summary, flock_report_status, and flock_request_approval. Start a new session with flock_memory(action='context', workspace='<full path or configured Vault partition>'). Search published local rules with flock_memory(action='index', mode='vault', query='...', workspace='<path or partition>'). Use mode='combined' with an exact absolute workspace for separate history evidence. Use claude-mem style progressive retrieval with flock_memory actions or flock_sessiongraph operations: L1 index/recall (sessionId + startSeq/endSeq) → L2 timeline → L3 details/session (session_id, around_seq or start_seq/end_seq, fold_tools=true, max_chars) → L4 evidence/event with seq=eventSeq only for exact evidence. Use node=all explicitly to include remote machines. Manage local Markdown notes via vault_list, vault_save, vault_delete and vault_consolidate (preview with dry_run=true). Use flock_goal (create/get/report/control Goal DAGs), flock_schedule (create/list/get/update/delete/run_now/runs for room schedules), flock_worktree (create/list/status/merge/remove/gc local Git worktrees), flock_workspace (cross-machine projection preview/seed/status/diff/apply/rollback/storage/cleanup), and flock_mcp_list / flock_mcp_schema / flock_mcp_call for managed tools.";
 
 #[tool_handler]
 impl rmcp::ServerHandler for FlockMcpServer {
@@ -3511,7 +3580,8 @@ impl rmcp::ServerHandler for FlockMcpServer {
         let started = std::time::Instant::now();
         let timestamp_ms = now_unix_ms();
         let tool_name = request.name.to_string();
-        let caller_peer = caller_peer_from_ctx(&self.state, &context);
+        // Reject malformed transport identities before dispatch or command-log side effects.
+        let caller_peer = caller_peer_from_ctx(&self.state, &context)?;
         // Keep the audit record without copying private notes or retrieved context into logs.
         let memory_call = tool_name == "flock_memory";
         let args_json = request
@@ -3622,23 +3692,6 @@ fn extract_mcp_tool_outcome(
         Ok(_) => (true, 0, String::new(), None),
         Err(err) => (false, 1, String::new(), Some(err.message.to_string())),
     }
-}
-
-fn format_wait_messages(messages: &[flock_core::ChatMessage]) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|m| {
-            json!({
-                "room_id": m.room_id,
-                "message_id": m.id,
-                "from_peer": m.from_peer,
-                "from_session": m.from_session,
-                "content": m.content,
-                "reply_to": m.reply_to,
-                "created_at": m.created_at,
-            })
-        })
-        .collect()
 }
 
 async fn resolve_latest_antigravity_session(
@@ -5793,6 +5846,16 @@ srv.shutdown()
                 .unwrap_err(),
         );
 
+        for reserved in [crate::goal::GOAL_SYSTEM_PEER, "goal-system"] {
+            let ctx = request_ctx_with_uri(&base, "/mcp", AuthRole::Peer, &[]);
+            assert_permission_denied(
+                server
+                    .flock_send(ctx, Parameters(make_params(Some(reserved), None)))
+                    .await
+                    .unwrap_err(),
+            );
+        }
+
         // 6. Percent-encoded ?peer= query resolves canonically (not human).
         let encoded_ctx = request_ctx_with_uri(&base, "/mcp?peer=cb%5Falias", AuthRole::Peer, &[]);
         let res = server
@@ -5810,7 +5873,22 @@ srv.shutdown()
         assert_eq!(msg.from_peer, "codebuddy_cn");
 
         // 7. Missing header/query/from_peer BUT unique from_session infers peer instead of human.
+        // Session inference must not give a non-member access to an existing room.
         let session_ctx = request_ctx_with_uri(&base, "/mcp", AuthRole::Peer, &[]);
+        assert_permission_denied(
+            server
+                .flock_send(
+                    session_ctx.clone(),
+                    Parameters(make_params(None, Some("sid-chatgpt-only"))),
+                )
+                .await
+                .unwrap_err(),
+        );
+        server
+            .state
+            .store
+            .add_room_members(&msg.room_id, &["chatgpt".into()])
+            .unwrap();
         let res = server
             .flock_send(
                 session_ctx,

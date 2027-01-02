@@ -107,6 +107,16 @@ pub async fn spawn_sidecar(
         .arg("--token")
         .arg(&token);
     if id == ModuleId::Memory {
+        // Managed peer reviews use a private request-scoped Hub callback.
+        // Never inherit a caller's operator or worker identity. An absent
+        // callback must not fall through to a different local daemon.
+        cmd.env_remove("FLOCK_ADMIN_TOKEN")
+            .env_remove("FLOCK_AUTH_TOKEN")
+            .env_remove("FLOCK_WORKER_PEER")
+            // Older binaries ignore the managed flag and otherwise try the
+            // default daemon even when the parent Hub uses a different port.
+            .env("FLOCK_ADDR", "disabled")
+            .env("FLOCK_MEMORY_MANAGED", "1");
         cmd.arg("--flock-home").arg(flock_home);
         if let Some(db) = sessiongraph_db {
             cmd.arg("--sessiongraph-db").arg(db);

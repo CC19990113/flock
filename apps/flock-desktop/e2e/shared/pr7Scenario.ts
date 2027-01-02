@@ -1,6 +1,6 @@
 import type { Locator, Page } from "@playwright/test";
 import { expect, type Desktop } from "./desktop";
-import { visit } from "./navigation";
+import { settle } from "./navigation";
 import { getMessages } from "../../src/i18n";
 import { SOURCES, type SearchMode } from "../../src/components/memory/memoryUtils";
 import { federation, goal, message, peer, room, status } from "../../tests/ui/shared/data";
@@ -55,11 +55,13 @@ export function gate() {
 export const { app, sessiongraph: sg, wizard } = getMessages("en");
 export const graphPath = "/api/v1/sessiongraph";
 export const button = (root: Page | Locator, name: string) => root.getByRole("button", { name, exact: true });
-export const pane = (page: Page) => page.locator(".gm-inspector-pane");
+export const pane = (page: Page) => page.locator(".gm-workbench aside").filter({
+  has: button(page, sg.inspectorCloseBtn),
+});
 export const input = (page: Page) => page.locator(".gm-search-input");
 export const feed = (page: Page) => page.locator(".gm-feed-pane");
 export const rows = (page: Page, mode: SearchMode | "timeline" = "recall") => page.locator({
-  recall: ".gm-recall-card", search: ".gm-hit-card", touched: ".gm-file-trail-card", timeline: ".gm-recent-card",
+  recall: ".gm-recall-card", search: ".gm-hit-card", touched: ".gm-feed-pane .gm-card-list article", timeline: ".gm-recent-card",
 }[mode]);
 
 export async function choose(page: Page, label: string, name: string) {
@@ -79,6 +81,7 @@ export async function submit(page: Page, query = "build", mode: SearchMode = "re
   else await modeButton(page, mode);
 }
 
+export const sourceStrip = (page: Page) => feed(page).getByRole("group", { name: sg.sourceLabel, exact: true });
 export const bySource = (): SessionGraphSourceStat[] => SOURCES.map((source, i) => ({
   source, sessions: 2 * (i + 1), entries: 20 * (i + 1), digests: i + 1,
 }));
@@ -90,13 +93,14 @@ export const discovery = (): SessionGraphSourceDiscovery[] => bySource().map((ro
   root_path: "/demo/" + row.source, total_bytes: 512, session_count: row.sessions, workspaces_sample: ["/demo"],
 }));
 export const progress = (run_id: string, phase = "parsing"): SessionGraphProgressPayload => ({
-  run_id, phase, total_sessions: 110, processed_sessions: phase === "done" ? 110 : 55,
-  entries_indexed: 550, elapsed_ms: 400, recent_items: [run_id + " progress"],
+  run_id, phase, total_sessions: 132, processed_sessions: phase === "done" ? 132 : 66,
+  entries_indexed: phase === "done" ? 1320 : 660, elapsed_ms: 400, recent_items: [run_id + " progress"],
   per_source: per_source().map(row => phase === "done" ? { ...row, status: phase, processed: row.discovered } : row),
 });
 
 export const initialSetup = { initialized: false, enabled_sources: [], updated_at: 0, syncing: false };
 export function setupWizard(desktop: Desktop) {
+  mockMemoryShell(desktop);
   desktop.http.set("GET " + graphPath + "/setup", () => ({ json: initialSetup }));
   desktop.http.set("GET " + graphPath + "/discover", () => ({ json: { sources: discovery() } }));
 }
@@ -136,11 +140,45 @@ const unavailable = (operation: Operation, status: Fault) => ({
   status, json: { error: operation + " unavailable (" + status + ")" },
 });
 
+export async function openMemoryPanel(page: Page) {
+  await button(page, "Open Settings Center").click();
+  await button(page.getByRole("dialog"), "Memory").click();
+}
+
+export async function visitMemorySettings(page: Page) {
+  await openMemoryPanel(page);
+  await expect(page.locator(".gm-workbench")).toBeVisible();
+  await settle(page);
+}
+
+export function mockMemoryShell(desktop: Desktop, peers = [peer]) {
+  for (const endpoint of ["schedules", "approvals"]) {
+    desktop.http.set("GET /api/v1/" + endpoint, () => ({ json: [] }));
+  }
+  desktop.native.set("report_frontend", () => null);
+  desktop.http.set("GET /api/v1/github/reminders", () => ({ json: { items: [] } }));
+  desktop.http.set("GET /api/v1/rooms/room-a/usage", () => ({ json: {
+    room_id: "room-a", message_count: 0, input_tokens: 0, output_tokens: 0,
+    cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0, estimated_count: 0, by_peer: {},
+  } }));
+  for (const peer of peers) {
+    desktop.http.set("GET /api/v1/peers/" + peer.id + "/models", () => ({ json: {
+      peer_id: peer.id, harness_kind: peer.harness_kind, supports_model_override: false, models: [],
+    } }));
+  }
+  desktop.http.set("GET /api/v1/modules", () => ({
+    json: [{ id: "memory", installed: true, enabled: true, running: true, installing: false,
+      descriptor: { id: "memory", display_name: "Memory v2", description: "Vault", cli_aliases: [], dependencies: [],
+        npm_package: "@flock-hub/memory", binary_name: "flock-memory", standalone_capable: true, mcp_tools: ["flock_memory"] },
+      update_available: false, existing_data_detected: false }],
+  }));
+}
+
 export async function openMemory(desktop: Desktop, options: ScenarioOptions = {}, width = 1440) {
   const scenario = new MemoryScenario(desktop, "normal", { tool: true, ...options });
-  await desktop.page.setViewportSize({ width, height: 900 });
+  await desktop.page.setViewportSize({ width, height: width < 1024 ? 660 : 900 });
   await desktop.open({ preferences: { locale: "en" } });
-  await visit(desktop.page, "sessiongraph");
+  await visitMemorySettings(desktop.page);
   await expect(desktop.page.locator(".gm-workbench")).toBeVisible();
   return scenario;
 }
@@ -148,7 +186,7 @@ export async function openMemory(desktop: Desktop, options: ScenarioOptions = {}
 export async function inspect(desktop: Desktop, options: ScenarioOptions = {}) {
   const scenario = await openMemory(desktop, options);
   await submit(desktop.page);
-  await expect(pane(desktop.page).locator(".gm-transcript")).toContainText("Local anchor");
+  await expect(pane(desktop.page).getByText("Local anchor", { exact: true })).toBeVisible();
   return scenario;
 }
 
@@ -174,6 +212,7 @@ export class MemoryScenario {
     this.faults = { ...options.faults };
     this.failOnce = options.failOnce ? { ...options.failOnce } : false;
     this.vault = new VaultMock(this, options.vault);
+    mockMemoryShell(desktop, this.peers);
     const { http } = desktop;
     http.set("GET /api/v1/federation/status", () => ({ json: { ...federation, hubs: options.remotePlan ? allHubs : hubs } }));
     http.set("GET /api/v1/status", () => ({
@@ -430,6 +469,7 @@ export class MemoryScenario {
       if (!body.targets.length) return this.reject("send-target");
       this.rooms = [...this.rooms, { ...room, id, title: body.room_title || "Discussion" }];
       this.history.set(id, []);
+      this.desktop.http.set("GET /api/v1/rooms/" + id + "/channels", () => ({ json: { channels: [] } }));
       this.desktop.http.set("GET /api/v1/rooms/" + id + "/messages", () => {
         this.reads.push(id);
         return { json: { messages: [...this.history.get(id)!] } };
@@ -440,7 +480,7 @@ export class MemoryScenario {
       from_peer: body.from_peer, created_at: room.updated_at + this.sent.length,
     };
     this.history.get(id)!.push(row);
-    return { json: { message_id: row.id, room_id: id, deliveries: [] } satisfies SendMessageResponse };
+    return { json: { message_id: row.id, room_id: id, channel_id: row.channel_id ?? "main", deliveries: [] } satisfies SendMessageResponse };
   }
 }
 

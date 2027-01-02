@@ -11,7 +11,10 @@ import {
   ArrowRight,
   CircleAlert,
   CircleCheck,
+  CircleHelp,
   CirclePlay,
+  CircleStop,
+  CircleX,
   Clock,
   CornerUpRight,
   Database,
@@ -38,16 +41,20 @@ import {
   type RoomFlowGraph,
 } from "./flowGraph";
 import type { TimelineV2Labels } from "./labels";
+import type { ChatMessage } from "@/types";
+import { requestStage, rootRequestStage } from "./roomCoord";
 import { resolveAvatarUrl } from "./sender";
 import { formatCompactTokens } from "./tokenUsage";
 
 export interface RoomFlowBoardProps {
   graph: RoomFlowGraph;
+  messagesById?: ReadonlyMap<string, ChatMessage>;
   peerAvatars?: Record<string, string>;
   locale: string;
   labels: TimelineV2Labels;
   t: Messages;
   viewSwitcher: ReactNode;
+  showEmptyState?: boolean;
   approvalsNode?: ReactNode;
   onSelectNode: (node: FlowNode) => void;
   className?: string;
@@ -71,42 +78,88 @@ function avatarTone(id: string): string {
 
 const STATUS_ORDER: readonly FlowNodeStatus[] = [
   "running",
+  "pending_answer",
+  "pending_summary",
+  "partial_success",
+  "request_unconfirmed",
+  "delivered",
+  "received",
   "delivering",
   "failed",
+  "unconfirmed",
+  "stopped",
+  "already_failed",
+  "already_received",
+  "cancelled",
   "completed",
   "sent",
 ];
 
 const STATUS_ICON = {
   running: CirclePlay,
+  pending_answer: Clock,
+  pending_summary: Clock,
+  partial_success: CircleAlert,
+  request_unconfirmed: CircleHelp,
+  delivered: CircleCheck,
+  received: Send,
   delivering: Clock,
   failed: CircleAlert,
+  unconfirmed: CircleHelp,
+  stopped: CircleStop,
+  already_failed: CircleAlert,
+  already_received: Send,
+  cancelled: CircleX,
   completed: CircleCheck,
   sent: Send,
 } satisfies Record<FlowNodeStatus, typeof CircleCheck>;
 
 const STATUS_BORDER: Record<FlowNodeStatus, string> = {
   running: "border-primary/50",
+  pending_answer: "border-amber-500/45",
+  pending_summary: "border-amber-500/45",
+  partial_success: "border-amber-500/45",
+  request_unconfirmed: "border-amber-500/45",
+  delivered: "border-emerald-500/40",
+  received: "border-border/80",
   delivering: "border-amber-500/45",
   failed: "border-destructive/55",
+  unconfirmed: "border-amber-500/45",
+  stopped: "border-border/80",
+  already_failed: "border-destructive/55",
+  already_received: "border-border/80",
+  cancelled: "border-border/80",
   completed: "border-emerald-500/40",
   sent: "border-border/80",
 };
 
 const STATUS_ICON_CLASS: Record<FlowNodeStatus, string> = {
   running: "text-primary",
+  pending_answer: "text-amber-700 dark:text-amber-400",
+  pending_summary: "text-amber-700 dark:text-amber-400",
+  partial_success: "text-amber-700 dark:text-amber-400",
+  request_unconfirmed: "text-amber-700 dark:text-amber-400",
+  delivered: "text-emerald-700 dark:text-emerald-400",
+  received: "text-muted-foreground",
   delivering: "text-amber-700 dark:text-amber-400",
   failed: "text-destructive",
+  unconfirmed: "text-amber-700 dark:text-amber-400",
+  stopped: "text-muted-foreground",
+  already_failed: "text-destructive",
+  already_received: "text-muted-foreground",
+  cancelled: "text-muted-foreground",
   completed: "text-emerald-700 dark:text-emerald-400",
   sent: "text-primary",
 };
 
 export function RoomFlowBoard({
   graph,
+  messagesById,
   peerAvatars,
   locale,
   labels,
   viewSwitcher,
+  showEmptyState = true,
   approvalsNode,
   onSelectNode,
   className,
@@ -234,6 +287,15 @@ export function RoomFlowBoard({
 
   function statusLabel(status: FlowNodeStatus): string {
     switch (status) {
+      case "pending_answer":
+      case "pending_summary":
+      case "partial_success":
+      case "delivered":
+        return labels.direction.stage[status];
+      case "request_unconfirmed":
+        return labels.direction.stage.unconfirmed;
+      case "received":
+        return locale === "zh-CN" ? "已接收" : "Received";
       case "running":
         return labels.statusRunning;
       case "delivering":
@@ -244,6 +306,10 @@ export function RoomFlowBoard({
         return labels.statusCompleted;
       case "sent":
         return labels.board.statusSent;
+      case "cancelled":
+        return labels.control.status.cancelled;
+      default:
+        return labels.control.stopStatus[status];
     }
   }
 
@@ -384,7 +450,7 @@ export function RoomFlowBoard({
       </div>
 
       {/* Main dotted-grid interactive canvas */}
-      {nodes.length === 0 ? (
+      {nodes.length === 0 ? showEmptyState && (
         <div className={cn("flex min-h-0 flex-1 items-center justify-center p-6", CANVAS_GRID)}>
           <div className="flex max-w-sm flex-col items-center gap-2 rounded-3xl bg-card px-7 py-6 text-center shadow-[var(--surface-shadow)]">
             <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-primary/10 text-primary">
@@ -528,6 +594,15 @@ export function RoomFlowBoard({
                 const formattedTime =
                   node.timestamp > 0 ? formatTimestamp(node.timestamp, locale) : "";
                 const statusText = statusLabel(node.status);
+                // A node can contain several turns. Label only its jump target.
+                const message = node.messageId && node.kind !== "delivery" && !node.hasStreaming
+                  ? messagesById?.get(node.messageId) : undefined;
+                const stage = message && requestStage(message);
+                const rootStage = message && rootRequestStage(message);
+                const stageText = [
+                  stage && labels.direction.stage[stage] !== statusText && labels.direction.stage[stage],
+                  rootStage && (locale === "zh-CN" ? "根请求 · " : "Root request · ") + labels.direction.stage[rootStage],
+                ].filter(Boolean).join(" · ");
                 const first = idx === 0;
                 const displayName = node.sender.peer?.display_name?.trim() || node.sender.label;
                 const handle = displayName === node.sender.label ? "" : node.sender.label;
@@ -545,6 +620,7 @@ export function RoomFlowBoard({
                     : "",
                   turnCount,
                   statusText,
+                  stageText,
                   node.snippet,
                   labels.board.jumpHint,
                 ]
@@ -560,6 +636,8 @@ export function RoomFlowBoard({
                     data-message-ids={node.messageIds.join(",")}
                     data-turn-count={node.turnCount}
                     data-status={node.status}
+                    data-request-stage={stage}
+                    data-root-request-stage={rootStage}
                     data-streaming={node.hasStreaming ? "true" : undefined}
                     data-node-index={idx}
                     ref={(el) => {
@@ -641,6 +719,7 @@ export function RoomFlowBoard({
                     </span>
 
                     <span className="mt-2 line-clamp-2 min-w-0 break-words text-[13px] leading-[1.35] text-foreground/85">
+                      {stageText && <span className="text-xs text-muted-foreground">{stageText} · </span>}
                       {node.snippet || node.model || "…"}
                     </span>
 

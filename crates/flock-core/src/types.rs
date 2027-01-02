@@ -1035,6 +1035,26 @@ pub struct RoomTokenUsageSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSummary {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub completed: Vec<String>,
+    #[serde(default)]
+    pub open_issues: Vec<String>,
+    #[serde(default)]
+    pub next_steps: Vec<String>,
+    pub updated_by: String,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    pub rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Room {
     pub id: String,
     pub title: String,
@@ -1056,6 +1076,15 @@ pub struct Room {
     pub peer_sessions: std::collections::HashMap<String, String>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub peer_models: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<RoomSummary>,
+    /// Remains observable after a clear so the next writer can use base_rev.
+    #[serde(default)]
+    pub summary_rev: u64,
+    #[serde(default)]
+    pub authority_hub_id: Option<String>,
+    #[serde(default)]
+    pub authority_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1216,6 +1245,19 @@ pub struct WorktreeGcResult {
     pub skipped: Vec<WorktreeGcSkipped>,
     pub pruned_git_entries: bool,
     pub freed_estimated_bytes: u64,
+}
+
+/// Channel-aware history without changing the adapter and federation v1 payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelMessage {
+    #[serde(flatten)]
+    pub message: ChatMessage,
+    #[serde(default = "default_channel_id")]
+    pub channel_id: String,
+}
+
+fn default_channel_id() -> String {
+    crate::MAIN_CHANNEL_ID.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

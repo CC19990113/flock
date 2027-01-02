@@ -68,6 +68,7 @@ flowchart LR
 - Pure-Rust read-only incremental indexing across all 9 harnesses plus pointer-only `flock_rooms` (never duplicating message bodies; full room transcripts live in `flock.db` FTS5).
 - Built-in Chinese bigram tokenization + BM25 ranking and on-demand raw `/work-record` extraction let agents align on past decisions before delegating tasks.
 - [SessionGraph & Flock Memory v2](./docs/sessiongraph.md#english) covers L1–L4 retrieval, Markdown Vault edits, Auto-Dream previews and `flock_memory`. Before [v4→v7 migration](./docs/sessiongraph.md#from-v4-to-v7), review [`scan_with_health` and the Hub scanner limitation](./docs/sessiongraph.md#scan-health).
+- [Memory models and search](./docs/memory-models.md#english) shows how to try offline search, install an ONNX model, opt into history indexing and preview Refiner suggestions.
 - See the [federation protocol](./docs/federation-protocol.md#english) for permissions and ranking, and the [operations runbook](./docs/operations-runbook.md#english) for macOS and Windows updates, the six Session Memory checks in `flock doctor` and index maintenance.
 
 ### 5. Unified MCP Gateway & Skills Hub
@@ -107,6 +108,10 @@ The table lists 16 Hub tools. Availability and preauthorization depend on your i
 </details>
 
 ### 7. Room Chat & `flock worktree`
+
+Open **Projects** in the title bar. Install or enable Worktree under **Modules** if prompted. Choose **Add project** and enter the Git repository root on the Hub machine. Check the preview before choosing **Create worktree**. This creates a `flock/<name>` branch and a separate checkout. Uncommitted edits stay in the original directory. Reusing build artifacts is optional and off by default.
+
+Search by project, path, branch, room, goal, task or agent. **Needs attention** shows questions, reviews, failures and blockers. Use **Worktrees** to create another checkout in the same repository or start a room or goal with the workspace already filled in. The **Pull requests** tab can prefill PRs referenced in task summaries.
 
 Use `@peer` to message one room member or omit it to broadcast. Room Chat resumes each peer's session when available. For parallel builds, give each task a worktree with its own copy-on-write clone of `target` so the builds use separate Cargo locks.
 

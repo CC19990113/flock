@@ -1,6 +1,8 @@
 import {
   useCallback,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,11 +23,14 @@ import {
 import { TITLEBAR_CENTER_ID, TITLEBAR_RIGHT_ID } from "../../app/TitleBar";
 import type {
   ApprovalBlockedPayload,
+  ChatMessage,
   DeliveryRecord,
   GoalDetail,
+  MessageSearchHit,
   PeerModelsResponse,
   PeerStatusSummary,
   Room,
+  SendMessageRequest,
   SessionRef,
 } from "../../types";
 import {
@@ -40,9 +45,20 @@ import {
   getSidebarMessages,
   type RoomApprovalLike,
 } from "./sidebar";
+import { ChannelTabsBar, messageChannelId, useRoomChannels, type ListRoomChannels } from "./channels";
+
+const noMessages: ChatMessage[] = [];
 
 export interface RoomsWorkspaceSlotContext {
   room: Room | null;
+  channelId: string;
+  channelMessageCount: number;
+  channelMemberIds?: string[];
+  sendTarget: Pick<SendMessageRequest, "channel_id" | "channel_peers">;
+  onChannelSent: (channelId: string) => void;
+  /** Source links supply source_message_id; search also knows the full hit. */
+  jumpToMessage: (messageId: string, hit?: MessageSearchHit) => void;
+  revealMessageChannel: (message: ChatMessage) => void;
   searchOpen: boolean;
   setSearchOpen: (open: boolean) => void;
   overviewPinned: boolean;
@@ -53,6 +69,12 @@ export interface RoomsWorkspaceSlotContext {
 export interface RoomsWorkspaceProps {
   rooms: readonly Room[];
   selectedRoomId: string;
+  messages?: readonly ChatMessage[];
+  listRoomChannels?: ListRoomChannels;
+  localNodeId?: string;
+  onLocateMessage?: (messageId: string, hit?: MessageSearchHit) => void;
+  onChannelChange?: () => void;
+  onChannelActive?: (roomId: string, channelId: string) => void;
   peers: readonly PeerStatusSummary[];
   sessions?: readonly SessionRef[];
   deliveries?: readonly DeliveryRecord[];
@@ -67,6 +89,7 @@ export interface RoomsWorkspaceProps {
   goalDetail?: GoalDetail | null;
   locale?: string;
   online?: boolean;
+  canManage?: boolean;
   sleeping?: boolean;
   loading?: boolean;
   refreshing?: boolean;
@@ -95,6 +118,8 @@ export interface RoomsWorkspaceProps {
   onScheduleFromRoom?: (room: Room) => void;
   /** Newly created or focused room ID to auto-expand its workspace group & highlight. */
   highlightedRoomId?: string | null;
+  /** Optional render slot for the sticky room summary card below the header. */
+  renderSummary?: (ctx: RoomsWorkspaceSlotContext) => ReactNode;
   /** Optional render slot for the collapsible search bar (default hidden). */
   renderSearchBar?: (ctx: RoomsWorkspaceSlotContext) => ReactNode;
   /** Optional render slot for the main timeline/messages stream + inline approvals. */
@@ -109,6 +134,12 @@ export interface RoomsWorkspaceProps {
 export function RoomsWorkspace({
   rooms,
   selectedRoomId,
+  messages = noMessages,
+  listRoomChannels,
+  localNodeId,
+  onLocateMessage,
+  onChannelChange,
+  onChannelActive,
   peers,
   sessions,
   deliveries,
@@ -123,6 +154,7 @@ export function RoomsWorkspace({
   goalDetail,
   locale = "zh-CN",
   online = true,
+  canManage = true,
   sleeping = false,
   loading = false,
   refreshing = false,
@@ -140,6 +172,7 @@ export function RoomsWorkspace({
   onCreateRoomGoal,
   onScheduleFromRoom,
   highlightedRoomId = null,
+  renderSummary,
   renderSearchBar,
   renderTimeline,
   renderComposer,
@@ -148,7 +181,8 @@ export function RoomsWorkspace({
 }: RoomsWorkspaceProps) {
   const overviewLabels = getOverviewMessages(locale);
   const sidebarLabels = getSidebarMessages(locale);
-  const canEdit = online && !sleeping;
+  const canRead = online && !sleeping;
+  const canEdit = canRead && canManage;
 
   // Search strip and floating overview panel both start CLOSED by default.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -180,6 +214,35 @@ export function RoomsWorkspace({
     () => rooms.find((room) => room.id === selectedRoomId) ?? null,
     [rooms, selectedRoomId],
   );
+
+  const panelId = useId();
+  const { tabs, active, members, recipients, select, sendTarget, onChannelSent } = useRoomChannels(
+    currentRoom, peers, messages, canRead ? listRoomChannels : undefined, localNodeId,
+  );
+  useLayoutEffect(() => {
+    if (currentRoom) onChannelActive?.(currentRoom.id, sendTarget.channel_peers ? `draft:${active.id}` : active.id);
+  }, [currentRoom?.id, active.id, !!sendTarget.channel_peers, onChannelActive]);
+  const revealMessageChannel = useCallback((message: ChatMessage) => {
+    const channel = messageChannelId(message);
+    if (message.room_id === selectedRoomId && channel !== active.id) select(channel);
+  }, [selectedRoomId, active.id, select]);
+
+  // Commit the target tab before asking the timeline to locate a source or search hit.
+  // For older messages the timeline can resolve the channel after expanding history.
+  const [pendingJump, setPendingJump] = useState<{
+    roomId: string; messageId: string; hit?: MessageSearchHit;
+  } | null>(null);
+  const jumpToMessage = useCallback((messageId: string, hit?: MessageSearchHit) => {
+    if (!messageId || (hit && hit.message.id !== messageId)) return;
+    const target = hit?.message ?? messages.find(m => m.room_id === selectedRoomId && m.id === messageId);
+    if (target) revealMessageChannel(target);
+    setPendingJump({ roomId: selectedRoomId, messageId, hit });
+  }, [messages, selectedRoomId, revealMessageChannel]);
+  useLayoutEffect(() => {
+    if (!pendingJump) return;
+    setPendingJump(null);
+    if (pendingJump.roomId === selectedRoomId) onLocateMessage?.(pendingJump.messageId, pendingJump.hit);
+  }, [pendingJump, selectedRoomId, onLocateMessage]);
 
   const statusIndex = useMemo(
     () =>
@@ -231,7 +294,7 @@ export function RoomsWorkspace({
   }, []);
 
   const commitRename = useCallback(async () => {
-    if (!currentRoom || savingTitle) return;
+    if (!currentRoom || savingTitle || !canEdit) return;
     const trimmed = titleDraft.trim();
     if (!trimmed || trimmed === currentRoom.title) {
       cancelRename();
@@ -247,7 +310,7 @@ export function RoomsWorkspace({
     } finally {
       setSavingTitle(false);
     }
-  }, [currentRoom, savingTitle, titleDraft, onUpdateRoom, cancelRename]);
+  }, [currentRoom, savingTitle, titleDraft, onUpdateRoom, cancelRename, canEdit]);
 
   const handleTitleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing) return;
@@ -283,13 +346,21 @@ export function RoomsWorkspace({
   const slotContext: RoomsWorkspaceSlotContext = useMemo(
     () => ({
       room: currentRoom,
+      channelId: active.id,
+      channelMessageCount: active.count,
+      channelMemberIds: recipients,
+      sendTarget,
+      onChannelSent,
+      jumpToMessage,
+      revealMessageChannel,
       searchOpen,
       setSearchOpen,
       overviewPinned,
       setOverviewPinned,
       onCreateRoomInWorkspace: handleCreateInWorkspace,
     }),
-    [currentRoom, searchOpen, overviewPinned, handleCreateInWorkspace],
+    [currentRoom, active.id, active.count, recipients, sendTarget, onChannelSent, jumpToMessage,
+      revealMessageChannel, searchOpen, overviewPinned, handleCreateInWorkspace],
   );
 
   const roomDisplayTitle =
@@ -472,8 +543,8 @@ export function RoomsWorkspace({
             onCreateRoomInWorkspace={
               onCreateRoomInWorkspace ? handleCreateInWorkspace : undefined
             }
-            onArchiveRoom={handleArchiveRoom}
-            onDeleteRoom={onDeleteRoom}
+            onArchiveRoom={canEdit ? handleArchiveRoom : undefined}
+            onDeleteRoom={canEdit ? onDeleteRoom : undefined}
             onOpenSettings={onOpenSettings}
           />
         )}
@@ -507,6 +578,20 @@ export function RoomsWorkspace({
               overviewPinned && currentRoom && "lg:pr-[332px]",
             )}
           >
+            {renderSummary && currentRoom && renderSummary(slotContext)}
+            {currentRoom && (
+              <ChannelTabsBar
+                key={currentRoom.id} tabs={tabs} activeId={active.id} members={members}
+                locale={locale} panelId={panelId}
+                onSelect={(id, peerIds) => {
+                  if (id === active.id) return;
+                  setPendingJump(null);
+                  select(id, peerIds);
+                  onChannelChange?.();
+                }}
+              />
+            )}
+
             {/* Optional collapsible search strip (default hidden) */}
             {searchOpen && renderSearchBar && (
               <div className="shrink-0 border-b border-border/60 bg-background px-4 py-2">
@@ -517,7 +602,9 @@ export function RoomsWorkspace({
             )}
 
             {/* Stream / Timeline region */}
-            <div className="min-h-0 flex-1 overflow-hidden">
+            <div className="min-h-0 flex-1 overflow-hidden"
+              id={panelId} role={currentRoom ? "tabpanel" : undefined}
+              aria-labelledby={currentRoom ? `${panelId}-tab` : undefined}>
               {renderTimeline ? renderTimeline(slotContext) : children}
             </div>
 

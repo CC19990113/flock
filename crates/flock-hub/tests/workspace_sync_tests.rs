@@ -18,6 +18,31 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
+// Projection storage is process-wide. Give each test its own process so parallel
+// Hubs can use a shared home within a case without changing another case's home.
+fn in_isolated_home() -> bool {
+    const CASE: &str = "FLOCK_WORKSPACE_TEST_CASE";
+    let thread = std::thread::current();
+    let case = thread.name().expect("libtest case name");
+    if std::env::var(CASE).as_deref() == Ok(case) {
+        return true;
+    }
+    let home = TempDir::new().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--color", "never"])
+        .env(CASE, case)
+        .env("FLOCK_HOME", home.path().join("flock-home"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{case} failed in isolated home: {stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    false
+}
+
 async fn spawn_test_hub(
     tmp: &TempDir,
     node_id: &str,
@@ -69,11 +94,10 @@ async fn spawn_test_hub(
 
 #[tokio::test]
 async fn workspace_projection_scopes_default_off_and_unknown_rpc_fail_closed() {
-    let tmp = TempDir::new().unwrap();
-    // Override FLOCK_HOME so sandboxes stay inside tempdir.
-    unsafe {
-        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    if !in_isolated_home() {
+        return;
     }
+    let tmp = TempDir::new().unwrap();
 
     let cfg = FederationConfig {
         enabled: true,
@@ -182,10 +206,10 @@ async fn workspace_projection_scopes_default_off_and_unknown_rpc_fail_closed() {
 
 #[tokio::test]
 async fn workspace_projection_two_hub_e2e_apply_conflict_and_gc() {
-    let tmp = TempDir::new().unwrap();
-    unsafe {
-        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    if !in_isolated_home() {
+        return;
     }
+    let tmp = TempDir::new().unwrap();
 
     let w_cfg = FederationConfig {
         enabled: true,
@@ -244,7 +268,9 @@ async fn workspace_projection_two_hub_e2e_apply_conflict_and_gc() {
         })
         .unwrap();
 
-    // Create sample local workspace with .env (must be filtered out!).
+    // The runner can place TEMP under a checkout whose .gitignore hides .env.
+    // Let the projection filter see the fixture so its own denial is exercised.
+    fs::write(tmp.path().join(".ignore"), "!project/.env\n").unwrap();
     let local_ws = tmp.path().join("project");
     fs::create_dir_all(local_ws.join("src")).unwrap();
     fs::write(local_ws.join("src/a.txt"), "v1 a\n").unwrap();
@@ -337,10 +363,10 @@ async fn workspace_projection_two_hub_e2e_apply_conflict_and_gc() {
 
 #[tokio::test]
 async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on_new_code() {
-    let tmp = TempDir::new().unwrap();
-    unsafe {
-        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    if !in_isolated_home() {
+        return;
     }
+    let tmp = TempDir::new().unwrap();
 
     let w_cfg = FederationConfig {
         enabled: true,
@@ -457,6 +483,10 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         created_at: now,
         updated_at: now,
         peer_models: std::collections::HashMap::new(),
+        summary: None,
+        summary_rev: 0,
+        authority_hub_id: None,
+        authority_epoch: 0,
     };
     let goal = flock_core::Goal {
         id: "goal-proj-1".into(),
@@ -494,6 +524,11 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
         }),
         lock_key: None,
         blocked_by_lock_holder: None,
+        #[cfg(windows)]
+        verify_cmd: Some(
+            "findstr /L remote-alpha alpha.txt && findstr /L remote-beta beta.txt".into(),
+        ),
+        #[cfg(not(windows))]
         verify_cmd: Some("grep -q 'remote-alpha' alpha.txt && grep -q 'remote-beta' beta.txt".into()),
         model: None,
         status: flock_core::GoalTaskStatus::Running,
@@ -551,10 +586,10 @@ async fn workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on
 
 #[tokio::test]
 async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff() {
-    let tmp = TempDir::new().unwrap();
-    unsafe {
-        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    if !in_isolated_home() {
+        return;
     }
+    let tmp = TempDir::new().unwrap();
 
     let w_cfg = FederationConfig {
         enabled: true,
@@ -654,6 +689,10 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
         created_at: now,
         updated_at: now,
         peer_models: std::collections::HashMap::new(),
+        summary: None,
+        summary_rev: 0,
+        authority_hub_id: None,
+        authority_epoch: 0,
     };
     let goal = flock_core::Goal {
         id: "goal-nr-1".into(),
@@ -691,6 +730,9 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
         }),
         lock_key: None,
         blocked_by_lock_holder: None,
+        #[cfg(windows)]
+        verify_cmd: Some("findstr /L updated-by-worker out.txt".into()),
+        #[cfg(not(windows))]
         verify_cmd: Some("grep -q 'updated-by-worker' out.txt".into()),
         model: None,
         status: flock_core::GoalTaskStatus::Running,
@@ -794,10 +836,10 @@ async fn needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff
 
 #[tokio::test]
 async fn token_revocation_purges_chunks_candidate_cache_works_and_http_peer_routes_split() {
-    let tmp = TempDir::new().unwrap();
-    unsafe {
-        std::env::set_var("FLOCK_HOME", tmp.path().join("flock-home"));
+    if !in_isolated_home() {
+        return;
     }
+    let tmp = TempDir::new().unwrap();
 
     let cfg = FederationConfig {
         enabled: true,

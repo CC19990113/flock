@@ -1140,7 +1140,7 @@ fn make_claude_cmd(dir: &Path, body: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn runtime_resolves_workspace_sessions_handles_app_only_and_enforces_anti_echo() {
+async fn runtime_resolves_workspace_sessions_handles_app_only_and_preserves_native_reply() {
     let sb = Sandbox::new();
     let store = FlockStore::open_in_memory().unwrap();
     store.ensure_room(Some("room-1"), Some("Test")).unwrap();
@@ -1357,7 +1357,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
     assert!(saw_delta);
     assert!(saw_session_updated);
 
-    // Anti-echo (`skip_stdout_if_sent_via_flock_send`): suppress direct_reply if flock_send posted
+    // Tool activity alone does not identify the final reply. The Hub reconciles the two.
     runtime
         .on_outbound_message(
             "claude",
@@ -1394,7 +1394,7 @@ echo '{"type":"result","is_error":false,"result":"Reply from claude CLI","sessio
         .await
         .unwrap();
     assert!(out2.delivered);
-    assert_eq!(out2.direct_reply, None);
+    assert_eq!(out2.direct_reply.as_deref(), Some("Reply from claude CLI"));
 
     // list_sessions filters by workspace
     let listed = runtime
@@ -1739,6 +1739,7 @@ echo {"type":"result","session_id":"windows-stdin","result":"received"}
         None,
         std::time::Duration::from_secs(5),
         false,
+        None,
     )
     .await
     .unwrap();
@@ -1785,6 +1786,7 @@ async fn windows_cmd_stream_skips_corrupt_and_partial_json_without_losing_unicod
             None,
             std::time::Duration::from_secs(10),
             false,
+            None,
         )
     };
     let outcome = run().await.unwrap();

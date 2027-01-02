@@ -8,6 +8,7 @@ import { PullQueue } from "./PullQueue";
 import { PullList } from "./PullList";
 import type { ProjectContext } from "../projects/ProjectBrowser";
 import type { Locale } from "../projects/messages";
+import { messages as projectMessages } from "../projects/messages";
 import { blocksRepair, explain, parsePullInput, pullNumber, pullUpdates, watchLocalPulls, type Board, type Observation, type PullApi, type PullPage, type PullState, type PullTarget, type QueueAction } from "./intake";
 
 const control = "min-h-8 rounded-lg border border-border bg-card px-3 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50";
@@ -69,7 +70,9 @@ function Details({ row, repo, stale, locale, children }: {
   </article>;
 }
 
-export function PullRequests({ project, locale, stale, api, target, assignment }: ProjectContext & { api: PullApi; target?: PullTarget; assignment?: Assignment }) {
+export function PullRequests({ project, locale, stale, api, target, assignment, active: visible = true, onLeave }: ProjectContext & {
+  api: PullApi; target?: PullTarget; assignment?: Assignment; active?: boolean; onLeave?: (target: PullTarget) => void;
+}) {
   const zh = locale === "zh-CN";
   // The browser groups path variants, but the Hub stores the exact registered root.
   const root = project.worktrees.find(tree => tree.record.repo_root === target?.root)?.record.repo_root
@@ -90,6 +93,14 @@ export function PullRequests({ project, locale, stale, api, target, assignment }
   const mapped = !!board.repo && repoName.toLowerCase() === board.repo.toLowerCase();
   const selected = linked ?? pullNumber(number);
   const row = board.rows.find(r => r.number === selected);
+  // Keep the exact, locally verified PR as a return destination for reviews and repairs.
+  const actions = assignment && onLeave && mapped && row ? {
+    ...assignment,
+    openGoal(id: string, taskId?: string) {
+      onLeave({ root, repo: board.repo!, number: row.number });
+      assignment.openGoal(id, taskId);
+    },
+  } : assignment;
 
   const repair = board.queue?.repairs?.find(item => item.number === selected);
   const initialized = useRef(false);
@@ -125,7 +136,7 @@ export function PullRequests({ project, locale, stale, api, target, assignment }
   // Refresh the local observations only. A user may be typing a different
   // repository or number, or have a newer explicit read in progress.
   useEffect(() => {
-    if (stale || busy || assigning) return;
+    if (!visible || stale || busy || assigning) return;
     return watchLocalPulls(async signal => {
       const current = active.current;
       try {
@@ -149,7 +160,7 @@ export function PullRequests({ project, locale, stale, api, target, assignment }
         return false;
       }
     }, false);
-  }, [root, api, stale, busy, assigning, board.repo, row?.fault, initialize]);
+  }, [root, api, stale, busy, assigning, board.repo, row?.fault, initialize, visible]);
 
   async function read(pr?: number, state?: PullState, after?: string) {
     if (!parsed) { setError("invalid"); return; }
@@ -244,12 +255,24 @@ export function PullRequests({ project, locale, stale, api, target, assignment }
       <span className="ml-auto text-xs font-normal text-muted-foreground">{api.githubQueue ? (zh ? "合并需逐项确认" : "Each merge requires confirmation") : (zh ? "GitHub 只读" : "Read-only GitHub access")}</span>
     </h3>
     <fieldset disabled={busy || stale || assigning} className="min-w-0 space-y-2">
-      {project.pullRequests.map(({url}) => <button key={url} type="button" className={control}
-        onClick={() => { const [,name,n] = url.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)$/i)!;
-          initialized.current = true;
-          setRepo(name); setNumber(n); setError(""); }}>
-        {zh ? "填入" : "Use"} {url.slice(19)}
-      </button>)}
+      {project.pullRequests.length > 0 && <div className="space-y-1.5 rounded-lg bg-secondary/50 p-2.5 text-xs">
+        <p className="text-muted-foreground">{projectMessages[locale].source}</p>
+        {project.pullRequests.map(({url, tasks}) => {
+          const parsedLink = parsePullInput(url);
+          return <div key={url} className="flex flex-wrap items-center gap-2">
+            <button type="button" className={control + " max-w-full break-all"} title={url}
+              disabled={!parsedLink?.number}
+              onClick={() => {
+                if (!parsedLink?.number) return;
+                initialized.current = true;
+                setRepo(parsedLink.repo); setNumber(String(parsedLink.number)); setError("");
+              }}>
+              {projectMessages[locale].useLink} {parsedLink?.number ? parsedLink.repo + " #" + parsedLink.number : url}
+            </button>
+            <span className="text-muted-foreground">{tasks.map(row => [row.goal.title || row.goal.id, row.task.key].join(" / ")).join(" · ")}</span>
+          </div>;
+        })}
+      </div>}
       <div className="flex flex-wrap items-center gap-2">
         <label className="text-xs" htmlFor={id}>{zh ? "仓库" : "Repository"}</label>
         <input className={input+" flex-1"} id={id} placeholder={zh ? "owner/repo、仓库网址或 PR 链接" : "owner/repo, repository or PR URL"} value={repo}
@@ -283,12 +306,12 @@ export function PullRequests({ project, locale, stale, api, target, assignment }
     {unavailable && !error && <p role="alert">{explain("offline", locale)}</p>}
     {error && error !== row?.fault && <p role="alert">{explain(error,locale)}</p>}
     {mapped && row && api.githubQueue && (repair || row.snapshot?.failure) && <PullRepair key={[board.repo,row.number,row.revision].join("/")}
-      row={row} repair={repair} locale={locale} assignment={assignment} command={command}
+      row={row} repair={repair} locale={locale} assignment={actions} command={command}
       disabled={busy || stale || unavailable || assigning || !!board.queue?.pending || !!linked} paused={!!board.queue?.paused} />}
     {mapped && row && <Details key={[root, board.repo, row.number, row.revision].join("/")} row={row} repo={board.repo!} locale={locale} stale={stale || unavailable || busy || !!error}>
-      {assignment && !blocksRepair(repair) && !board.queue?.pending &&
+      {actions && !blocksRepair(repair) && !board.queue?.pending &&
       <PullAssignment project={project} root={root} repo={board.repo!} row={row}
-        locale={locale} assignment={assignment} api={api} onBusy={setAssigning} onBoard={data => {
+        locale={locale} assignment={actions} api={api} onBusy={setAssigning} onBoard={data => {
           setBoard(data);
           setError(data.repo?.toLowerCase() === repoName.toLowerCase() ? "changed" : "remapped");
           setPage(null);

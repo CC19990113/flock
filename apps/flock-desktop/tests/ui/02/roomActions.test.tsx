@@ -1,3 +1,4 @@
+import "../shared/reactInputHost";
 import { act, type ComponentProps, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";

@@ -1092,7 +1092,7 @@ fn cli_stream_args_zero_interference_temp_mcp_config_and_ndjson_parser() {
 }
 
 #[tokio::test]
-async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_anti_echo() {
+async fn runtime_app_refusal_legacy_buddy_error_stream_busy_guard_and_native_reply() {
     let sb = Sandbox::new();
     #[cfg(any(unix, windows))]
     let store = FlockStore::open(&sb.flock_home.join("flock.db")).unwrap();
@@ -1292,10 +1292,14 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             serde_json::from_slice(&fs::read(&captured_mcp_file).unwrap()).unwrap();
         assert_eq!(
             captured["mcpServers"]["flock"]["url"],
-            "http://127.0.0.1:47200/mcp?peer=codebuddy_cn&token=tok-placeholder"
+            "http://127.0.0.1:47200/mcp?peer=codebuddy_cn"
+        );
+        assert_eq!(
+            captured["mcpServers"]["flock"]["headers"]["Authorization"],
+            "Bearer tok-placeholder"
         );
 
-        // 4. Anti-echo (`sent_via_flock_send`) suppresses duplicate `direct_reply`
+        // Tool activity alone does not identify the final reply. The Hub reconciles the two.
         let rt_echo = CodeBuddyRuntimeAdapter::cn()
             .with_layout(sb.layout.clone())
             .with_flock_home(&sb.flock_home)
@@ -1336,7 +1340,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             .await
             .unwrap();
         assert!(echo_out.delivered);
-        assert_eq!(echo_out.direct_reply, None);
+        assert_eq!(echo_out.direct_reply.as_deref(), Some("Hello from CN CLI"));
 
         // 5. Workspace-aligned resolve_auto_session never hijacks another repo's session
         let repo_a = sb.home.join("repo-a").to_string_lossy().into_owned();

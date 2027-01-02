@@ -4,10 +4,12 @@ import { toast } from "sonner";
 import { DialogRoot, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/Dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { CreateGoalRequest, Room } from "@/types";
+import type { ChatMessage, CreateGoalRequest, Room } from "@/types";
+import { requestStage } from "../timeline/v2/roomCoord";
 
 interface Props {
   room: Room;
+  messages: readonly ChatMessage[];
   zh: boolean;
   disabled: boolean;
   onClose: () => void;
@@ -18,15 +20,19 @@ function task(id: number, assignee: string) {
   return { key: "task-" + id, instruction: "", assignee, dependencies: [] as string[] };
 }
 
-export function RoomGoalDialog({ room, zh, disabled, onClose, onCreate }: Props) {
+export function RoomGoalDialog({ room, messages, zh, disabled, onClose, onCreate }: Props) {
   const members = (room.members ?? []).filter(id => id.toLowerCase() !== "human");
+  const requests = messages.filter(m => m.room_id === room.id && m.from_peer === "human"
+    && m.request_id === m.id && requestStage(m) !== "stopped").sort((a, b) => b.created_at - a.created_at);
+  const [requestId, setRequestId] = useState("");
+  const missingRequest = requestId !== "" && !requests.some(m => m.id === requestId);
   const nextId = useRef(2);
   const [title, setTitle] = useState("");
   const [workspace, setWorkspace] = useState(room.default_cwd ?? "");
   const [tasks, setTasks] = useState(() => [task(1, members[0] ?? "")]);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const ready = !disabled && !saving && title.trim() && workspace.trim() &&
+  const ready = !disabled && !saving && !missingRequest && title.trim() && workspace.trim() &&
     tasks.every(t => t.instruction.trim() && members.includes(t.assignee));
   const action = zh ? "新建 Goal DAG" : "Create Goal DAG";
   const taskLabel = (index: number) => (zh ? "任务 " : "Task ") + (index + 1);
@@ -42,6 +48,7 @@ export function RoomGoalDialog({ room, zh, disabled, onClose, onCreate }: Props)
     setError("");
     try {
       await onCreate(room.id, {
+        ...(requestId ? { request_id: requestId } : {}),
         title: title.trim(), description: title.trim(), workspace_path: workspace.trim(),
         tasks: tasks.map(row => ({
           key: row.key, instruction: row.instruction.trim(), title: row.instruction.trim().split("\n")[0],
@@ -68,6 +75,18 @@ export function RoomGoalDialog({ room, zh, disabled, onClose, onCreate }: Props)
         </DialogHeader>
         <form className="flex min-h-0 flex-col" onSubmit={submit}>
           <div className="min-h-0 space-y-3 overflow-y-auto p-5 text-xs">
+            <label className="grid gap-1.5">{zh ? "关联房间请求" : "Link room request"}
+              <select className="h-8 w-full min-w-0 rounded-md border bg-card px-2 text-foreground"
+                disabled={saving} value={requestId} onChange={event => setRequestId(event.target.value)}>
+                <option value="">{zh ? "独立创建，不关联请求" : "Create a standalone goal"}</option>
+                {missingRequest && <option value={requestId} disabled>
+                  {zh ? "原请求已停止或不可用，请重新选择" : "Request unavailable. Select again."}
+                </option>}
+                {requests.map(m => <option key={m.id} value={m.id}>
+                  {m.channel_id || "main"} · {m.content.slice(0, 80)} · {m.id}
+                </option>)}
+              </select>
+            </label>
             <label className="grid gap-1.5">{zh ? "目标标题" : "Goal title"}
               <Input required value={title} disabled={saving} onChange={e => setTitle(e.target.value)} />
             </label>

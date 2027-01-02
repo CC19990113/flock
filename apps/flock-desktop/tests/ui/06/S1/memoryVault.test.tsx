@@ -144,15 +144,41 @@ describe("Memory vault", () => {
     expect(ui.text()).not.toContain("Decision 110");
   });
 
+  it("keeps the original report when optional advice is invalid or unavailable", async () => {
+    const ui = await mount();
+    const note = (id: string) => ({ id, workspace: "repo", scope: "workspace", type: "project",
+      title: "Database", content: "Store in " + id, draft: false, etag: id });
+    const plan = { etag: "v", warnings: [], conflicts: [[note("SQLite"), note("Postgres")]], archived: [] };
+    const draft = { source: "local_model", advisory_only: true, fallback_reason: null,
+      value: { explanation: "Invalid advice", recommendation: "Hide me", keep_ids: ["unknown"] } };
+    await ui.click("Review conflicts and archives");
+    await ui.change("Workspace to review", "repo");
+    for (const refiner of [draft, { ...draft, value: { keep_ids: null } },
+      { ...draft, advisory_only: false, value: { ...draft.value, keep_ids: [] } },
+      { ...draft, source: "deterministic", fallback_reason: "backend timed out" }]) {
+      ui.client.mockResolvedValueOnce(Response.json({ ...plan, refiner }));
+      await ui.click("Compare revisions");
+      expect(ui.text()).not.toContain("Invalid advice");
+      expect(ui.text()).toContain("Store in SQLite");
+    }
+    expect(ui.text()).toContain("Original report only · backend timed out");
+    await ui.change("Workspace to review", "other");
+    expect(ui.text()).not.toContain("backend timed out");
+  });
+
   it("compares workspace revisions and requires confirmation before archiving or restoring", async () => {
     const ui = await mount();
     const note = (id: string) => ({ id, workspace: "repo", scope: "workspace", type: "project",
       title: "Storage", content: "use " + id, draft: false, etag: id + "-revision" });
     const plan = { etag: "preview", warnings: [], conflicts: [[note("SQLite"), note("files")]], archived: [] };
+    const suggestion = { advisory_only: true, source: "flock_agent", fallback_reason: null,
+      value: { explanation: "Two storage choices", recommendation: "Keep database", keep_ids: ["SQLite"] } };
     await ui.click("Review conflicts and archives");
     await ui.change("Workspace to review", "repo");
-    ui.client.mockResolvedValueOnce(Response.json(plan));
+    ui.client.mockResolvedValueOnce(Response.json({ ...plan, refiner: suggestion }));
     await ui.click("Compare revisions");
+    expect(ui.text()).toContain("Two storage choices");
+    expect(ui.text()).toContain("Suggested to keep SQLite");
     expect(ui.client.mock.calls[1][0]).toBe("/api/v1/sessiongraph/conflicts");
     expect(ui.text()).toContain("use SQLite");
     expect(ui.text()).toContain("use files");
@@ -163,6 +189,7 @@ describe("Memory vault", () => {
     const init = ui.client.mock.calls[2][1];
     expect(new Headers(init.headers).get("If-Match")).toBe('"preview"');
     expect(JSON.parse(String(init.body))).toEqual({ workspace: "repo", action: "archive", id: "files" });
+    expect(ui.text()).not.toContain("Two storage choices");
     await ui.click("Restore files");
     ui.client.mockResolvedValueOnce(Response.json({error:"changed"}, { status: 412 }));
     await ui.click("Confirm restore");
@@ -247,8 +274,12 @@ describe("Memory vault", () => {
     expect(client).toHaveBeenCalledTimes(1);
     await ui.change("Indexed workspace", "/dev/repo");
     await ui.change("Vault workspace", "repo");
-    client.mockResolvedValueOnce(Response.json(plan));
+    const advice = { advisory_only: true, source: "local_model", fallback_reason: null,
+      value: { candidates: [{ type: "project", content: "Package tooling", rationale: "Frequent request" }] } };
+    client.mockResolvedValueOnce(Response.json({ ...plan, refiner: advice }));
     await ui.click("Preview suggestions");
+    expect(ui.text()).toContain("Package tooling");
+    expect(ui.text()).toContain("Frequent request");
     const [path, init] = client.mock.calls[1];
     const pair = { source_workspace: "/dev/repo", workspace: "repo" };
     expect(path).toBe("/api/v1/sessiongraph/learning");
@@ -262,6 +293,7 @@ describe("Memory vault", () => {
     expect(new Headers(decision.headers).get("If-Match")).toEqual('"revision"');
     expect(client.mock.calls[3][0]).toBe(url);
     expect(ui.text()).not.toContain("Always use pnpm");
+    expect(ui.text()).not.toContain("Package tooling");
   });
 
   it("roves between notes and keeps modified or composing navigation inside the current control", async () => {
@@ -337,6 +369,163 @@ describe("Memory vault", () => {
     expect(ui.nodes("form")).toHaveLength(0);
     expect(ui.text()).toContain("Revised reading list");
     expect(ui.text()).toContain("Note saved");
+  });
+});
+
+describe("Ranked Vault search", () => {
+  const note: MemoryVaultNote = {
+    id: "build #1", scope: "workspace", type: "project", workspace: "project-123",
+    title: "Build", content: "Review the release", etag: "workspace-version", draft: false,
+  };
+  const other = { ...note, workspace: "project-999", title: "Other", content: "Do not edit", etag: "other" };
+  const ranked = {
+    kind: "vault", total: 12, truncated: true,
+    retrieval: { mode: "hybrid", provider: "onnx", model_id: "e5" },
+    notes: [{
+      id: note.id, scope: note.scope, workspace: note.workspace, title: note.title,
+      score_breakdown: { lexical_rank: null, semantic_score: 0.9, rrf_score: 0.0164 },
+    }],
+  };
+  const path = "C:\\demo\\repo A";
+  const searchFields = async (ui: Awaited<ReturnType<typeof mount>>) => {
+    await ui.change("Search published notes", "  发布 + notes  ");
+    await ui.change("Search workspace", path);
+    await ui.change("Search agent", "reviewer");
+  };
+  const historyLabel = "Include workspace history";
+
+  it("submits on demand, shows scores and independent history modes only for opted-in absolute workspaces", async () => {
+    const ui = await mount();
+    expect(ui.button("Search").attrs.has("disabled")).toBe(true);
+    await ui.change("Search workspace", "alias");
+    expect(ui.field(historyLabel).attrs.has("disabled")).toBe(true);
+    await ui.change("Search workspace", path + "\\");
+    expect(ui.field(historyLabel).attrs.has("disabled")).toBe(true);
+    await searchFields(ui);
+    const field = ui.field("Search published notes");
+    await ui.press(field, "Enter", { isComposing: true });
+    await ui.press(field, "Enter", { repeat: true });
+    expect(ui.client).toHaveBeenCalledTimes(1);
+    const history = {
+      retrieval: "default", total: 3, truncated: true, cards: [{
+        source: "codex", sessionId: "s1", workspace: path, chunkIdx: 0, digest: "Prior decision",
+        score: 0.03, matchSignals: { bm25Rank: 2, vecScore: 0.75 },
+      }],
+    };
+    ui.client.mockResolvedValueOnce(Response.json({ ...ranked, history }));
+    await ui.press(field, "Enter");
+    const [request, init] = ui.client.mock.calls[1];
+    const params = new URL(request, "http://flock.test");
+    expect(params.pathname).toBe(url + "-search");
+    expect(init.method).toBe("GET");
+    expect(Object.fromEntries(params.searchParams)).toEqual({ query: "发布 + notes", workspace: path, agent: "reviewer", limit: "10" });
+    expect(ui.text()).toContain("Note matches · 1 / 12 · Truncated");
+    expect(ui.text()).toContain("onnx · e5");
+    expect(ui.text()).toContain("Semantic 0.9 · RRF 0.0164");
+    expect(ui.text()).not.toContain("Prior decision");
+    ui.field(historyLabel).checked = true;
+    await ui.fire(ui.field(historyLabel), "click");
+    ui.client.mockResolvedValueOnce(Response.json({ ...ranked, history }));
+    await ui.click("Search");
+    expect(ui.client.mock.calls[2][0]).toContain("history=true");
+    expect(ui.text()).toContain("History (read-only) · 1 / 3 · Truncated · default");
+    expect(ui.text()).toContain("Prior decision");
+    expect(ui.text()).toContain("Lexical #2 · Semantic 0.75 · RRF 0.03");
+    const wrong = { ...history, cards: [{ ...history.cards[0], workspace: "/other/repo A", digest: "Wrong project" }] };
+    ui.client.mockResolvedValueOnce(Response.json({ ...ranked, history: wrong }));
+    await ui.click("Show more results");
+    expect(ui.client.mock.calls[3][0]).toContain("limit=20");
+    expect(ui.text()).not.toContain("Wrong project");
+    expect(ui.text()).toContain("History unavailable");
+    await ui.change("Search workspace", "/different/repo A");
+    expect(ui.field(historyLabel).checked).toBe(false);
+    expect(ui.text()).not.toContain("Prior decision");
+  });
+
+  it("re-reads a hit by exact identity and edits it without disturbing list filters", async () => {
+    const ui = await mount(mockClient(snapshot({ notes: [other] })));
+    await ui.select(0, "Global");
+    await searchFields(ui);
+    ui.client.mockResolvedValueOnce(Response.json(ranked));
+    await ui.click("Search");
+    ui.client.mockResolvedValueOnce(Response.json(snapshot({ notes: [other, note] })));
+    await ui.fire(ui.nodes("button").find(n => n.textContent.endsWith("Open note"))!, "click");
+    const params = new URL(ui.client.mock.calls.at(-1)![0], "http://flock.test");
+    expect(Object.fromEntries(params.searchParams)).toEqual({ id: note.id, scope: "workspace", workspace: note.workspace });
+    expect(ui.text()).toContain(note.content);
+    expect(ui.text()).not.toContain(other.content);
+    expect(ui.button("Preview consolidation")).toBeUndefined();
+    await ui.click("Edit");
+    expect(ui.button("Search").attrs.has("disabled")).toBe(true);
+    await ui.change("Markdown body", "Updated");
+    const saved = { ...note, content: "Updated" };
+    ui.client.mockResolvedValueOnce(Response.json(saved))
+      .mockResolvedValueOnce(Response.json(snapshot({ notes: [saved] })));
+    await ui.submit();
+    const [, init] = ui.client.mock.calls.at(-2)!;
+    expect(new Headers(init.headers).get("If-Match")).toBe('"workspace-version"');
+    expect(JSON.parse(String(init.body))).toMatchObject({ id: note.id, workspace: note.workspace, content: "Updated" });
+    expect(ui.text()).toContain("Updated");
+    expect(ui.text()).not.toContain("Note matches");
+    await ui.click("Back to filtered list");
+    expect(ui.client.mock.calls.at(-1)![0]).toBe(url + "?scope=global");
+    expect(ui.tab(0, "Global").attrs.get("aria-selected")).toBe("true");
+  });
+
+  it("never edits another partition or a draft when a published hit disappears", async () => {
+    const ui = await mount();
+    await searchFields(ui);
+    ui.client.mockResolvedValueOnce(Response.json(ranked));
+    await ui.click("Search");
+    ui.client.mockResolvedValueOnce(Response.json(snapshot({ notes: [other, { ...note, draft: true }] })));
+    await ui.fire(ui.nodes("button").find(n => n.textContent.endsWith("Open note"))!, "click");
+    expect(ui.text()).toContain("Published note not found");
+    expect(ui.button("Edit")).toBeUndefined();
+    expect(ui.button("Delete")).toBeUndefined();
+    expect(ui.text()).not.toContain(other.content);
+    expect(ui.text()).not.toContain(note.content);
+    await ui.click("Back to filtered list");
+    expect(ui.text()).toContain(sample.content);
+  });
+
+  it("ignores late results, reports unsupported search locally and keeps published notes when history fails", async () => {
+    const ui = await mount();
+    await searchFields(ui);
+    let finish!: (response: Response) => void;
+    ui.client.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+    await ui.click("Search");
+    await ui.change("Search published notes", "second");
+    expect(ui.client.mock.calls[1][1].signal?.aborted).toBe(true);
+    ui.client.mockResolvedValueOnce(new Response("no route", { status: 404 }));
+    await ui.click("Search");
+    expect(ui.text()).toContain("Search unavailable");
+    expect(ui.text()).toContain(sample.content);
+    ui.field(historyLabel).checked = true;
+    await ui.fire(ui.field(historyLabel), "click");
+    ui.client.mockResolvedValueOnce(Response.json({
+      ...ranked, retrieval: { mode: "lexical_fallback", provider: "none", model_id: "", degraded_reason: "No model" },
+      history: { degraded: true, reason: "Missing index", cards: [] },
+    }));
+    await ui.click("Search");
+    await act(async () => finish(Response.json(ranked)));
+    expect(ui.text()).toContain("No model");
+    expect(ui.text()).toContain("History unavailable · Missing index");
+    expect(ui.text()).toContain("Open note");
+    expect(ui.text()).not.toContain("onnx");
+  });
+
+  it("keeps selection and conflict recovery tied to the original workspace when IDs collide", async () => {
+    const ui = await mount(mockClient(snapshot({ notes: [other, note] })));
+    await ui.fire(ui.nodes("button").filter(n => n.attrs.has("aria-pressed"))[1], "click");
+    expect(ui.text()).toContain(note.content);
+    await ui.click("Edit");
+    ui.client.mockResolvedValueOnce(new Response("Changed", { status: 412 }))
+      .mockResolvedValueOnce(Response.json(snapshot({ notes: [other] })));
+    await ui.submit();
+    await ui.click("Reload latest version");
+    expect(ui.button("Keep draft and continue editing")).toBeUndefined();
+    expect(ui.button("Use draft as new note")).toBeDefined();
+    expect(ui.text()).not.toContain(other.content);
   });
 });
 
@@ -562,8 +751,12 @@ describe("Consolidation and connectivity", () => {
     expect(dryRun.checked).toBe(true);
     expect(ui.text()).toContain("entire vault");
     const report = { etag: "plan", scanned: 7, duplicates: 3, merged: 3, removed: 3, warnings: ["Review similar topics"] };
-    ui.client.mockResolvedValueOnce(Response.json({ ...report, dry_run: true }));
+    const refiner = { advisory_only: true, source: "local_model", fallback_reason: null,
+      value: { groups: [{ title: "Infrastructure", note_ids: ["a", "b"], summary: "Two related rules" }] } };
+    ui.client.mockResolvedValueOnce(Response.json({ ...report, dry_run: true, refiner }));
     await ui.click("Preview consolidation");
+    expect(ui.text()).toContain("Two related rules");
+    expect(ui.text()).toContain("a · b");
     expect(ui.client).toHaveBeenCalledTimes(3);
     const [path, init] = ui.client.mock.calls[2];
     expect([path, init.method]).toEqual([url + "/consolidate", "POST"]);
@@ -582,6 +775,7 @@ describe("Consolidation and connectivity", () => {
     expect(ui.client.mock.calls[4][0]).toBe(url + "?scope=global");
     expect(ui.text()).toContain("Consolidation applied");
     expect(ui.text()).toContain("Combined three notes");
+    expect(ui.text()).not.toContain("Two related rules");
     expect(ui.text()).not.toContain("No changes written");
     expect(ui.text()).toContain("New index");
     expect(ui.field("Dry run").checked).toBe(true);

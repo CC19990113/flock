@@ -1,5 +1,5 @@
 import type { Board, Discussion, FilePage, Inspection, PullApi, PullReminder } from "./features/github/intake";
-import { decodeFederation, decodeList, decodeStatus, rows } from "./runtime/decode";
+import { decodeFederation, decodeList, decodeStatus, isConcreteSessionId, rows } from "./runtime/decode";
 import { trackCommandLogRead } from "./runtime/commandLogs";
 import { reportFailure, type FrontendReport } from "./runtime/diagnostics";
 import type { TimelinePage, TimelineQuery } from "./features/logs/model/timeline";
@@ -11,6 +11,7 @@ import type {
   ApplyResult,
   AssetMutationResult,
   ChatMessage,
+  RoomMessagePage,
   CommandLogsResponse,
   CreateFederationInviteResponse,
   CreateFederationTokenRequest,
@@ -41,6 +42,9 @@ import type {
   HarnessDetection,
   HarnessTarget,
   HealthResponse,
+  HumanMessagePreview,
+  HumanMessageRequest,
+  StopRequestResponse,
   ImportSkillRequest,
   ManagedMcpServer,
   ManagedSkill,
@@ -65,7 +69,9 @@ import type {
   RollbackSkillRequest,
   Room,
   RoomApproval,
+  RoomSummaryWriteRequest,
   RoomApprovalStatus,
+  RoomChannel,
   RoomTokenUsageSummary,
   SendMessageRequest,
   SendMessageResponse,
@@ -108,6 +114,7 @@ import type {
   LearningRequest, LearningReport,
   WorkspaceReviewRequest, WorkspaceReviewReport,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
+  MemoryVaultSearchQuery, MemoryVaultSearchResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
   MemoryMaintenanceRequest, MemoryMaintenanceResponse, MemoryContextParams, MemoryContextResponse,
@@ -116,6 +123,7 @@ import type {
 export type {
   MemoryVaultKind, MemoryVaultNote,
   MemoryVaultScope, MemoryVaultSnapshot, MemoryVaultListQuery, MemoryVaultDeleteResponse,
+  MemoryVaultSearchQuery, MemoryVaultSearchResponse,
   MemoryVaultSaveRequest, MemoryVaultSaveResponse,
   MemoryVaultConsolidateRequest, MemoryVaultConsolidateResponse,
   MemoryMaintenanceRequest, MemoryMaintenanceResponse, MemoryContextParams, MemoryContextResponse,
@@ -280,7 +288,7 @@ export async function sendFrontendReport(report: FrontendReport): Promise<void> 
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     return await requestOnce<T>(path, init);
   } catch (error) {
@@ -388,11 +396,22 @@ export function createVaultApi(send: <T>(path: string, init: RequestInit) => Pro
         body: JSON.stringify(body),
         signal: opts.signal,
       }),
+    vaultSearch: (params: MemoryVaultSearchQuery, opts?: { signal?: AbortSignal }) => {
+      const query = new URLSearchParams({ query: params.query.trim() });
+      if (params.workspace?.trim()) query.set("workspace", params.workspace.trim());
+      if (params.agent?.trim()) query.set("agent", params.agent.trim());
+      if (params.history) query.set("history", "true");
+      if (params.limit !== undefined) query.set("limit", String(params.limit));
+      return send<MemoryVaultSearchResponse>(`/api/v1/sessiongraph/vault-search?${query}`, {
+        method: "GET", signal: opts?.signal,
+      });
+    },
     vaultList: (
       params?: MemoryVaultListQuery,
       opts?: { signal?: AbortSignal }
     ) => {
       const query = new URLSearchParams();
+      if (params?.id) query.set("id", params.id);
       if (params?.scope && params.scope !== "all") query.set("scope", params.scope);
       const kind = params?.kind ?? params?.type;
       if (kind) query.set("kind", kind);
@@ -467,6 +486,51 @@ function worktreeQuery(params?: Record<string, string | boolean | undefined>) {
   return query.size ? `?${query}` : "";
 }
 
+async function setRoomPaused(roomId: string, paused: boolean) {
+  const result = await request<{ room_id: string; paused: boolean }>(
+    `/api/v1/rooms/${encodeURIComponent(roomId)}/${paused ? "pause" : "resume"}`, { method: "POST" },
+  );
+  if (result?.room_id !== roomId || result.paused !== paused) throw new Error("Room state was not confirmed");
+  return result;
+}
+
+function validateHumanRoutes(body: HumanMessageRequest) {
+  for (const ids of [body.targets, body.routes?.map(route => route.peer_id)]) {
+    if (ids && (ids.some(id => !id.trim()) || new Set(ids).size !== ids.length)) {
+      throw new Error("Expected unique, non-empty recipients and routes");
+    }
+  }
+  if ((body.reply_strategy ?? "single") === "single" && (body.targets?.length ?? 0) > 1) {
+    throw new Error("Expected at most one selected recipient");
+  }
+  if (body.routes?.some(({ session_strategy: s }) => s.kind === "existing" && !isConcreteSessionId(s.session_id))) {
+    throw new Error("Expected a real session ID");
+  }
+}
+
+function validHumanDeliveries(result: SendMessageResponse, body: HumanMessageRequest) {
+  const deliveries = result.deliveries;
+  if (!Array.isArray(deliveries)) return false;
+  // Legacy main-room sends predate channel IDs and confirmed previews.
+  if (!deliveries.length) return result.channel_id === undefined && !body.channel_id &&
+    !body.channel_peers && !body.routes?.length && !body.supplement_request_id && !body.preview_fingerprint;
+  if ((body.reply_strategy ?? "single") === "single" && deliveries.length !== 1) return false;
+  const selected = new Set(body.targets);
+  if (selected.size && selected.size !== deliveries.length) return false;
+  const ids = new Set<string>();
+  const peers = new Set<string>();
+  for (const row of deliveries) {
+    if (!rows.delivery(row) || !row.id.trim() || !row.target_peer.trim() ||
+        row.room_id !== result.room_id || row.message_id !== result.message_id ||
+        ids.has(row.id) || peers.has(row.target_peer) ||
+        (selected.size && !selected.has(row.target_peer)) ||
+        (body.channel_peers && !body.channel_peers.includes(row.target_peer))) return false;
+    ids.add(row.id);
+    peers.add(row.target_peer);
+  }
+  return true;
+}
+
 export const api = {
   healthz: async (opts?: { signal?: AbortSignal }) => {
     const health = await request<HealthResponse>("/healthz", opts);
@@ -474,8 +538,8 @@ export const api = {
     observeProcess(health.pid);
     return health;
   },
-  status: (opts?: { passive?: boolean; signal?: AbortSignal }) =>
-    request<StatusResponse>(
+  status: (opts?: { passive?: boolean; signal?: AbortSignal }): Promise<StatusResponse> =>
+    request<unknown>(
       opts?.passive ? "/api/v1/status?passive=1" : "/api/v1/status",
       { signal: opts?.signal, headers: opts?.passive ? { "x-flock-passive": "1" } : undefined }
     ).then(decodeStatus),
@@ -575,18 +639,78 @@ export const api = {
         method: "DELETE",
       }
     ),
-  listRoomMessages: async (roomId: string, limit?: number, opts?: { signal?: AbortSignal }): Promise<ChatMessage[]> => {
-    const query = limit !== undefined && Number.isFinite(limit)
-      ? `?limit=${Math.max(1, Math.min(500, Math.floor(limit)))}`
-      : "";
-    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, opts);
+  putRoomSummary: (
+    id: string,
+    body: RoomSummaryWriteRequest,
+    opts?: { signal?: AbortSignal }
+  ) => request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}/summary`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+    signal: opts?.signal,
+  }),
+  deleteRoomSummary: (
+    id: string,
+    baseRev?: number,
+    opts?: { signal?: AbortSignal }
+  ) => {
+    const query = baseRev === undefined ? "" : `?base_rev=${encodeURIComponent(baseRev)}`;
+    return request<Room>(`/api/v1/rooms/${encodeURIComponent(id)}/summary${query}`, {
+      method: "DELETE",
+      signal: opts?.signal,
+    });
+  },
+  listRoomChannels: async (roomId: string, opts?: { signal?: AbortSignal }): Promise<RoomChannel[]> => {
+    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/channels`, opts);
+    const channels = decodeList<RoomChannel>(data, "channels", rows.roomChannel);
+    if (channels.some((channel) => channel.room_id !== roomId)) {
+      throw new Error("Room channels belong to a different room");
+    }
+    return channels;
+  },
+  listRoomMessages: async (roomId: string, limit?: number, opts?: {
+    signal?: AbortSignal; channel_id?: string; message_id?: string;
+    after_message_id?: string; before_message_id?: string;
+  }): Promise<RoomMessagePage> => {
+    const { signal, channel_id: channel, message_id: exact, after_message_id: after, before_message_id: before } = opts ?? {};
+    const cursors = [after, before, exact].filter(id => id !== undefined);
+    if (cursors.length > 1 || cursors.some(id => !id?.trim()) ||
+        (channel !== undefined && !channel.trim())) {
+      throw new Error("Expected one non-empty room cursor or message ID");
+    }
+    const params = new URLSearchParams();
+    if (limit !== undefined && Number.isFinite(limit)) {
+      params.set("limit", String(Math.max(1, Math.min(500, Math.floor(limit)))));
+    }
+    if (channel) params.set("channel_id", channel);
+    if (after) params.set("after_message_id", after);
+    if (before) params.set("before_message_id", before);
+    if (exact) params.set("message_id", exact);
+    const query = params.size ? `?${params}` : "";
+    const data = await request<unknown>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`, { signal });
     const messages = decodeList<ChatMessage>(data, "messages", rows.message);
     const owner = (data as { room?: { id?: unknown } }).room;
     if ((owner !== undefined && owner?.id !== roomId) ||
         messages.some((message) => message.room_id !== roomId)) {
       throw new Error("Room messages belong to a different room");
     }
-    return messages;
+    const more = (data as { has_more?: unknown }).has_more;
+    if (channel && messages.some(message => (message.channel_id ?? "main") !== channel)) {
+      throw new Error("Room messages belong to a different channel");
+    }
+    if (exact && (messages.length > 1 || messages.some(message => message.id !== exact))) {
+      throw new Error("Hub did not confirm the requested message");
+    }
+    if (more === undefined) return messages;
+    if (typeof more !== "boolean" || (more && !messages.length)) {
+      throw new Error("Invalid room history page");
+    }
+    // Preserve the array shape for callers that serialize or enumerate rows.
+    return Object.defineProperty(messages, "has_more", { value: more });
+  },
+  getRoomMessage: async (roomId: string, messageId: string): Promise<ChatMessage> => {
+    const message = await request<ChatMessage>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}`);
+    if (!rows.message(message) || message.room_id !== roomId || message.id !== messageId) throw new Error("Invalid source message");
+    return message;
   },
   getMessageWorkRecord: (roomId: string, messageId: string, opts?: { signal?: AbortSignal }) =>
     request<MessageWorkRecordResponse>(
@@ -600,22 +724,105 @@ export const api = {
     query: string,
     roomId?: string,
     limit?: number,
-    opts?: { signal?: AbortSignal }
+    opts?: { signal?: AbortSignal; channel_id?: string }
   ): Promise<MessageSearchHit[]> => {
     const params = new URLSearchParams();
     params.set("q", query);
     if (roomId?.trim()) params.set("room_id", roomId.trim());
+    if (opts?.channel_id !== undefined) {
+      if (!roomId?.trim() || !opts.channel_id.trim()) throw new Error("Channel search requires a room and channel");
+      params.set("channel_id", opts.channel_id);
+    }
     if (typeof limit === "number" && limit > 0) {
       params.set("limit", String(Math.floor(limit)));
     }
     const hits = decodeList<MessageSearchHit>(
-      await request<unknown>(`/api/v1/messages/search?${params.toString()}`, opts),
+      await request<unknown>(`/api/v1/messages/search?${params.toString()}`, { signal: opts?.signal }),
       "hits", rows.hit
     );
     if (roomId?.trim() && hits.some(hit => hit.message.room_id !== roomId.trim())) {
       throw new Error("Search results belong to a different room");
     }
+    if (opts?.channel_id && hits.some(hit => (hit.message.channel_id ?? "main") !== opts.channel_id)) {
+      throw new Error("Search results belong to a different channel");
+    }
     return hits;
+  },
+  previewHumanMessage: async (roomId: string, body: HumanMessageRequest, signal?: AbortSignal) => {
+    validateHumanRoutes(body);
+    const plan = await request<HumanMessagePreview>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/human-message/preview`,
+      { method: "POST", body: JSON.stringify(body), signal },
+    );
+    if (plan?.room_id !== roomId || plan.op_id !== body.op_id ||
+        plan.reply_strategy !== (body.reply_strategy ?? "single") ||
+        typeof plan.fingerprint !== "string" || !plan.fingerprint.trim() ||
+        !Array.isArray(plan.targets) || !plan.targets.length ||
+        !plan.targets.every(t => rows.target(t) && t.peer_id.trim() &&
+          (t.model == null || typeof t.model === "string") &&
+          (t.session_strategy.kind !== "existing" || isConcreteSessionId(t.session_strategy.session_id))) ||
+        new Set(plan.targets.map(t => t.peer_id)).size !== plan.targets.length ||
+        (plan.reply_strategy === "single" && plan.targets.length !== 1) ||
+        (plan.supplement_request_id ?? null) !== (body.supplement_request_id ?? null)) {
+      throw new Error("Invalid human message preview");
+    }
+    if (body.channel_peers) {
+      const peers = new Set(body.channel_peers);
+      if (!peers.size || (plan.channel_id !== null &&
+          (typeof plan.channel_id !== "string" || !plan.channel_id.trim() || plan.channel_id === "main")) ||
+          !Array.isArray(plan.channel_peers) ||
+          plan.channel_peers.length !== peers.size || new Set(plan.channel_peers).size !== peers.size ||
+          !plan.channel_peers.every(peer => peers.has(peer)) ||
+          !plan.targets.every(target => peers.has(target.peer_id))) {
+        throw new Error("Hub did not confirm the requested channel members");
+      }
+    } else if ((plan.channel_id ?? "main") !== (body.channel_id ?? "main")) {
+      throw new Error("Hub did not confirm the requested channel");
+    }
+    const workspaces = plan.workspaces;
+    if ((body.routes?.length || workspaces !== undefined) &&
+        (!workspaces || typeof workspaces !== "object" || Array.isArray(workspaces) ||
+         plan.targets.some(({ peer_id }) => workspaces[peer_id] !== null && typeof workspaces[peer_id] !== "string"))) {
+      throw new Error("Hub did not confirm target workspaces");
+    }
+    const selected = new Set(body.targets);
+    if (selected.size && (selected.size !== plan.targets.length || plan.targets.some(t => !selected.has(t.peer_id)))) {
+      throw new Error("Hub did not confirm the selected recipients");
+    }
+    // Auto can resolve to a bound session or worktree. Explicit choices must
+    // survive preview, except supplements which inherit the original route.
+    if (!body.supplement_request_id && body.routes?.length) {
+      for (const target of plan.targets) {
+        const route = body.routes.find(r => r.peer_id === target.peer_id);
+        if (!route) continue;
+        const chosen = route.session_strategy, resolved = target.session_strategy;
+        if ((route.model && route.model !== target.model) ||
+            (chosen.kind !== "auto" && chosen.kind !== resolved.kind) ||
+            (chosen.kind === "existing" && resolved.kind === "existing" &&
+              (chosen.session_id !== resolved.session_id || resolved.fallback_to_new))) {
+          throw new Error("Hub did not confirm the selected session or model");
+        }
+      }
+    }
+    return plan;
+  },
+  sendHumanMessage: async (roomId: string, body: HumanMessageRequest) => {
+    validateHumanRoutes(body);
+    const result = await request<SendMessageResponse>(
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/human-message`,
+      { method: "POST", body: JSON.stringify(body) },
+    );
+    if (result?.room_id !== roomId || typeof result.message_id !== "string" || !result.message_id.trim() ||
+        !validHumanDeliveries(result, body) ||
+        (result.execution_started !== undefined && typeof result.execution_started !== "boolean") ||
+        (result.supplement_request_id ?? null) !== (body.supplement_request_id ?? null) ||
+        (body.supplement_request_id && result.request_id != null && result.request_id !== body.supplement_request_id) ||
+        (body.channel_peers
+          ? typeof result.channel_id !== "string" || !result.channel_id.trim() || result.channel_id === "main"
+          : (result.channel_id ?? "main") !== (body.channel_id ?? "main"))) {
+      throw new Error("Human message was not confirmed");
+    }
+    return result.channel_id ? result : { ...result, channel_id: "main" };
   },
   sendMessage: (body: SendMessageRequest, opts?: { signal?: AbortSignal }) =>
     request<SendMessageResponse>("/api/v1/messages", {
@@ -692,6 +899,33 @@ export const api = {
       await request<unknown>("/api/v1/deliveries", opts),
       "deliveries", rows.delivery
     ),
+  stopRequest: async (requestId: string) => {
+    if (!requestId.trim()) throw new Error("Missing request ID");
+    const result = await request<StopRequestResponse>(
+      `/api/v1/requests/${encodeURIComponent(requestId)}/stop`, { method: "POST" },
+    );
+    if (result?.request_id !== requestId || result.stopped !== true ||
+        !Array.isArray(result.deliveries) || !result.deliveries.every(rows.delivery)) {
+      throw new Error("Request stop was not confirmed");
+    }
+    if (result.targets !== undefined) {
+      const byId = new Map(result.deliveries.map(row => [row.id, row]));
+      if (!Array.isArray(result.targets) || result.targets.length !== byId.size || result.targets.some(target => {
+        const delivery = byId.get(target?.delivery_id);
+        if (!delivery) return true;
+        byId.delete(delivery.id);
+        return delivery.target_peer !== target.target_peer ||
+          (delivery.target_session ?? null) !== (target.target_session ?? null) ||
+          delivery.status !== target.status ||
+          !["stopped", "already_failed", "already_received", "unconfirmed"].includes(target.stop_status);
+      })) {
+        throw new Error("Inconsistent stop target receipts");
+      }
+    }
+    return result;
+  },
+  pauseRoom: (roomId: string) => setRoomPaused(roomId, true),
+  resumeRoom: (roomId: string) => setRoomPaused(roomId, false),
   cancelDelivery: (id: string) =>
     request<DeliveryRecord>(
       `/api/v1/deliveries/${encodeURIComponent(id)}/cancel`,

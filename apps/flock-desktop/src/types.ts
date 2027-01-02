@@ -1,3 +1,5 @@
+import type { MemoryRetrieval, MemoryScoreBreakdown } from "./components/memory/memoryModelApi";
+
 export type HarnessKind =
   | "antigravity"
   | "dsh_desktop"
@@ -67,6 +69,7 @@ export interface PeerProfile {
 }
 
 export interface PeerStatusSummary extends PeerProfile {
+  remote_node_id?: string;
   online: boolean;
   active_sessions: number;
   queued_deliveries: number;
@@ -224,6 +227,30 @@ export interface RoomTokenUsageSummary {
   by_peer: Record<string, TokenUsage>;
 }
 
+export interface RoomSummary {
+  content: string;
+  conclusion?: string | null;
+  completed: string[];
+  open_issues: string[];
+  next_steps: string[];
+  updated_by: string;
+  updated_at: number;
+  source_message_id?: string | null;
+  rev: number;
+  idempotency_key?: string | null;
+}
+
+export interface RoomSummaryWriteRequest {
+  content: string;
+  conclusion?: string | null;
+  completed?: string[];
+  open_issues?: string[];
+  next_steps?: string[];
+  source_message_id?: string | null;
+  base_rev?: number;
+  idempotency_key?: string | null;
+}
+
 export interface Room {
   id: string;
   title: string;
@@ -237,6 +264,22 @@ export interface Room {
   worktree_id?: string;
   peer_sessions?: Record<string, string>;
   peer_models?: Record<string, string>;
+  summary?: RoomSummary | null;
+  /** Can outlive the summary itself after a clear. */
+  summary_rev?: number;
+  authority_hub_id?: string | null;
+  authority_epoch?: number;
+}
+
+export interface RoomChannel {
+  room_id: string;
+  channel_id: string;
+  canonical_key_json: string;
+  display_label: string;
+  created_by: string;
+  created_at: number;
+  message_count: number;
+  last_at?: number | null;
 }
 
 export interface CreateRoomRequest {
@@ -360,9 +403,43 @@ export interface SessionFilter {
   offset?: number;
 }
 
-export interface ChatMessage {
+export type MessagePurpose = "message" | "question" | "progress" | "handoff" | "answer" | "final" | "system";
+
+export type RequestStatus = "pending_answer" | "pending_summary" | "delivered" | "partial_success"
+  | "failed" | "unconfirmed" | "stopped";
+
+export interface RequestProjection {
+  request_id?: string | null;
+  request_status?: RequestStatus | null;
+  request_status_rev?: number | null;
+  root_request_id?: string | null;
+  root_request_status?: RequestStatus | null;
+  root_request_status_rev?: number | null;
+}
+
+export interface ChatMessage extends RequestProjection {
   id: string;
   room_id: string;
+  // Optional read projections. WS events and older histories may omit them.
+  actor?: string | null;
+  purpose?: MessagePurpose | null;
+  targets?: string[] | null;
+  expected_reply_to?: string | null;
+  requires_action_for?: string[] | null;
+  action_required?: boolean | null;
+  claimed_now?: boolean | null;
+  pending_for?: string[] | null;
+  deliveries?: DeliveryRecord[];
+  turn_id?: string | null;
+  parent_turn_id?: string | null;
+  round_id?: string | null;
+  return_channel_id?: string | null;
+  return_message_id?: string | null;
+  return_peer?: string | null;
+  return_session?: string | null;
+  request_stopped?: boolean;
+  channel_id?: string;
+  source_message_id?: string | null;
   from_peer: string;
   from_session?: string | null;
   content: string;
@@ -373,15 +450,20 @@ export interface ChatMessage {
   token_usage?: TokenUsage | null;
 }
 
+// A missing flag is a legacy window, not proof that history is exhausted.
+export type RoomMessagePage = ChatMessage[] & { readonly has_more?: boolean };
+
 export interface MessageSearchHit {
   message: ChatMessage;
   snippet: string;
 }
 
-export interface DeliveryRecord {
+export interface DeliveryRecord extends RequestProjection {
   id: string;
   message_id: string;
   room_id: string;
+  channel_id?: string;
+  turn_id?: string | null;
   from_peer: string;
   target_peer: string;
   target_session?: string | null;
@@ -417,6 +499,7 @@ export interface SleepStatusPayload {
 }
 
 export interface StatusResponse {
+  local_node_id?: string;
   paused: boolean;
   uptime_secs: number;
   peers_online: number;
@@ -434,16 +517,67 @@ export interface SendMessageRequest {
   from_session?: string;
   room_id?: string;
   room_title?: string;
+  channel_id?: string;
+  channel_peers?: string[];
   targets: TargetRoute[];
   content: string;
   reply_to?: string;
   attachments?: Attachment[];
 }
 
-export interface SendMessageResponse {
+export interface SendMessageResponse extends RequestProjection {
   message_id: string;
   room_id: string;
+  channel_id: string;
+  turn_id?: string | null;
+  supplement_request_id?: string | null;
+  execution_started?: boolean;
+  purpose?: MessagePurpose | null;
   deliveries: DeliveryRecord[];
+  hints?: string[];
+}
+
+export type HumanReplyStrategy = "single" | "all" | "mention_only";
+
+export interface HumanMessageRequest {
+  op_id: string;
+  content: string;
+  channel_id?: string;
+  channel_peers?: string[];
+  routes?: TargetRoute[];
+  preview_fingerprint?: string;
+  supplement_request_id?: string;
+  targets?: string[];
+  reply_to?: string | null;
+  reply_strategy?: HumanReplyStrategy;
+  attachments?: Attachment[] | null;
+}
+
+export interface HumanMessagePreview {
+  room_id: string;
+  op_id: string;
+  channel_id?: string | null;
+  channel_peers?: string[];
+  supplement_request_id?: string | null;
+  workspaces?: Record<string, string | null>;
+  targets: TargetRoute[];
+  reply_strategy: HumanReplyStrategy;
+  mentioned_peers: string[];
+  quoted_peer: string | null;
+  fingerprint: string;
+}
+
+export interface StopRequestResponse {
+  request_id: string;
+  stopped: true;
+  deliveries: DeliveryRecord[];
+  targets?: {
+    delivery_id: string;
+    target_peer: string;
+    target_session?: string | null;
+    status: DeliveryStatus;
+    stop_status: "stopped" | "already_failed" | "already_received" | "unconfirmed";
+  }[];
 }
 
 export type HarnessTarget =
@@ -543,6 +677,7 @@ export interface StreamDeltaPayload {
   peer_id: string;
   session_id: string;
   room_id?: string | null;
+  channel_id?: string | null;
   message_id?: string | null;
   kind?: StreamDeltaKind;
   delta: string;
@@ -558,6 +693,7 @@ export interface LiveStreamState {
   peer_id: string;
   session_id: string;
   room_id: string;
+  channel_id?: string | null;
   message_id?: string | null;
   text: string;
   steps: WorkRecordStep[];
@@ -771,6 +907,8 @@ export interface GoalTaskInput {
 }
 
 export interface CreateGoalRequest {
+  /** Existing request to link when creating a Goal via the room endpoint. */
+  request_id?: string;
   title: string;
   description: string;
   acceptance?: string;
@@ -871,6 +1009,7 @@ export type WsUiEvent =
   | { type: "session_updated"; payload: SessionRef }
   | { type: "sessions_batch"; payload: SessionsBatchPayload }
   | { type: "message_created"; payload: ChatMessage }
+  | { type: "message_updated"; payload: ChatMessage }
   | { type: "room_updated"; payload: Room }
   | { type: "room_deleted"; payload: RoomDeletedPayload }
   | { type: "delivery_updated"; payload: DeliveryRecord }
@@ -950,6 +1089,7 @@ export interface SessionGraphQueryRequest {
 }
 
 export interface SessionGraphHit {
+  score_breakdown?: MemoryScoreBreakdown;
   sessionId: string;
   source: string;
   title?: string;
@@ -996,6 +1136,7 @@ export interface SessionGraphVectorInfo {
 }
 
 export interface SessionGraphSearchResponse extends SessionGraphWarnings, SessionGraphPageInfo {
+  retrieval?: MemoryRetrieval;
   operation: "search";
   hits: SessionGraphHit[];
   total: number;
@@ -1010,6 +1151,7 @@ export interface SessionGraphRecallMatchSignals {
 }
 
 export interface SessionGraphRecallCard {
+  score_breakdown?: MemoryScoreBreakdown;
   source: string;
   sessionId: string;
   workspace: string;
@@ -1039,6 +1181,7 @@ export interface SessionGraphRemoteError {
 }
 
 export interface SessionGraphRecallResponse extends SessionGraphWarnings, SessionGraphPageInfo, SessionGraphVectorInfo {
+  retrieval?: MemoryRetrieval;
   operation: "recall";
   cards: SessionGraphRecallCard[];
   total: number;
@@ -1178,6 +1321,7 @@ export interface SessionGraphTraceResponse {
 }
 
 export interface SessionGraphIndexResponse {
+  retrieval?: MemoryRetrieval;
   indexPath: string;
   added: number;
   updated: number;
@@ -1889,7 +2033,15 @@ export interface WorkspaceRevision {
   content: string;
 }
 
+export interface RefinerAdvice<T> {
+  advisory_only: true;
+  source: "local_model" | "flock_agent" | "deterministic";
+  fallback_reason: string | null;
+  value: T;
+}
+
 export interface WorkspaceReviewReport {
+  refiner?: RefinerAdvice<{ explanation: string; recommendation: string; keep_ids: string[] }>;
   etag: string;
   conflicts: WorkspaceRevision[][];
   archived: WorkspaceRevision[];
@@ -1909,6 +2061,9 @@ export interface RelatedRule extends WorkspaceRevision {
 }
 
 export interface LearningReport {
+  refiner?: RefinerAdvice<{
+    candidates: { type: MemoryVaultKind; content: string; topic?: string; rationale?: string }[];
+  }>;
   etag: string;
   scanned: number;
   truncated: boolean;
@@ -1930,6 +2085,7 @@ export interface LearningReport {
 // Hubs serialize the note kind as either "type" or "kind". Older notes can
 // identify themselves by path or slug and store the Markdown in "body".
 export interface MemoryVaultNote {
+  score_breakdown?: MemoryScoreBreakdown;
   id?: string;
   key?: string;
   slug?: string;
@@ -1977,6 +2133,7 @@ export interface MemoryVaultMemoryMdBudget {
 export type MemoryVaultWarning = string;
 
 export interface MemoryVaultSnapshot extends MemoryVaultMemoryMdBudget {
+  retrieval?: MemoryRetrieval;
   notes: MemoryVaultNote[];
   total: number;
   etag: string;
@@ -1997,6 +2154,7 @@ export interface MemoryVaultSaveResponse extends MemoryVaultMemoryMdBudget {
 export type MemoryVaultUpsertResponse = MemoryVaultNote | MemoryVaultSaveResponse;
 
 export interface MemoryVaultListQuery {
+  id?: string;
   scope?: MemoryVaultScope | "all";
   q?: string;
   type?: MemoryVaultKind;
@@ -2007,6 +2165,35 @@ export interface MemoryVaultListQuery {
   stale_only?: boolean;
   staleness_days?: number;
   limit?: number;
+}
+
+export interface MemoryVaultSearchQuery {
+  query: string;
+  workspace?: string;
+  agent?: string;
+  history?: boolean;
+  limit?: number;
+}
+
+// Search returns references, never the Markdown body or the version required for editing.
+export type MemoryVaultSearchHit = Pick<MemoryVaultNote,
+  "scope" | "workspace" | "agent" | "type" | "title" | "updated_at" | "stale" | "score_breakdown"
+> & { id: string };
+
+export interface MemoryVaultSearchResponse {
+  kind: "vault";
+  notes: MemoryVaultSearchHit[];
+  total?: number;
+  truncated: boolean;
+  retrieval: MemoryRetrieval;
+  history?: {
+    cards: SessionGraphRecallCard[];
+    total?: number;
+    truncated?: boolean;
+    retrieval?: "hybrid" | "default";
+    degraded?: boolean;
+    reason?: string;
+  };
 }
 
 export interface MemoryVaultConsolidateRequest {
@@ -2022,6 +2209,7 @@ export interface MemoryVaultHubConsolidateRequest {
 }
 
 export interface MemoryVaultConsolidateResponse {
+  refiner?: RefinerAdvice<{ groups: { title: string; summary: string; note_ids: string[] }[] }>;
   etag?: string;
   snapshot_etag?: string;
   summary?: string;

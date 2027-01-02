@@ -86,6 +86,12 @@ pub struct AdapterDispatchRequest {
     pub model: Option<String>,
 }
 
+/// Internal routing placeholders must never be used as native session IDs.
+pub fn is_new_session_key(key: &str) -> bool {
+    let key = key.trim();
+    key == "__new__" || key.starts_with("__new__:")
+}
+
 /// Default display title for a conversation created for a room.
 pub fn new_room_session_title(
     strategy: &SessionStrategy,

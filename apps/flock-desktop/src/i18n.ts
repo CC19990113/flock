@@ -415,6 +415,8 @@ export interface Messages {
     anchorTurnRange: string;
     recallMeta: string;
     degradedBadge: string;
+    embeddingSectionTitle: string;
+    refinerSectionTitle: string;
     scoreLabel: string;
     filesLabel: string;
     expandWindowBtn: string;
@@ -2300,6 +2302,8 @@ const EN_MESSAGES: Messages = {
     anchorTurnRange: "turns {start}–{end}",
     recallMeta: "{cards} cards · ~{tokens} tokens ({chars} chars)",
     degradedBadge: "BM25 fallback",
+    embeddingSectionTitle: "Embeddings and indexing",
+    refinerSectionTitle: "Memory refiner",
     scoreLabel: "Score {score}",
     filesLabel: "Files",
     expandWindowBtn: "Inspect Local Window",
@@ -4459,6 +4463,8 @@ const ZH_MESSAGES: Messages = {
     anchorTurnRange: "第 {start}–{end} 轮",
     recallMeta: "{cards} 张卡片 · 约 {tokens} tokens（{chars} 字符）",
     degradedBadge: "已降级为 BM25",
+    embeddingSectionTitle: "向量模型与索引",
+    refinerSectionTitle: "记忆精炼",
     scoreLabel: "相关度 {score}",
     filesLabel: "涉及文件",
     expandWindowBtn: "展开局部片段",
@@ -4559,7 +4565,7 @@ const ZH_MESSAGES: Messages = {
     filesLoading: "正在解析涉及文件...",
     filesEmpty: "当前会话暂无工具触达的文件记录。",
     keyboardHint: "⌘K 搜索 · ↑↓ 切换 · Esc 收起",
-    signalBm25: "字面",
+    signalBm25: "词法",
     signalVec: "语义",
     copyMsgTooltip: "复制消息内容",
     sourceChipAll: "全部",
@@ -4572,7 +4578,7 @@ const ZH_MESSAGES: Messages = {
     engineTooltip: "v6 RAG 本地混合引擎：中英文 BM25 + 512 维离线哈希向量，经 RRF 融合排序",
     signalExactAnd: "精准",
     signalCoverage: "命中 {pct}%",
-    signalBm25Tooltip: "字面 BM25 排名 #{rank}",
+    signalBm25Tooltip: "词法 BM25 排名 #{rank}",
     signalVecTooltip: "本地向量相似度 {score}",
     signalExactAndTooltip: "查询词全部直接命中（精确 AND）",
     signalCoverageTooltip: "查询词覆盖率：{pct}%",

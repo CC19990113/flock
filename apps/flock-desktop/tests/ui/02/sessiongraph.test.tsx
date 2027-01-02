@@ -102,7 +102,7 @@ function mockScreen(api: object) {
     fmt: (s: string, fields: Record<string, string>) => s.replace(/\{(\w+)\}/g, (_, k) => fields[k]),
   }));
   vi.doMock("../../../src/PreferencesContext", () => ({
-    usePreferences: () => ({ t: { sessiongraph: labels, wizard: labels, app: labels }, resolvedLocale: "en" }),
+    usePreferences: () => ({ t: { sessiongraph: labels, wizard: labels, app: labels, modules: labels }, resolvedLocale: "en" }),
   }));
   vi.doMock("../../../src/components/ui/Tooltip", () => ({ UiTooltip: pass, UiTooltipProvider: pass }));
   vi.doMock("../../../src/components/Dropdown", () => ({ SelectDropdown: () => null }));
@@ -156,6 +156,17 @@ dom("SG-R2 index", () => {
     await show(<SyncReport progress={{ ...frame("error"), report }} />);
     expect(host.querySelector("details")?.textContent).toContain("timeout");
     expect(host.textContent).not.toContain("doneSummary");
+  });
+
+  it("refreshes exactly once for a completed run even if React batches the syncing flag", async () => {
+    const sessionGraphStatus = vi.fn().mockResolvedValue({ indexed: false });
+    mockScreen({ sessionGraphStatus });
+    const { SessionGraphView } = await import("../../../src/components/SessionGraphView");
+    await show(<SessionGraphView online syncing={false} />);
+    expect(sessionGraphStatus).toHaveBeenCalledTimes(1);
+    await show(<SessionGraphView online syncing={false} completedSyncId="fast-sync" />);
+    await show(<SessionGraphView online syncing={false} completedSyncId="fast-sync" />);
+    expect(sessionGraphStatus).toHaveBeenCalledTimes(2);
   });
 
   it("blocks concurrent indexing and exposes partial failures and invalid reports", async () => {

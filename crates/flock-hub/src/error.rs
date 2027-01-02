@@ -172,6 +172,7 @@ impl IntoResponse for HubHttpError {
             | FlockError::EchoGuard(_)
             | FlockError::GloballyPaused => StatusCode::FORBIDDEN,
             FlockError::NotFound(_) => StatusCode::NOT_FOUND,
+            FlockError::Conflict(_) => StatusCode::CONFLICT,
             FlockError::InvalidRequest(_) | FlockError::Serde(_) => StatusCode::BAD_REQUEST,
             FlockError::HopLimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
             FlockError::ModuleRequired { .. } => StatusCode::SERVICE_UNAVAILABLE,

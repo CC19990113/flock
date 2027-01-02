@@ -633,7 +633,7 @@ echo '{"type":"result","conversation_id":"conv-cli-77","status":"success","respo
 }
 
 #[tokio::test]
-async fn tailer_streams_model_generic_tool_results_and_stops_on_outbound_message() {
+async fn tailer_streams_model_generic_tool_results_and_keeps_tracking_after_progress() {
     let tmp = TempDir::new().unwrap();
     let transcript = tmp.path().join("transcript.jsonl");
     fs::write(&transcript, "").unwrap();
@@ -692,6 +692,8 @@ async fn tailer_streams_model_generic_tool_results_and_stops_on_outbound_message
     let mut outbound = make_msg("m-out", "room-9", "antigravity", "Done");
     outbound.from_session = Some("conv-tail-gen".to_string());
     adapter.on_outbound_message("antigravity", &outbound).await;
+    assert!(adapter.tailer().is_tailing("conv-tail-gen").await);
+    adapter.tailer().stop_tail("conv-tail-gen").await;
     assert!(!adapter.tailer().is_tailing("conv-tail-gen").await);
 }
 
@@ -2455,6 +2457,7 @@ async fn agy_batch_arguments_flatten_cr_and_lf() {
             None,
             Duration::from_secs(5),
             false,
+            None,
         )
         .await
         .unwrap();

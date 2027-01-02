@@ -1391,18 +1391,48 @@ mod queue_inbox {
         for wait in readers.iter_mut().chain(std::iter::once(&mut other)) {
             assert!(futures_util::poll!(wait).is_pending());
         }
-        let sent = validate_and_enqueue(&state, request("receiver"))
-            .await
-            .unwrap();
+        // A parked reader must not own the notification registry or prevent
+        // a publisher from waking the rest, even with no further reader polls.
+        assert!(inbox.has_room_peer_waiter(ROOM, PEER, Some("other")));
+        let sent = timeout(
+            super::WAIT,
+            validate_and_enqueue(&state, request("receiver")),
+        )
+        .await
+        .expect("publisher blocked on idle readers")
+        .unwrap();
+        let mut pages = Vec::new();
         for reader in readers {
             let result = timeout(super::WAIT, reader).await.unwrap().unwrap();
             assert_eq!(result.messages.len(), 1);
             assert_eq!(result.messages[0].id, sent.message_id);
+            pages.push(result);
         }
         assert!(futures_util::poll!(&mut other).is_pending());
         assert!(!inbox.has_room_peer_waiter(ROOM, PEER, Some("receiver")));
         drop(other);
         assert!(!inbox.has_room_waiter(ROOM));
+
+        // All 64 observed the same offer. Exactly one of their ACKs owns it.
+        let claims = futures_util::future::join_all(pages.into_iter().map(|mut page| {
+            let state = &state;
+            async move {
+                page.acknowledge(state, flock_core::MAIN_CHANNEL_ID, Some("receiver"))
+                    .await;
+                page.formatted(&state.store)[0]["claimed_now"]
+                    .as_bool()
+                    .unwrap()
+            }
+        }))
+        .await;
+        assert_eq!(claims.iter().filter(|won| **won).count(), 1);
+        let receipt = state
+            .store
+            .get_delivery(&sent.deliveries[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.status, DeliveryStatus::Delivered);
+        assert_eq!(receipt.target_session.as_deref(), Some("receiver"));
     }
 
     #[tokio::test]

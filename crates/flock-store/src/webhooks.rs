@@ -4,8 +4,10 @@ use flock_core::{
     WebhookDeliveryLog, WebhookDeliveryStatus, WebhookEventKind, WebhookRetryPolicy,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
-use std::str::FromStr;
+use std::error::Error;
+use std::fmt;
 
 const OUTBOUND_COLUMNS: &str = "id, name, url, enabled, events_json, signing_secret, headers_json, retry_policy_json, created_at, updated_at";
 const DELIVERY_LOG_COLUMNS: &str =
@@ -14,6 +16,67 @@ const INBOUND_COLUMNS: &str = "id, name, enabled, token_hash, token_prefix, sign
 
 const MAX_DELIVERY_LOGS_PER_WEBHOOK: i64 = 500;
 pub const WEBHOOKS_SCHEMA_VERSION: &str = "1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebhookConfigField {
+    Events,
+    Headers,
+    RetryPolicy,
+    DeliveryStatus,
+    Action,
+    DefaultSessionStrategy,
+}
+
+impl WebhookConfigField {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Headers => "headers",
+            Self::RetryPolicy => "retry_policy",
+            Self::DeliveryStatus => "delivery_status",
+            Self::Action => "action",
+            Self::DefaultSessionStrategy => "default_session_strategy",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WebhookDecodeError(WebhookConfigField);
+
+impl fmt::Display for WebhookDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid webhook configuration field {}", self.0.as_str())
+    }
+}
+
+impl Error for WebhookDecodeError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookConfigIssue {
+    pub id: String,
+    pub field: &'static str,
+}
+
+fn decode_error(field: WebhookConfigField) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        Box::new(WebhookDecodeError(field)),
+    )
+}
+
+fn decode_json<T: DeserializeOwned>(raw: &str, field: WebhookConfigField) -> rusqlite::Result<T> {
+    serde_json::from_str(raw).map_err(|_| decode_error(field))
+}
+
+fn decode_field(error: &rusqlite::Error) -> Option<&'static str> {
+    match error {
+        rusqlite::Error::FromSqlConversionFailure(_, _, source) => source
+            .downcast_ref::<WebhookDecodeError>()
+            .map(|error| error.0.as_str()),
+        _ => None,
+    }
+}
 
 pub(crate) fn init_webhooks_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -83,10 +146,10 @@ fn map_outbound_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboundWebhook
     let events_json: String = row.get(4)?;
     let headers_json: String = row.get(6)?;
     let retry_policy_json: String = row.get(7)?;
-    let events: Vec<WebhookEventKind> = serde_json::from_str(&events_json).unwrap_or_default();
-    let headers: BTreeMap<String, String> = serde_json::from_str(&headers_json).unwrap_or_default();
+    let events: Vec<WebhookEventKind> = decode_json(&events_json, WebhookConfigField::Events)?;
+    let headers: BTreeMap<String, String> = decode_json(&headers_json, WebhookConfigField::Headers)?;
     let retry_policy: WebhookRetryPolicy =
-        serde_json::from_str(&retry_policy_json).unwrap_or_default();
+        decode_json(&retry_policy_json, WebhookConfigField::RetryPolicy)?;
     Ok(OutboundWebhook {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -103,7 +166,12 @@ fn map_outbound_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboundWebhook
 
 fn map_delivery_log_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeliveryLog> {
     let status_raw: String = row.get(3)?;
-    let status = WebhookDeliveryStatus::from_str(&status_raw).unwrap_or(WebhookDeliveryStatus::Failed);
+    let status = match status_raw.trim() {
+        "pending" => WebhookDeliveryStatus::Pending,
+        "delivered" => WebhookDeliveryStatus::Delivered,
+        "failed" => WebhookDeliveryStatus::Failed,
+        _ => return Err(decode_error(WebhookConfigField::DeliveryStatus)),
+    };
     let http_status: Option<i64> = row.get(4)?;
     let duration_ms: i64 = row.get(5)?;
     let attempts: i64 = row.get(6)?;
@@ -122,10 +190,16 @@ fn map_delivery_log_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookDeli
 
 fn map_inbound_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboundWebhook> {
     let action_raw: String = row.get(6)?;
-    let action = InboundWebhookAction::from_str(&action_raw).unwrap_or_default();
+    let action = match action_raw.trim() {
+        "send_message" => InboundWebhookAction::SendMessage,
+        "create_goal" => InboundWebhookAction::CreateGoal,
+        _ => return Err(decode_error(WebhookConfigField::Action)),
+    };
     let strategy_json: Option<String> = row.get(10)?;
     let default_session_strategy: Option<SessionStrategy> =
-        strategy_json.and_then(|raw| serde_json::from_str(&raw).ok());
+        strategy_json
+            .map(|raw| decode_json(&raw, WebhookConfigField::DefaultSessionStrategy))
+            .transpose()?;
     Ok(InboundWebhook {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -163,6 +237,41 @@ impl FlockStore {
             out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    pub fn list_outbound_webhooks_tolerant(
+        &self,
+    ) -> Result<(Vec<OutboundWebhook>, Vec<WebhookConfigIssue>)> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {OUTBOUND_COLUMNS} FROM outbound_webhooks ORDER BY created_at DESC, id ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut hooks = Vec::new();
+        let mut issues = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        {
+            let id: String = row
+                .get(0)
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+            match map_outbound_row(row) {
+                Ok(hook) => hooks.push(hook),
+                Err(error) => {
+                    let Some(field) = decode_field(&error) else {
+                        return Err(FlockError::Storage(error.to_string()));
+                    };
+                    issues.push(WebhookConfigIssue { id, field });
+                }
+            }
+        }
+        Ok((hooks, issues))
     }
 
     pub fn get_outbound_webhook(&self, id: &str) -> Result<Option<OutboundWebhook>> {
@@ -218,11 +327,14 @@ impl FlockStore {
     }
 
     pub fn insert_webhook_delivery_log(&self, log: &WebhookDeliveryLog) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         let http_status = log.http_status.map(i64::from);
         let duration_ms = i64::try_from(log.duration_ms).unwrap_or(i64::MAX);
         let attempts = i64::from(log.attempts);
-        conn.execute(
+        let tx = conn
+            .transaction()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute(
             "INSERT INTO webhook_delivery_logs (
                 id, webhook_id, event, status, http_status,
                 duration_ms, attempts, error_summary, created_at
@@ -241,7 +353,7 @@ impl FlockStore {
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
 
-        conn.execute(
+        tx.execute(
             "DELETE FROM webhook_delivery_logs
              WHERE webhook_id = ?1
                AND id NOT IN (
@@ -253,7 +365,7 @@ impl FlockStore {
             params![log.webhook_id, MAX_DELIVERY_LOGS_PER_WEBHOOK],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(())
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))
     }
 
     pub fn list_webhook_delivery_logs(

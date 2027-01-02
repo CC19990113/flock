@@ -1434,7 +1434,7 @@ fn make_cli_fixture(dir: &Path, name: &str, events: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti_echo() {
+async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_preserves_native_reply() {
     let sb = Sandbox::new();
     let store = FlockStore::open(&sb.flock_home.join("flock.db")).unwrap();
     let (ui_tx, mut ui_rx) = tokio::sync::broadcast::channel::<WsUiEvent>(64);
@@ -1572,7 +1572,7 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
         assert!(saw_text_delta);
         assert!(saw_idle_update);
 
-        // 3. Anti-echo: if `on_outbound_message` records a `flock_send` during dispatch, `direct_reply` is None
+        // Tool activity alone does not identify the final reply. The Hub reconciles the two.
         let fake_agent_antiecho = make_cli_fixture(
             &bin_dir,
             "agent-echo",
@@ -1630,7 +1630,7 @@ async fn runtime_dispatches_cli_streams_deltas_rejects_apponly_and_enforces_anti
             .await
             .unwrap();
         assert!(echo_out.delivered);
-        assert_eq!(echo_out.direct_reply, None);
+        assert_eq!(echo_out.direct_reply.as_deref(), Some("Stdout echo should be suppressed"));
 
         // 4. App wrapper (`grok-build`) prepends `agent` subcommand before `-p`
         let args_capture = bin_dir.join("wrapper-args.txt");

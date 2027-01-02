@@ -16,6 +16,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
 
+#[path = "support/module_fixture.rs"]
+mod module_fixture;
+
 struct TestNode {
     addr: SocketAddr,
     base_url: String,
@@ -72,11 +75,11 @@ async fn start_federated_node(
         let _ = serve(listener, state_bg).await;
     });
 
-    // Wait briefly for serve() to register bind addr and spawn federation workers
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !state.federation.lan_urls().is_empty()
+    // A loopback-only host may never advertise any LAN addresses.
+    assert!(wait_until(Duration::from_secs(5), || async {
+        state.federation.local_port() == addr.port()
     })
-    .await;
+    .await);
 
     TestNode {
         addr,
@@ -103,19 +106,115 @@ where
     cond().await
 }
 
+#[derive(Clone)]
+struct MockAdapterSender(mpsc::Sender<Value>);
+
+impl MockAdapterSender {
+    async fn send(&self, msg: WsAdapterMessage) -> Result<(), mpsc::error::SendError<Value>> {
+        self.0.send(json!(msg)).await
+    }
+
+    async fn finish_dsh_turn(&self, prompt: &Value) {
+        // Idle can precede the terminal frame. The bundled adapter keeps the
+        // dispatch reserved until the matching TurnCompleted arrives.
+        let session_id = prompt["session_id"].as_str().unwrap().to_owned();
+        self.send(WsAdapterMessage::SessionStateChanged {
+            peer_id: "dsh".into(),
+            session_id: session_id.clone(),
+            run_state: RunState::Idle,
+            title: None,
+            workspace_path: None,
+            summary: None,
+        })
+        .await
+        .unwrap();
+        let mut frame = json!(WsAdapterMessage::TurnCompleted {
+            peer_id: "dsh".into(),
+            session_id,
+            room_id: Some(prompt["room_id"].as_str().unwrap().to_owned()),
+            content: String::new(),
+        });
+        for field in ["request_id", "message_id"] {
+            frame[field] = json!(prompt[field].as_str().unwrap());
+        }
+        self.0.send(frame).await.unwrap();
+    }
+}
+
+// An origin can observe Done while the reporting adapter is still awaiting
+// its local HTTP response. Drain the worker before aborting its server.
+async fn finish_goal_worker(
+    worker: &HubState,
+    server: tokio::task::JoinHandle<()>,
+    tasks: &[&str],
+) {
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            tasks.iter().all(|id| {
+                worker.federation.active_inbound_task_count(id) == 0
+                    && worker.store.get_federation_inbound_task(id).unwrap().is_none()
+            })
+        })
+        .await,
+        "worker did not finish reporting {tasks:?}"
+    );
+    server.abort();
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled(), "worker server failed: {error}");
+    }
+}
+
+async fn wait_for_goal_prompt(
+    worker: &TestNode,
+    task_id: &str,
+    injected: &StdMutex<Vec<(String, Value)>>,
+    index: usize,
+    timeout: Duration,
+) -> Value {
+    // Seeing an RPC on the socket can precede its ACK and the worker binding.
+    assert!(
+        wait_until(timeout, || async {
+            if worker.state.federation.active_inbound_task_count(task_id) != 0 {
+                return false;
+            }
+            let Some(task) = worker
+                .state
+                .store
+                .get_federation_inbound_task(task_id)
+                .unwrap()
+            else {
+                return false;
+            };
+            injected.lock().unwrap().get(index).is_some_and(|(_, prompt)| {
+                !task.awaiting_input
+                    && prompt["room_id"] == task.local_room_id
+                    && task.worker_session_id.as_deref().is_some_and(|sid| {
+                        !sid.is_empty()
+                            && !flock_core::is_new_session_key(sid)
+                            && prompt["session_id"] == sid
+                    })
+            })
+        })
+        .await,
+        "worker did not bind injection {index} to Goal task {task_id}"
+    );
+    injected.lock().unwrap()[index].1.clone()
+}
+
 async fn connect_mock_adapter_with_sessions(
     base_ws: &str,
     peer_token: &str,
     peer_id: &str,
     sessions: Vec<SessionRef>,
 ) -> (
-    mpsc::Sender<WsAdapterMessage>,
+    MockAdapterSender,
     Arc<StdMutex<Vec<(String, Value)>>>,
 ) {
     let url = format!("{base_ws}/ws/adapter/{peer_id}?token={peer_token}");
     let (ws_stream, _) = connect_async(&url).await.unwrap();
     let (mut write, mut read) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<WsAdapterMessage>(64);
+    let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
+    let out_tx = MockAdapterSender(out_tx);
     let injected = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
     let injected_clone = Arc::clone(&injected);
     let out_tx_clone = out_tx.clone();
@@ -133,6 +232,7 @@ async fn connect_mock_adapter_with_sessions(
     let peer_owned = peer_id.to_string();
     let sessions_for_loop = Arc::clone(&sessions_arc);
     tokio::spawn(async move {
+        let mut next_session = 0;
         while let Some(Ok(WsMsg::Text(txt))) = read.next().await {
             if let Ok(msg) = serde_json::from_str::<WsAdapterMessage>(&txt)
                 && let WsAdapterMessage::RpcRequest { id, method, params } = msg
@@ -157,11 +257,12 @@ async fn connect_mock_adapter_with_sessions(
                         })
                         .await;
                 } else if method == "create_session" {
+                    next_session += 1;
                     let _ = out_tx_clone
                         .send(WsAdapterMessage::RpcResponse {
                             id,
                             ok: true,
-                            result: Some(json!({ "session_id": "win-goal-sess-1" })),
+                            result: Some(json!({ "session_id": format!("win-goal-sess-{next_session}") })),
                             error: None,
                         })
                         .await;
@@ -217,7 +318,7 @@ async fn enable_federation(
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 }
 
 #[tokio::test]
@@ -748,6 +849,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".into()),
             from_session: Some("mac-agy-1".into()),
@@ -822,6 +924,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     let reply_post = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("win-sess-1".into()),
@@ -870,7 +973,7 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(win_injected.lock().unwrap().len(), 1);
 
-    // 5. Cross-machine SessionGraph queries (`local`, `win`, `all`, and automatic `session` fallback)
+    // 5. Cross-machine SessionGraph queries use explicit node selection.
     let sg_local: Value = http
         .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
         .bearer_auth(&node_mac.admin_token)
@@ -908,11 +1011,19 @@ async fn manual_hub_ws_messaging_streaming_sessions_and_sessiongraph() {
         .unwrap();
     assert_eq!(sg_win_timeline["sessions"][0]["sessionId"], "win-sg-sess-1");
 
-    // Session detail without explicit node cascades to Win on local NotFound
-    let sg_detail: Value = http
+    // An omitted node is local-only. Explicit "all" can fall through to Win.
+    let local_miss = http
         .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
         .bearer_auth(&node_mac.admin_token)
         .json(&json!({ "operation": "session", "session_id": "win-sg-sess-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_miss.status().as_u16(), 404);
+    let sg_detail: Value = http
+        .post(format!("{}/api/v1/sessiongraph/query", node_mac.base_url))
+        .bearer_auth(&node_mac.admin_token)
+        .json(&json!({ "operation": "session", "session_id": "win-sg-sess-1", "node": "all" }))
         .send()
         .await
         .unwrap()
@@ -1009,6 +1120,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
     let goal_res: Value = http
         .post(format!("{}/api/v1/goals", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&CreateGoalRequest {
             title: "Cross-Machine Build".into(),
             description: "Build on Windows and verify answer flow".into(),
@@ -1045,16 +1157,9 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
     assert_eq!(goal_res["tasks"][0]["workspace_path"], win_ws);
 
     // Wait for Win mock adapter to receive Goal task prompt
-    let got_task = wait_until(Duration::from_secs(6), || async {
-        !win_injected.lock().unwrap().is_empty()
-    })
-    .await;
-    assert!(got_task, "Win adapter should receive dispatched Goal task");
-    let first_prompt = win_injected.lock().unwrap()[0].1["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(first_prompt.contains(&task_id));
+    let first_prompt =
+        wait_for_goal_prompt(&node_win, &task_id, &win_injected, 0, Duration::from_secs(6)).await;
+    assert!(first_prompt["text"].as_str().unwrap().contains(&task_id));
 
     // Win worker reports needs_input
     let rep1 = http
@@ -1063,6 +1168,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
             node_win.base_url, task_id
         ))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&GoalTaskReportRequest {
             handoff: None,
             status: GoalTaskStatus::NeedsInput,
@@ -1075,18 +1181,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .await
         .unwrap();
     assert_eq!(rep1.status().as_u16(), 200);
-    // Real DSH Desktop transitions the session back to Idle when its turn finishes after needs_input.
-    win_ws_tx
-        .send(WsAdapterMessage::SessionStateChanged {
-            peer_id: "dsh".into(),
-            session_id: "win-goal-sess-1".into(),
-            run_state: RunState::Idle,
-            title: None,
-            workspace_path: None,
-            summary: None,
-        })
-        .await
-        .unwrap();
+    win_ws_tx.finish_dsh_turn(&first_prompt).await;
 
     // Wait for Mac origin to transition task to needs_input
     let mac_sees_needs_input = wait_until(Duration::from_secs(5), || async {
@@ -1122,16 +1217,11 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .unwrap();
     assert_eq!(ans_resp.status().as_u16(), 200);
 
-    let got_answer_prompt = wait_until(Duration::from_secs(6), || async {
-        win_injected.lock().unwrap().len() >= 2
-    })
-    .await;
-    assert!(got_answer_prompt, "Win adapter should receive answer follow-up prompt");
-    let ans_text = win_injected.lock().unwrap()[1].1["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(ans_text.contains("x86_64-pc-windows-msvc"));
+    let answer =
+        wait_for_goal_prompt(&node_win, &task_id, &win_injected, 1, Duration::from_secs(6)).await;
+    assert_eq!(answer["session_id"], first_prompt["session_id"]);
+    assert_ne!(answer["request_id"], first_prompt["request_id"]);
+    assert!(answer["text"].as_str().unwrap().contains("x86_64-pc-windows-msvc"));
 
     // Win worker reports done -> Mac goal completes
     let rep2 = http
@@ -1140,6 +1230,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
             node_win.base_url, task_id
         ))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&GoalTaskReportRequest {
             handoff: None,
             status: GoalTaskStatus::Done,
@@ -1152,6 +1243,7 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .await
         .unwrap();
     assert_eq!(rep2.status().as_u16(), 200);
+    win_ws_tx.finish_dsh_turn(&answer).await;
 
     let completed = wait_until(Duration::from_secs(5), || async {
         let g: Value = http
@@ -1312,6 +1404,11 @@ async fn cross_machine_goal_dag_lifecycle_needs_input_answer_cancel_and_verify_g
         .await
         .unwrap();
     assert_eq!(cancel_resp.status().as_u16(), 200);
+    let cancelled: flock_core::GoalDetail = cancel_resp.json().await.unwrap();
+    assert_eq!(cancelled.goal.status, flock_core::GoalStatus::Cancelled);
+    assert!(cancelled.recent_events.iter().any(|e| e.kind == "shutdown_pending"
+        && e.task_id.as_deref() == Some(c_task_id.as_str())));
+    assert!(node_mac.state.store.find_held_lock_by_task(&c_task_id).unwrap().is_some());
 
     let inbound_cleaned = wait_until(Duration::from_secs(5), || async {
         node_win
@@ -1555,23 +1652,43 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
         .unwrap();
     drop(nat_ws_tx);
 
-    // 4. Simulate HTTP fallback /api/v1/federation/push using srv_secret (whose token has remote_node_id: None!)
-    let push_resp = http
-        .post(format!("{}/api/v1/federation/push", node_srv.base_url))
-        .bearer_auth(&srv_secret)
-        .json(&flock_core::FederationPushEvent::PeerReply {
-            origin_room_id: origin_room_id.clone(),
-            remote_room_id: nat_room_id,
-            remote_peer_id: "dsh".into(),
-            content: "Reply via HTTP fallback".into(),
-            from_session: Some("nat-sess-1".into()),
-            reply_to: None,
-            attachments: vec![],
-            message: None,
-        })
-        .send()
+    // 4. A legacy WS hello does not authenticate unrelated HTTP requests.
+    // The dispatch link is bound to the NAT node, so the HTTP fallback
+    // must present a token for that node before this reply can be stored.
+    let reply = flock_core::FederationPushEvent::PeerReply {
+        origin_room_id: origin_room_id.clone(),
+        remote_room_id: nat_room_id,
+        remote_peer_id: "dsh".into(),
+        content: "Reply via HTTP fallback".into(),
+        from_session: Some("nat-sess-1".into()),
+        reply_to: None,
+        attachments: vec![],
+        message: None,
+    };
+    let push = |token: &str| {
+        http.post(format!("{}/api/v1/federation/push", node_srv.base_url))
+            .bearer_auth(token)
+            .json(&reply)
+    };
+    let unbound: Value = push(&srv_secret).send().await.unwrap().json().await.unwrap();
+    assert!(unbound["remote_message_id"].is_null());
+    assert!(
+        !node_srv
+            .state
+            .store
+            .list_room_messages(&origin_room_id, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.content == "Reply via HTTP fallback")
+    );
+    let bound = flock_core::generate_federation_token();
+    node_srv
+        .state
+        .federation
+        .add_paired_inbound_token("nat-http".into(), bound.clone(), Some(nat_node_id.clone()))
         .await
         .unwrap();
+    let push_resp = push(&bound).send().await.unwrap();
     assert_eq!(push_resp.status().as_u16(), 200);
 
     let srv_msgs = node_srv
@@ -1585,7 +1702,7 @@ async fn nat_inbound_ws_reverse_rpc_http_push_fallback_and_token_revocation() {
         .expect("HTTP fallback push should insert message into origin room");
     assert_eq!(
         mirrored.from_peer, "nat:dsh",
-        "HTTP fallback push with remote_node_id=None token should resolve nat: prefix via room link"
+        "HTTP fallback must resolve the bound NAT peer via the room link"
     );
 
     // 5. Work-record endpoint on Server should delegate to NAT over WS RPC (not fail locally)
@@ -1659,22 +1776,11 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     )
     .await;
 
-    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+    let (win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
         &format!("ws://127.0.0.1:{}", node_win.addr.port()),
         &node_win.peer_token,
         "dsh",
-        vec![SessionRef {
-            peer_id: "dsh".into(),
-            session_id: "win-cli-sess".into(),
-            title: Some("Win CLI".into()),
-            workspace_path: None,
-            run_state: RunState::Idle,
-            summary: None,
-            updated_at: now_unix_secs(),
-        
-            stalled: false,
-            busy_since: None,
-        }],
+        vec![],
     )
     .await;
 
@@ -1740,6 +1846,11 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     let mac_ws_dir = tempfile::tempdir().unwrap();
     let win_ws_dir = tempfile::tempdir().unwrap();
     std::fs::write(win_ws_dir.path().join("WIN_ONLY.txt"), "ok").unwrap();
+    let verify_worker_file = if cfg!(windows) {
+        "if exist WIN_ONLY.txt (exit /b 0) else (exit /b 1)"
+    } else {
+        "test -f WIN_ONLY.txt"
+    };
     let mac_ws = mac_ws_dir.path().to_string_lossy().to_string();
     let win_ws = win_ws_dir.path().to_string_lossy().to_string();
 
@@ -1766,7 +1877,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
                 blocked_by: vec![],
                 workspace_path: Some(win_ws.clone()),
                 lock_key: None,
-                verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+                verify_cmd: Some(verify_worker_file.into()),
                 model: None,
                 projection: None,
             }],
@@ -1780,22 +1891,8 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     let goal_id = goal_resp["goal"]["id"].as_str().unwrap().to_string();
     let task_id = goal_resp["tasks"][0]["id"].as_str().unwrap().to_string();
 
-    let got_t1 = wait_until(Duration::from_secs(5), || async {
-        !win_injected.lock().unwrap().is_empty()
-    })
-    .await;
-    assert!(got_t1, "Win worker should receive dispatched task");
-
-    let inbound = wait_until(Duration::from_secs(5), || async {
-        node_win
-            .state
-            .store
-            .get_federation_inbound_task(&task_id)
-            .unwrap()
-            .is_some()
-    })
-    .await;
-    assert!(inbound);
+    let first_prompt =
+        wait_for_goal_prompt(&node_win, &task_id, &win_injected, 0, Duration::from_secs(5)).await;
     let inbound_task = node_win
         .state
         .store
@@ -1807,7 +1904,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
     flock_hub::federation::forward_inbound_goal_turn_finished(
         &node_win.state,
         &inbound_task,
-        Some("win-cli-sess"),
+        first_prompt["session_id"].as_str(),
         "Finished work",
     )
     .await;
@@ -1829,6 +1926,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
         done_on_mac,
         "verify_cmd should execute on Win worker and transition task on Mac to done"
     );
+    win_ws_tx.finish_dsh_turn(&first_prompt).await;
 
     // Also confirm Mac origin never locally executes verify_cmd for a remote task even if forwarded TurnFinished arrives directly
     let goal2: Value = http
@@ -1854,7 +1952,7 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
                 blocked_by: vec![],
                 workspace_path: Some(win_ws_dir.path().to_string_lossy().to_string()),
                 lock_key: None,
-                verify_cmd: Some("test -f WIN_ONLY.txt".into()),
+                verify_cmd: Some(verify_worker_file.into()),
                 model: None,
                 projection: None,
             }],
@@ -1867,16 +1965,15 @@ async fn remote_cli_turn_finished_executes_verify_cmd_on_worker_not_origin() {
         .unwrap();
     let g2_id = goal2["goal"]["id"].as_str().unwrap().to_string();
     let t2_id = goal2["tasks"][0]["id"].as_str().unwrap().to_string();
-    let got_t2 = wait_until(Duration::from_secs(5), || async {
-        win_injected.lock().unwrap().len() >= 2
-    })
-    .await;
-    assert!(got_t2);
+    let second_prompt =
+        wait_for_goal_prompt(&node_win, &t2_id, &win_injected, 1, Duration::from_secs(5)).await;
+    assert_ne!(second_prompt["session_id"], first_prompt["session_id"]);
+    assert_ne!(second_prompt["room_id"], first_prompt["room_id"]);
 
     flock_hub::goal::handle_remote_task_turn_finished(
         &node_mac.state,
         &t2_id,
-        Some("win-cli-sess"),
+        second_prompt["session_id"].as_str(),
         Some("Unverified turn finish"),
         None,
     )
@@ -2471,7 +2568,7 @@ async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned
     });
 
     let ready = wait_until(Duration::from_secs(2), || async {
-        !state.federation.lan_urls().is_empty()
+        state.federation.local_port() == port
     })
     .await;
     assert!(ready);
@@ -2656,7 +2753,7 @@ async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned
         let _ = flock_hub::serve_with_rebind(listener2, state2_bg, true).await;
     });
     let _ = wait_until(Duration::from_secs(2), || async {
-        !state2.federation.lan_urls().is_empty()
+        state2.federation.local_port() == port2
     })
     .await;
 
@@ -2751,7 +2848,7 @@ async fn listener_hot_rebind_toggles_between_loopback_and_lan_and_reports_pinned
         let _ = flock_hub::serve_with_rebind(listener3, state3_bg, true).await;
     });
     let _ = wait_until(Duration::from_secs(2), || async {
-        !state3.federation.lan_urls().is_empty()
+        state3.federation.local_port() == port3
     })
     .await;
     let st_boot_pinned: Value = http
@@ -2864,6 +2961,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                         self.base_url, resolved_task_id
                     ))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -2875,7 +2973,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             } else {
                 let resp = http
                     .post(format!(
@@ -2883,6 +2981,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                         self.base_url, resolved_task_id
                     ))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::Done,
@@ -2894,7 +2993,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             }
 
             Ok(AdapterDispatchOutcome {
@@ -2945,10 +3044,10 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -3123,6 +3222,7 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
     })
     .await;
     assert!(done_on_mac, "Mac Goal should finish done after CLI resume");
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
     assert_eq!(dispatches.lock().unwrap().len(), 2);
     assert!(
         win_state
@@ -3132,7 +3232,6 @@ async fn federated_cli_needs_input_answer_preserves_inbound_task() {
             .is_none(),
         "Win inbound task should be cleaned up once done"
     );
-    win_srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3227,7 +3326,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
     // Send message from Mac to Win with an explicit session ID
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
-        .bearer_auth(&node_mac.peer_token)
+        .bearer_auth(&node_mac.admin_token)
         .json(&SendMessageRequest {
             from_peer: Some("human".into()),
             from_session: None,
@@ -3284,6 +3383,7 @@ async fn federated_reply_infers_missing_from_session_for_peer_reply_and_local_st
     let reply_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: None,
@@ -3429,6 +3529,7 @@ async fn push_event_rpc_acks_when_outbound_disabled_and_remote_rpc_error_not_rep
         .store
         .ensure_room(Some("room-nat-ack"), Some("NAT Push ACK"))
         .unwrap();
+    node_nat.state.store.set_room_members(&room.id, &["pub:claude".into()]).unwrap();
     node_public
         .state
         .federation
@@ -4079,7 +4180,8 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
     );
     assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 0);
 
-    // 5. A WS timeout on a live WS returns Timeout directly (no HTTP fallback / 403 masking)
+    // 5. A slow read also tries HTTP at half-time. Preserve both the
+    // HTTP permission failure and WS timeout under the shared deadline.
     let hub = node_mac.state.store.get_remote_hub(&hub_id).unwrap().unwrap();
     let timeout_err = node_mac
         .state
@@ -4095,13 +4197,14 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
         .await
         .unwrap_err();
     assert!(
-        timeout_err.to_string().contains("timed out"),
-        "expected WS timeout error, got: {timeout_err}"
+        matches!(&timeout_err, flock_core::FlockError::PermissionDenied(msg)
+            if msg.contains("403") && msg.contains("WS RPC failed: timeout")),
+        "expected HTTP permission error with WS timeout, got: {timeout_err}"
     );
     assert_eq!(
         mock_state.http_hits.load(Ordering::SeqCst),
-        0,
-        "live WS timeout must NOT fall back to HTTP"
+        1,
+        "the read must start only one HTTP fallback"
     );
     tokio::time::sleep(Duration::from_millis(450)).await;
 
@@ -4122,7 +4225,7 @@ async fn federated_sessiongraph_ws_timeout_not_masked_by_http_fallback_and_succe
         .await
         .expect("WS disconnect must classify as Transport and fall back to HTTP");
     assert_eq!(fb_val["via"], json!("http-fallback"));
-    assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_state.http_hits.load(Ordering::SeqCst), 2);
 
     // 7. get_active_conn_for_hub falls back to hub_runtime.remote_node_id when hub.remote_node_id is None
     let node_srv = start_federated_node("srv-rt-lookup", None).await;
@@ -4428,7 +4531,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     )
     .await;
 
-    let (_win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
+    let (win_ws_tx, win_injected) = connect_mock_adapter_with_sessions(
         &format!("ws://127.0.0.1:{}", node_win.addr.port()),
         &node_win.peer_token,
         "dsh",
@@ -4582,6 +4685,7 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
     let manual_reply = http
         .post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("win-dsh-sess-1".into()),
@@ -4599,8 +4703,10 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
         .send()
         .await
         .unwrap();
-    assert!(manual_reply.status().is_success());
-    let manual_resp: SendMessageResponse = manual_reply.json().await.unwrap();
+    let status = manual_reply.status();
+    let body = manual_reply.text().await.unwrap();
+    assert!(status.is_success(), "manual reply: {status}: {body}");
+    let manual_resp: SendMessageResponse = serde_json::from_str(&body).unwrap();
     assert_eq!(manual_resp.room_id, win_room_id);
     assert!(
         node_win.state.store.get_room("room-mac-1").unwrap().is_none(),
@@ -4621,6 +4727,148 @@ async fn federated_dispatch_no_double_wrap_and_origin_room_id_flock_send_mirrors
         mirrored_back,
         "reply remapped from origin room_id must mirror back to Mac's room-mac-1"
     );
+
+    // Complete the previous injection before reusing this exact session.
+    let initial_prompt = win_injected.lock().unwrap()[0].1.clone();
+    win_ws_tx.finish_dsh_turn(&initial_prompt).await;
+
+    // Reusing one adapter session across rounds must retain each request's own ID.
+    for round in 1..=2 {
+        let content = format!("Streaming round {round}");
+        let response = http
+            .post(format!("{}/api/v1/messages", node_mac.base_url))
+            .bearer_auth(&node_mac.admin_token)
+            .json(&SendMessageRequest {
+                from_peer: Some("human".into()),
+                from_session: None,
+                room_id: Some("room-mac-1".into()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "win:dsh".into(),
+                    model: None,
+                    session_strategy: SessionStrategy::Existing {
+                        session_id: "win-dsh-sess-1".into(),
+                        fallback_to_new: false,
+                    },
+                }],
+                content: content.clone(),
+                reply_to: None,
+                attachments: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let sent: SendMessageResponse = response.json().await.unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                node_win
+                    .state
+                    .store
+                    .list_room_messages(&win_room_id, 20)
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.content == content)
+            })
+            .await
+        );
+        let received = node_win
+            .state
+            .store
+            .list_room_messages(&win_room_id, 20)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.content == content)
+            .unwrap();
+        assert_ne!(received.id, sent.message_id);
+        let prompt = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(prompt) = win_injected
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, prompt)| prompt["message_id"] == received.id)
+                    .map(|(_, prompt)| prompt.clone())
+                {
+                    break prompt;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("each round must reach the DSH adapter");
+        assert_eq!(prompt["session_id"], "win-dsh-sess-1");
+        let mut origin_ui = node_mac.state.ui_tx.subscribe();
+        let mut frame = json!(WsAdapterMessage::StreamDelta {
+            peer_id: "dsh".into(),
+            session_id: "win-dsh-sess-1".into(),
+            room_id: Some(win_room_id.clone()),
+            message_id: Some(received.id.clone()),
+            kind: StreamDeltaKind::Text,
+            delta: content.clone(),
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            is_error: None,
+        });
+        frame["request_id"] = prompt["request_id"].clone();
+        win_ws_tx.0.send(frame).await.unwrap();
+        let delta = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let WsUiEvent::StreamDelta(delta) = origin_ui.recv().await.unwrap()
+                    && delta.delta == content
+                {
+                    break delta;
+                }
+            }
+        })
+        .await
+        .expect("round stream should reach the origin");
+        assert_eq!(delta.room_id.as_deref(), Some("room-mac-1"));
+        assert_eq!(delta.peer_id, "win:dsh");
+        assert_eq!(delta.message_id.as_deref(), Some(sent.message_id.as_str()));
+        let reply_content = format!("Round {round} complete");
+        let response = http
+            .post(format!("{}/api/v1/messages", node_win.base_url))
+            .bearer_auth(&node_win.peer_token)
+            .header("x-flock-peer", "dsh")
+            .json(&SendMessageRequest {
+                from_peer: Some("dsh".into()),
+                from_session: Some("win-dsh-sess-1".into()),
+                room_id: Some(win_room_id.clone()),
+                room_title: None,
+                targets: vec![TargetRoute {
+                    peer_id: "human".into(),
+                    session_strategy: SessionStrategy::Auto,
+                    model: None,
+                }],
+                content: reply_content.clone(),
+                reply_to: Some(received.id),
+                attachments: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert!(
+            wait_until(Duration::from_secs(5), || async {
+                node_mac
+                    .state
+                    .store
+                    .list_room_messages("room-mac-1", 20)
+                    .unwrap()
+                    .iter()
+                    .any(|m| {
+                        m.content == reply_content
+                            && m.reply_to.as_deref() == Some(sent.message_id.as_str())
+                    })
+            })
+            .await,
+            "final reply and stream must correlate to the same request"
+        );
+        win_ws_tx.finish_dsh_turn(&prompt).await;
+    }
 }
 
 #[derive(Clone)]
@@ -4720,10 +4968,11 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     struct RapidReplyCliAdapter {
         base_url: Arc<StdMutex<String>>,
         peer_token: String,
-        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        win_state: Arc<StdMutex<std::sync::Weak<HubState>>>,
         busy: BusySessionTestRegistry,
         dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
         turn_count: Arc<AtomicUsize>,
+        release_first: Arc<tokio::sync::Notify>,
         turn1_guard_dropped: Arc<AtomicBool>,
         turn2_saw_turn1_dropped: Arc<AtomicBool>,
         last_task_id: Arc<StdMutex<Option<String>>>,
@@ -4806,7 +5055,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     guard.add_discovered_session(&req.peer.id, real_sid),
                     "discovered session should lock cleanly"
                 );
-                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                if let Some(st) = self.win_state.lock().unwrap().upgrade() {
                     st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
                         peer_id: req.peer.id.clone(),
                         session_id: real_sid.to_string(),
@@ -4824,6 +5073,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -4835,10 +5085,13 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
-                // Keep Turn 1 CLI process alive and busy for 400ms after reporting needs_input.
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                // The test holds this turn until the origin has acknowledged
+                // the answer, including when the ACK beats this await.
+                tokio::time::timeout(Duration::from_secs(5), self.release_first.notified())
+                    .await
+                    .expect("answer did not return during turn one");
                 drop(guard);
                 self.turn1_guard_dropped.store(true, Ordering::SeqCst);
 
@@ -4862,6 +5115,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -4873,7 +5127,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             drop(guard);
 
             Ok(AdapterDispatchOutcome {
@@ -4892,10 +5146,11 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     }
 
     let base_url_slot = Arc::new(StdMutex::new(String::new()));
-    let win_state_slot = Arc::new(StdMutex::new(None));
+    let win_state_slot = Arc::new(StdMutex::new(std::sync::Weak::new()));
     let busy = BusySessionTestRegistry::new();
     let dispatches = Arc::new(StdMutex::new(Vec::new()));
     let turn_count = Arc::new(AtomicUsize::new(0));
+    let release_first = Arc::new(tokio::sync::Notify::new());
     let turn1_guard_dropped = Arc::new(AtomicBool::new(false));
     let turn2_saw_turn1_dropped = Arc::new(AtomicBool::new(false));
     let win_peer_token = "peer-token-win-rapid-1".to_string();
@@ -4907,6 +5162,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         busy: busy.clone(),
         dispatches: Arc::clone(&dispatches),
         turn_count: Arc::clone(&turn_count),
+        release_first: Arc::clone(&release_first),
         turn1_guard_dropped: Arc::clone(&turn1_guard_dropped),
         turn2_saw_turn1_dropped: Arc::clone(&turn2_saw_turn1_dropped),
         last_task_id: Arc::new(StdMutex::new(None)),
@@ -4930,16 +5186,16 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         .unwrap()
         .runtime_adapters
         .insert(HarnessKind::Claude, adapter);
-    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+    *win_state_slot.lock().unwrap() = Arc::downgrade(&win_state);
 
     let win_state_bg = Arc::clone(&win_state);
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -5064,7 +5320,7 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     let goal_id = goal_res["goal"]["id"].as_str().unwrap().to_string();
     let t1_id = goal_res["tasks"][0]["id"].as_str().unwrap().to_string();
 
-    // Poll very fast so we answer 0ms after Mac observes needs_input (while Turn 1 is still sleeping 400ms).
+    // The first CLI guard remains held across the answer RPC.
     let mac_needs_input = wait_until(Duration::from_secs(5), || async {
         let g: Value = http
             .get(format!("{}/api/v1/goals/{}", node_mac.base_url, goal_id))
@@ -5102,6 +5358,8 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         ans_started.elapsed() < Duration::from_millis(300),
         "goal_answer RPC must return immediately without blocking on Turn 1 exit"
     );
+    assert!(!turn1_guard_dropped.load(Ordering::SeqCst));
+    release_first.notify_one();
 
     let goal_done = wait_until(Duration::from_secs(8), || async {
         let g: Value = http
@@ -5119,6 +5377,8 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
     })
     .await;
     assert!(goal_done, "Goal with t1->t2 should complete cleanly");
+    let t2_id = goal_res["tasks"][1]["id"].as_str().unwrap();
+    finish_goal_worker(&win_state, win_srv, &[&t1_id, t2_id]).await;
     assert_eq!(busy.busy_defer_count(), 0, "Expected zero busy collisions");
     assert!(
         turn2_saw_turn1_dropped.load(Ordering::SeqCst),
@@ -5135,7 +5395,6 @@ async fn federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resum
         "Turn 2 must resume discovered real session"
     );
     assert!(win_state.store.get_federation_inbound_task(&t1_id).unwrap().is_none());
-    win_srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5156,7 +5415,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
         mode: SubcaseMode,
         base_url: Arc<StdMutex<String>>,
         peer_token: String,
-        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        win_state: Arc<StdMutex<std::sync::Weak<HubState>>>,
         busy: BusySessionTestRegistry,
         dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
         turn_count: Arc<AtomicUsize>,
@@ -5252,7 +5511,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                     SubcaseMode::HangUntilAborted => "claude-sess-hang-1",
                 };
                 assert!(guard.add_discovered_session(&req.peer.id, real_sid));
-                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                if let Some(st) = self.win_state.lock().unwrap().upgrade() {
                     st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
                         peer_id: req.peer.id.clone(),
                         session_id: real_sid.to_string(),
@@ -5270,6 +5529,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -5281,7 +5541,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
                 match self.mode {
                     SubcaseMode::ExitErrorAfterReport => {
@@ -5303,6 +5563,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -5314,7 +5575,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             drop(guard);
             Ok(AdapterDispatchOutcome {
                 actual_session_id: match self.mode {
@@ -5339,7 +5600,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
     {
         let is_hang = matches!(mode, SubcaseMode::HangUntilAborted);
         let base_url_slot = Arc::new(StdMutex::new(String::new()));
-        let win_state_slot = Arc::new(StdMutex::new(None));
+        let win_state_slot = Arc::new(StdMutex::new(std::sync::Weak::new()));
         let busy = BusySessionTestRegistry::new();
         let dispatches = Arc::new(StdMutex::new(Vec::new()));
         let turn_count = Arc::new(AtomicUsize::new(0));
@@ -5378,16 +5639,16 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
         if is_hang {
             win_state.federation.set_inbound_prev_turn_grace_ms(150);
         }
-        *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+        *win_state_slot.lock().unwrap() = Arc::downgrade(&win_state);
 
         let win_state_bg = Arc::clone(&win_state);
         let win_srv = tokio::spawn(async move {
             let _ = serve(win_listener, win_state_bg).await;
         });
-        let _ = wait_until(Duration::from_secs(2), || async {
-            !win_state.federation.lan_urls().is_empty()
+        assert!(wait_until(Duration::from_secs(5), || async {
+            win_state.federation.local_port() == win_addr.port()
         })
-        .await;
+        .await);
 
         let http = reqwest::Client::new();
         enable_federation(
@@ -5541,6 +5802,7 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
         })
         .await;
         assert!(done, "Subcase {idx} should complete cleanly");
+        finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
         assert_eq!(busy.busy_defer_count(), 0);
         assert_eq!(dispatches.lock().unwrap().len(), 2);
         if is_hang {
@@ -5564,7 +5826,6 @@ async fn federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_t
                 }
             );
         }
-        win_srv.abort();
     }
 }
 
@@ -5644,6 +5905,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::NeedsInput,
@@ -5655,7 +5917,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
             let mut df = DropFlag(true, Arc::clone(&self.turn1_aborted));
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -5707,10 +5969,10 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -5871,6 +6133,11 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
         .await
         .unwrap();
     assert_eq!(cancel_resp.status().as_u16(), 200);
+    let cancelled: flock_core::GoalDetail = cancel_resp.json().await.unwrap();
+    assert_eq!(cancelled.goal.status, flock_core::GoalStatus::Cancelled);
+    assert!(cancelled.recent_events.iter().any(|e| e.kind == "shutdown_pending"
+        && e.task_id.as_deref() == Some(task_id.as_str())));
+    assert!(node_mac.state.store.find_held_lock_by_task(&task_id).unwrap().is_some());
 
     assert!(
         wait_until(Duration::from_secs(3), || async {
@@ -5890,7 +6157,7 @@ async fn federated_goal_cancel_during_answer_handoff_aborts_both_turns() {
         1,
         "Turn 2 must never dispatch after cancel"
     );
-    win_srv.abort();
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5905,7 +6172,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
     struct RetryCliAdapter {
         base_url: Arc<StdMutex<String>>,
         peer_token: String,
-        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        win_state: Arc<StdMutex<std::sync::Weak<HubState>>>,
         busy: BusySessionTestRegistry,
         dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
         attempt_count: Arc<AtomicUsize>,
@@ -5984,7 +6251,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 let _exit_sig = ExitSignal(Arc::clone(&self.attempt1_exited_or_aborted));
                 let stale_sid = "claude-stale-retry-sess-1";
                 assert!(guard.add_discovered_session(&req.peer.id, stale_sid));
-                if let Some(st) = self.win_state.lock().unwrap().clone() {
+                if let Some(st) = self.win_state.lock().unwrap().upgrade() {
                     st.broadcast_ui(WsUiEvent::StreamDelta(StreamDeltaPayload {
                         peer_id: req.peer.id.clone(),
                         session_id: stale_sid.to_string(),
@@ -6002,6 +6269,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::Failed,
@@ -6013,7 +6281,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
                 // Stay busy for 350ms after reporting failed.
                 tokio::time::sleep(Duration::from_millis(350)).await;
@@ -6033,7 +6301,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 "Attempt 2 must only run after Attempt 1 cleaned up"
             );
             // Verify worker_session_id on inbound row was reset to NULL before Attempt 2 ran.
-            if let Some(st) = self.win_state.lock().unwrap().clone() {
+            if let Some(st) = self.win_state.lock().unwrap().upgrade() {
                 let row = st
                     .store
                     .get_federation_inbound_task(&resolved_task_id)
@@ -6048,6 +6316,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -6059,7 +6328,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             drop(guard);
             Ok(AdapterDispatchOutcome {
                 actual_session_id: "claude-fresh-retry-sess-2".to_string(),
@@ -6073,7 +6342,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
     }
 
     let base_url_slot = Arc::new(StdMutex::new(String::new()));
-    let win_state_slot = Arc::new(StdMutex::new(None));
+    let win_state_slot = Arc::new(StdMutex::new(std::sync::Weak::new()));
     let busy = BusySessionTestRegistry::new();
     let dispatches = Arc::new(StdMutex::new(Vec::new()));
     let attempt_count = Arc::new(AtomicUsize::new(0));
@@ -6107,16 +6376,16 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
         .unwrap()
         .runtime_adapters
         .insert(HarnessKind::Claude, adapter);
-    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+    *win_state_slot.lock().unwrap() = Arc::downgrade(&win_state);
 
     let win_state_bg = Arc::clone(&win_state);
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -6270,6 +6539,7 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
     })
     .await;
     assert!(done, "Goal should complete after retry");
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
     assert_eq!(busy.busy_defer_count(), 0);
     let recorded = dispatches.lock().unwrap();
     assert_eq!(recorded.len(), 2);
@@ -6278,7 +6548,6 @@ async fn federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_col
         recorded[0].session_key, recorded[1].session_key,
         "Retry must generate a distinct :tN placeholder session_key"
     );
-    win_srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6292,7 +6561,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     struct MockDshGoalAdapter {
         base_url: Arc<StdMutex<String>>,
         peer_token: String,
-        win_state: Arc<StdMutex<Option<Arc<HubState>>>>,
+        win_state: Arc<StdMutex<std::sync::Weak<HubState>>>,
         idle: Arc<AtomicBool>,
         dispatches: Arc<StdMutex<Vec<AdapterDispatchRequest>>>,
         turn_count: Arc<AtomicUsize>,
@@ -6357,7 +6626,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
             if turn == 1 {
                 self.idle.store(false, Ordering::SeqCst);
                 let idle_clone = Arc::clone(&self.idle);
-                let win_state_clone = self.win_state.lock().unwrap().clone();
+                let win_state_clone = self.win_state.lock().unwrap().upgrade();
                 let room_id = req.room_id.clone();
                 let peer_token = self.peer_token.clone();
 
@@ -6367,6 +6636,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                     let resp = http
                         .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                         .bearer_auth(&peer_token)
+                        .header("x-flock-peer", "dsh")
                         .json(&GoalTaskReportRequest {
                             handoff: None,
                             status: GoalTaskStatus::NeedsInput,
@@ -6378,7 +6648,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                         .send()
                         .await
                         .unwrap();
-                    assert_eq!(resp.status().as_u16(), 200);
+                    assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
                     // Fire a stale turn_completed while still settling/answering.
                     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -6415,6 +6685,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "dsh")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -6426,7 +6697,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
 
             Ok(AdapterDispatchOutcome {
                 actual_session_id: "dsh-sess-1".to_string(),
@@ -6440,7 +6711,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     }
 
     let base_url_slot = Arc::new(StdMutex::new(String::new()));
-    let win_state_slot = Arc::new(StdMutex::new(None));
+    let win_state_slot = Arc::new(StdMutex::new(std::sync::Weak::new()));
     let idle = Arc::new(AtomicBool::new(true));
     let dispatches = Arc::new(StdMutex::new(Vec::new()));
     let turn_count = Arc::new(AtomicUsize::new(0));
@@ -6475,16 +6746,16 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
         .unwrap()
         .runtime_adapters
         .insert(HarnessKind::DshDesktop, adapter);
-    *win_state_slot.lock().unwrap() = Some(Arc::clone(&win_state));
+    *win_state_slot.lock().unwrap() = Arc::downgrade(&win_state);
 
     let win_state_bg = Arc::clone(&win_state);
     let win_srv = tokio::spawn(async move {
         let _ = serve(win_listener, win_state_bg).await;
     });
-    let _ = wait_until(Duration::from_secs(2), || async {
-        !win_state.federation.lan_urls().is_empty()
+    assert!(wait_until(Duration::from_secs(5), || async {
+        win_state.federation.local_port() == win_addr.port()
     })
-    .await;
+    .await);
 
     let http = reqwest::Client::new();
     enable_federation(
@@ -6638,6 +6909,7 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
     })
     .await;
     assert!(done, "DSH Goal should complete after session becomes idle");
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
     assert!(
         turn2_dispatched_while_idle.load(Ordering::SeqCst),
         "Turn 2 must wait until is_session_idle == true before dispatching"
@@ -6651,7 +6923,6 @@ async fn federated_goal_dsh_rapid_answer_waits_for_session_idle() {
                     fallback_to_new: false,
         }
     );
-    win_srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6734,6 +7005,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -6745,7 +7017,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
                 // Keep Turn 1 exiting slowly so duplicate goal_answer arrives while awaiting_input == true
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 return Ok(AdapterDispatchOutcome {
@@ -6762,6 +7034,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 let resp = http
                     .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                     .bearer_auth(&self.peer_token)
+                    .header("x-flock-peer", "claude")
                     .json(&GoalTaskReportRequest {
                         handoff: None,
                         status: GoalTaskStatus::NeedsInput,
@@ -6773,7 +7046,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
+                assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 return Ok(AdapterDispatchOutcome {
                     actual_session_id: "cli-multi-1".to_string(),
@@ -6788,6 +7061,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
             let resp = http
                 .post(format!("{base_url}/api/v1/goals/tasks/{resolved_task_id}/report"))
                 .bearer_auth(&self.peer_token)
+                .header("x-flock-peer", "claude")
                 .json(&GoalTaskReportRequest {
                     handoff: None,
                     status: GoalTaskStatus::Done,
@@ -6799,7 +7073,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().await.unwrap());
             Ok(AdapterDispatchOutcome {
                 actual_session_id: "cli-multi-1".to_string(),
                 channel: "cli".to_string(),
@@ -7088,7 +7362,7 @@ async fn federated_goal_answer_rejects_premature_and_duplicate_without_breaking_
         g["goal"]["status"] == "completed" && g["tasks"][0]["status"] == "done"
     }).await);
     assert_eq!(turn_count.load(Ordering::SeqCst), 3);
-    win_srv.abort();
+    finish_goal_worker(&win_state, win_srv, &[&task_id]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7881,13 +8155,15 @@ async fn enable_iroh_local_direct(node: &TestNode, name: &str, allow_pairing: bo
         })
         .await
         .unwrap();
+    module_fixture::enable(&node.state, flock_core::ModuleId::Iroh).await;
     node.state.federation.iroh.reconcile(&node.state).await;
     assert!(
         wait_until(Duration::from_secs(5), || async {
             node.state.federation.iroh.local_direct_iroh_url().await.is_some()
         })
         .await,
-        "iroh endpoint for {name} failed to bind local direct address"
+        "iroh endpoint for {name} failed to bind local direct address: {:?}",
+        node.state.federation.iroh.last_error_snapshot().await,
     );
     node.state
         .federation
@@ -8127,6 +8403,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
     let send_resp: SendMessageResponse = http
         .post(format!("{}/api/v1/messages", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&SendMessageRequest {
             from_peer: Some("antigravity".into()),
             from_session: Some("mac-sess-iroh".into()),
@@ -8162,6 +8439,7 @@ async fn iroh_federation_rpc_list_sessions_probe_and_dispatch_e2e() {
     };
     http.post(format!("{}/api/v1/messages", node_win.base_url))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&SendMessageRequest {
             from_peer: Some("dsh".into()),
             from_session: Some("iroh-s4".into()),
@@ -8217,13 +8495,12 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         "dsh",
         vec![SessionRef {
             peer_id: "dsh".into(),
-            session_id: "win-goal-sess-1".into(),
+            session_id: "win-preexisting".into(),
             title: Some("Win Goal Session".into()),
             workspace_path: Some(win_ws.clone()),
             run_state: RunState::Idle,
             summary: None,
             updated_at: now_unix_secs(),
-        
             stalled: false,
             busy_since: None,
         }],
@@ -8267,6 +8544,7 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
     let created_goal: Value = http
         .post(format!("{}/api/v1/goals", node_mac.base_url))
         .bearer_auth(&node_mac.peer_token)
+        .header("x-flock-peer", "antigravity")
         .json(&CreateGoalRequest {
             title: "Iroh Goal needs_input E2E".into(),
             description: "Verify needs_input -> answer -> done over iroh".into(),
@@ -8302,12 +8580,9 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
     let task_id = created_goal["tasks"][0]["id"].as_str().unwrap().to_string();
 
     // Wait for initial goal dispatch to arrive on Windows adapter.
-    assert!(
-        wait_until(Duration::from_secs(8), || async {
-            !win_inj.lock().unwrap().is_empty()
-        })
-        .await
-    );
+    let first_prompt =
+        wait_for_goal_prompt(&node_win, &task_id, &win_inj, 0, Duration::from_secs(8)).await;
+    assert!(first_prompt["text"].as_str().unwrap().contains(&task_id));
 
     // Windows worker reports needs_input.
     let rep1 = http
@@ -8316,29 +8591,20 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
             node_win.base_url
         ))
         .bearer_auth(&node_win.peer_token)
+        .header("x-flock-peer", "dsh")
         .json(&GoalTaskReportRequest {
             handoff: None,
             status: GoalTaskStatus::NeedsInput,
             summary: None,
             question: Some("What is the iroh code?".into()),
-            session_id: Some("win-goal-sess-1".into()),
+            session_id: Some(first_prompt["session_id"].as_str().unwrap().into()),
             from_peer: Some("dsh".into()),
         })
         .send()
         .await
         .unwrap();
     assert_eq!(rep1.status().as_u16(), 200);
-    win_ws_tx
-        .send(WsAdapterMessage::SessionStateChanged {
-            peer_id: "dsh".into(),
-            session_id: "win-goal-sess-1".into(),
-            run_state: RunState::Idle,
-            title: None,
-            workspace_path: None,
-            summary: None,
-        })
-        .await
-        .unwrap();
+    win_ws_tx.finish_dsh_turn(&first_prompt).await;
 
     // Mac sees NeedsInput on the Goal task.
     assert!(
@@ -8364,15 +8630,15 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         })
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap();
 
-    assert!(
-        wait_until(Duration::from_secs(8), || async {
-            win_inj.lock().unwrap().len() >= 2
-        })
-        .await,
-        "Windows worker did not receive goal_answer over iroh"
-    );
+    let answer =
+        wait_for_goal_prompt(&node_win, &task_id, &win_inj, 1, Duration::from_secs(8)).await;
+    assert_eq!(answer["session_id"], first_prompt["session_id"]);
+    assert_ne!(answer["request_id"], first_prompt["request_id"]);
+    assert!(answer["text"].as_str().unwrap().contains("IROH-PASS-42"));
 
     // Windows worker finishes and reports done.
     http.post(format!(
@@ -8380,17 +8646,21 @@ async fn iroh_federation_goal_needs_input_answer_e2e() {
         node_win.base_url
     ))
     .bearer_auth(&node_win.peer_token)
+    .header("x-flock-peer", "dsh")
     .json(&GoalTaskReportRequest {
         handoff: None,
         status: GoalTaskStatus::Done,
         summary: Some("DONE_WITH_IROH-PASS-42".into()),
         question: None,
-        session_id: Some("win-goal-sess-1".into()),
+        session_id: Some(answer["session_id"].as_str().unwrap().into()),
         from_peer: Some("dsh".into()),
     })
     .send()
     .await
+    .unwrap()
+    .error_for_status()
     .unwrap();
+    win_ws_tx.finish_dsh_turn(&answer).await;
 
     assert!(
         wait_until(Duration::from_secs(6), || async {
@@ -8812,7 +9082,7 @@ async fn one_time_invite_connects_two_hubs_bidirectionally_and_blocks_replay() {
 }
 
 #[tokio::test]
-async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivered() {
+async fn cross_machine_existing_waiting_idle_syncs_and_missing_receipt_stays_unconfirmed() {
     let http = reqwest::Client::new();
     let origin = start_federated_node("rw-origin", None).await;
     let worker = start_federated_node("rw-worker", None).await;
@@ -9000,7 +9270,7 @@ async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivere
         origin.state.store.get_delivery(&orig_del_id).unwrap()
     );
 
-    // Legacy remote hub returning only remote_room_id (no remote_delivery_id) stays Delivered.
+    // A legacy hub returning only a room ID proves no target receipt.
     let legacy_app = axum::Router::new().route(
         "/api/v1/federation/dispatch",
         axum::routing::post(|| async {
@@ -9066,8 +9336,13 @@ async fn cross_machine_existing_waiting_idle_syncs_and_legacy_hub_stays_delivere
             .get_delivery(&legacy_del_id)
             .ok()
             .flatten()
-            .is_some_and(|d| d.status == flock_core::DeliveryStatus::Delivered)
+            .is_some_and(|d| d.wait_reason.as_deref() == Some(flock_store::DISPATCH_RESULT_UNKNOWN))
     })
     .await;
-    assert!(legacy_ok, "legacy remote without remote_delivery_id must mark delivered");
+    assert!(legacy_ok, "a room ID alone cannot confirm receipt");
+    flock_hub::queue::run_queue_tick(&origin.state).await.unwrap();
+    let row = origin.state.store.get_delivery(&legacy_del_id).unwrap().unwrap();
+    assert_eq!(row.status, flock_core::DeliveryStatus::Dispatched);
+    assert!(row.delivered_at.is_none());
+    assert_eq!(row.attempts, 1);
 }

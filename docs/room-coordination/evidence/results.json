@@ -1,0 +1,2524 @@
+{
+  "platform": "Windows",
+  "sha": {
+    "master": "f97516ef9906ec848cef44a4586498b8bfd6ee63",
+    "71": "e22198963cfb96d518f60fa1cd43a6a8a22649fe",
+    "72": "878abadb628963966653555475477551d8a4f4a6",
+    "integration": "fa406512ccba49a7bed3dcd692ea1e1e7d0bced2"
+  },
+  "joint": {
+    "commit": "fa406512ccba49a7bed3dcd692ea1e1e7d0bced2",
+    "dirty": false,
+    "steps": [
+      {
+        "name": "core",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-core",
+          "--tests",
+          "--",
+          "--test-threads=2"
+        ],
+        "exit": 0,
+        "passed": 75,
+        "failed": 0,
+        "ignored": 0,
+        "targets": 2,
+        "scenarios": {
+          "T16": 1
+        },
+        "log_sha256": "ee1906aba545dbf2955db8547cf8bf258c14549c961d905a86aefa2dbb2ea5b8"
+      },
+      {
+        "name": "store",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-store",
+          "--tests",
+          "--",
+          "--test-threads=2"
+        ],
+        "exit": 0,
+        "passed": 168,
+        "failed": 0,
+        "ignored": 0,
+        "targets": 14,
+        "scenarios": {
+          "T01": 6,
+          "T05": 2,
+          "T06": 2,
+          "T09": 2,
+          "T10": 2,
+          "T16": 1,
+          "T17": 3,
+          "T18": 4,
+          "T20": 3
+        },
+        "log_sha256": "562353a3b7b57dc8d9820bebf67767c6d12695082e69fb7a74b4c0ce994ff7c0"
+      },
+      {
+        "name": "runtime",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-adapter-dsh",
+          "--test",
+          "runtime",
+          "--",
+          "--test-threads=2"
+        ],
+        "exit": 0,
+        "passed": 8,
+        "failed": 0,
+        "ignored": 0,
+        "targets": 1,
+        "scenarios": {
+          "T11": 1
+        },
+        "log_sha256": "774a069a422206b4cd859412d4448caae39dd3a438da9274058390a8ab880f1f"
+      },
+      {
+        "name": "upgrade",
+        "cwd": ".",
+        "command": [
+          "python",
+          "./scripts/test_room_store_upgrades.py"
+        ],
+        "exit": 0,
+        "reopens": 6,
+        "log_sha256": "8c8d763f1cefacc637b1a20059808a3b82c31db855587e88618c6f600e29d9e7"
+      },
+      {
+        "name": "worker-build",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "build",
+          "--locked",
+          "--offline",
+          "-p",
+          "flock-adapter-dsh",
+          "--bin",
+          "flock-adapter-dsh",
+          "--message-format=json-render-diagnostics"
+        ],
+        "exit": 0,
+        "worker": "./target/debug/flock-adapter-dsh.exe",
+        "log_sha256": "6394dd5a14e1ed305ffc70fbf98cb6bd638a50a302a48fa730417afcefe16553"
+      },
+      {
+        "name": "worker",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-hub",
+          "--test",
+          "room_dsh_ws_dispatch_tests",
+          "--",
+          "--ignored",
+          "--exact",
+          "test_dsh_plugin_create_session_rejects_streaming_session_in_another_room"
+        ],
+        "exit": 0,
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "targets": 1,
+        "scenarios": {
+          "T11": 1
+        },
+        "log_sha256": "e5644fd4c727570e10fc361d5a2a67cc5c1a9b9ec04daefb8b8874e74603a886"
+      },
+      {
+        "name": "default-lib",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-hub",
+          "--lib",
+          "--",
+          "--test-threads=2",
+          "queue::",
+          "room",
+          "inbox::",
+          "handoff::",
+          "goal",
+          "state::",
+          "ws::",
+          "workspace_routing::",
+          "dispatch_maps_foreign_workspace_by_git_remote",
+          "plugins::process::",
+          "webhook"
+        ],
+        "exit": 0,
+        "passed": 71,
+        "failed": 0,
+        "ignored": 0,
+        "targets": 1,
+        "scenarios": {
+          "T02": 2,
+          "T05": 2,
+          "T11": 1
+        },
+        "log_sha256": "c00b318367b5aa9c5b4b67fc67c5d00854cf3f80b44674f712a007572c676f8d"
+      },
+      {
+        "name": "default",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-hub",
+          "--test",
+          "federation_chaos_tests",
+          "--test",
+          "federation_message_consistency_tests",
+          "--test",
+          "federation_polling_and_waiter_tests",
+          "--test",
+          "federation_room_sync_tests",
+          "--test",
+          "federation_tests",
+          "--test",
+          "goal_dag_hardening_tests",
+          "--test",
+          "goal_loop_tests",
+          "--test",
+          "goal_tests",
+          "--test",
+          "hub_tests",
+          "--test",
+          "member_boundary_tests",
+          "--test",
+          "reply_affinity_tests",
+          "--test",
+          "room_channels_hub_tests",
+          "--test",
+          "room_chat_tests",
+          "--test",
+          "room_context_dispatch_tests",
+          "--test",
+          "room_coord_e2e_scenarios_tests",
+          "--test",
+          "room_coord_goal_fed_repro",
+          "--test",
+          "room_coord_goal_s10_tests",
+          "--test",
+          "room_coord_handoff_e2e_tests",
+          "--test",
+          "room_coord_handoff_parser_tests",
+          "--test",
+          "room_coord_human_stop_tests",
+          "--test",
+          "room_coord_inbox_race_repro",
+          "--test",
+          "room_coord_routing_repro",
+          "--test",
+          "room_coord_semantics_repro",
+          "--test",
+          "room_dsh_ws_dispatch_tests",
+          "--test",
+          "room_joint_api",
+          "--test",
+          "room_joint_federation",
+          "--test",
+          "room_joint_goal",
+          "--test",
+          "room_joint_inbox_api",
+          "--test",
+          "room_joint_inbox_identity",
+          "--test",
+          "room_joint_inbox_restart",
+          "--test",
+          "room_joint_return",
+          "--test",
+          "room_joint_scheduling",
+          "--test",
+          "room_messaging_hardening_tests",
+          "--test",
+          "room_request_lineage_http",
+          "--test",
+          "room_rounds_tests",
+          "--test",
+          "room_summary_api_tests",
+          "--test",
+          "schedule_tests",
+          "--test",
+          "scheduler_stress_tests",
+          "--test",
+          "webhook_tests",
+          "--test",
+          "workspace_sync_tests",
+          "--",
+          "--test-threads=2"
+        ],
+        "exit": 0,
+        "passed": 600,
+        "failed": 0,
+        "ignored": 1,
+        "targets": 40,
+        "scenarios": {
+          "T02": 5,
+          "T03": 9,
+          "T04": 6,
+          "T05": 19,
+          "T06": 4,
+          "T07": 3,
+          "T08": 4,
+          "T09": 5,
+          "T10": 6,
+          "T12": 3,
+          "T13": 4,
+          "T15": 2,
+          "T16": 5,
+          "T17": 9,
+          "T18": 1,
+          "T19": 13,
+          "T20": 3,
+          "T21": 2
+        },
+        "log_sha256": "09854eb7c8366232971b5a8afa7190ed323d839dd818fdfd8ea9df589aa7682f",
+        "ignored_names": [
+          "test_dsh_plugin_create_session_rejects_streaming_session_in_another_room"
+        ]
+      },
+      {
+        "name": "bundled-lib",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-hub",
+          "--features",
+          "bundled-adapters",
+          "--lib",
+          "--",
+          "--test-threads=2",
+          "queue::",
+          "room",
+          "inbox::",
+          "handoff::",
+          "goal",
+          "state::",
+          "ws::",
+          "workspace_routing::",
+          "dispatch_maps_foreign_workspace_by_git_remote",
+          "plugins::process::",
+          "webhook"
+        ],
+        "exit": 0,
+        "passed": 72,
+        "failed": 0,
+        "ignored": 0,
+        "targets": 1,
+        "scenarios": {
+          "T02": 2,
+          "T05": 2,
+          "T11": 1
+        },
+        "log_sha256": "5ceba2f1f725ffc06d8e5d002c7b27e0eeaaf489cc1ba4ce57b9a26fcebe07c5"
+      },
+      {
+        "name": "bundled",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-hub",
+          "--features",
+          "bundled-adapters",
+          "--test",
+          "federation_chaos_tests",
+          "--test",
+          "federation_message_consistency_tests",
+          "--test",
+          "federation_polling_and_waiter_tests",
+          "--test",
+          "federation_room_sync_tests",
+          "--test",
+          "federation_tests",
+          "--test",
+          "goal_dag_hardening_tests",
+          "--test",
+          "goal_loop_tests",
+          "--test",
+          "goal_tests",
+          "--test",
+          "hub_tests",
+          "--test",
+          "member_boundary_tests",
+          "--test",
+          "reply_affinity_tests",
+          "--test",
+          "room_channels_hub_tests",
+          "--test",
+          "room_chat_tests",
+          "--test",
+          "room_context_dispatch_tests",
+          "--test",
+          "room_coord_adapter_repro",
+          "--test",
+          "room_coord_e2e_scenarios_tests",
+          "--test",
+          "room_coord_goal_fed_repro",
+          "--test",
+          "room_coord_goal_s10_tests",
+          "--test",
+          "room_coord_handoff_e2e_tests",
+          "--test",
+          "room_coord_handoff_parser_tests",
+          "--test",
+          "room_coord_human_stop_tests",
+          "--test",
+          "room_coord_inbox_race_repro",
+          "--test",
+          "room_coord_routing_repro",
+          "--test",
+          "room_coord_semantics_repro",
+          "--test",
+          "room_dsh_ws_dispatch_tests",
+          "--test",
+          "room_joint_api",
+          "--test",
+          "room_joint_federation",
+          "--test",
+          "room_joint_goal",
+          "--test",
+          "room_joint_inbox_api",
+          "--test",
+          "room_joint_inbox_identity",
+          "--test",
+          "room_joint_inbox_restart",
+          "--test",
+          "room_joint_return",
+          "--test",
+          "room_joint_scheduling",
+          "--test",
+          "room_messaging_hardening_tests",
+          "--test",
+          "room_request_lineage_http",
+          "--test",
+          "room_rounds_tests",
+          "--test",
+          "room_summary_api_tests",
+          "--test",
+          "schedule_tests",
+          "--test",
+          "scheduler_stress_tests",
+          "--test",
+          "webhook_tests",
+          "--test",
+          "workspace_sync_tests",
+          "--",
+          "--test-threads=2"
+        ],
+        "exit": 0,
+        "passed": 644,
+        "failed": 0,
+        "ignored": 0,
+        "targets": 41,
+        "scenarios": {
+          "T02": 5,
+          "T03": 9,
+          "T04": 6,
+          "T05": 21,
+          "T06": 4,
+          "T07": 3,
+          "T08": 4,
+          "T09": 5,
+          "T10": 7,
+          "T11": 5,
+          "T12": 4,
+          "T13": 4,
+          "T15": 2,
+          "T16": 5,
+          "T17": 9,
+          "T18": 1,
+          "T19": 13,
+          "T20": 3,
+          "T21": 2
+        },
+        "log_sha256": "0b0b5813de3fba54ee135e6ac30f7ad70a5ce1786dc037a7fccd90402258bace"
+      },
+      {
+        "name": "dsh-typecheck",
+        "cwd": "adapters/dsh-plugin-flock",
+        "command": [
+          "pnpm",
+          "run",
+          "typecheck"
+        ],
+        "exit": 0,
+        "log_sha256": "3899ee4e3ee6a2992bc55b38cb64bf8ff12308f13456a8580c54dc480cf74d52"
+      },
+      {
+        "name": "dsh-test",
+        "cwd": "adapters/dsh-plugin-flock",
+        "command": [
+          "pnpm",
+          "run",
+          "test"
+        ],
+        "exit": 0,
+        "passed": 56,
+        "log_sha256": "e23048691368e5e9837d7082d26102dcdcc81fcef1e5ef7777a476aac974e9e6"
+      },
+      {
+        "name": "dsh-build",
+        "cwd": "adapters/dsh-plugin-flock",
+        "command": [
+          "pnpm",
+          "run",
+          "build"
+        ],
+        "exit": 0,
+        "log_sha256": "0f145a4984bf9336f6301cb53208f415ad12f535f087e43cdc9b53884cb8f192"
+      },
+      {
+        "name": "tsc",
+        "cwd": "apps/flock-desktop",
+        "command": [
+          "pnpm",
+          "exec",
+          "tsc",
+          "--noEmit",
+          "--pretty",
+          "false"
+        ],
+        "exit": 0,
+        "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "name": "vitest",
+        "cwd": "apps/flock-desktop",
+        "command": [
+          "pnpm",
+          "exec",
+          "vitest",
+          "run",
+          "--config",
+          "vitest.config.ts",
+          "--maxWorkers=4",
+          "--minWorkers=1",
+          "--testTimeout=60000",
+          "--reporter=default",
+          "--reporter=json",
+          "--outputFile.json=./target/rooms/r-1d7abbfd18/vitest.json"
+        ],
+        "exit": 0,
+        "passed": 1682,
+        "skipped": 9,
+        "failed": 0,
+        "files": 123,
+        "scenarios": {
+          "T02": 3,
+          "T05": 1,
+          "T06": 3,
+          "T10": 1,
+          "T13": 5,
+          "T14": 4,
+          "T15": 4,
+          "T17": 1,
+          "T18": 2,
+          "T19": 2,
+          "T21": 1
+        },
+        "log_sha256": "9dc168c2ee8823196e2ac016996e9a05ecf5e1e8284872583b40234325ed3e49"
+      },
+      {
+        "name": "desktop-build",
+        "cwd": "apps/flock-desktop",
+        "command": [
+          "pnpm",
+          "run",
+          "build"
+        ],
+        "exit": 0,
+        "log_sha256": "65f2f5c85392ca0e3a851d038257b9b3deef22ad4cfbbf6c299702cc2d67b08a"
+      },
+      {
+        "name": "demo",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-hub",
+          "--test",
+          "room_joint_demo",
+          "--",
+          "--test-threads=2",
+          "--nocapture"
+        ],
+        "exit": 0,
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0,
+        "targets": 1,
+        "scenarios": {
+          "T22": 1
+        },
+        "log_sha256": "2db0cdaed23630bb7d12beca76b889506e9365106f5022793ab6a569f158df67"
+      }
+    ],
+    "end_commit": "fa406512ccba49a7bed3dcd692ea1e1e7d0bced2",
+    "end_dirty": false,
+    "vitest_json_sha256": "792389c542e8ebac27dadb2a407c02084630f5d9461bdfc3c7d719603ef14fa3",
+    "skipped_desktop": {
+      "sessiongraph.test.tsx": [
+        "shows valid failure details even when the sync ends in an error",
+        "blocks concurrent indexing and exposes partial failures and invalid reports",
+        "blocks copy and sharing after failing to refresh the tool setting",
+        "checks deletion confirmation 0",
+        "checks deletion confirmation 1",
+        "keeps the draft across a conflict and returns focus when cancelling deletion",
+        "resets an old preview on refresh and binds apply to the current version",
+        "runs a single frame loop only at nonzero size, caps DPR and cleans up",
+        "checks UTF-8 size, retains failed input and ignores a late response after close"
+      ]
+    }
+  },
+  "extended": {
+    "commit": "fa406512ccba49a7bed3dcd692ea1e1e7d0bced2",
+    "dirty": false,
+    "steps": [
+      {
+        "name": "full-default",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-hub",
+          "--tests",
+          "--",
+          "--test-threads=2"
+        ],
+        "exit": 101,
+        "passed": 915,
+        "failed": 33,
+        "ignored": 5,
+        "targets": 50,
+        "scenarios": {},
+        "log_sha256": "a28784663e05a1ed485528b63a649a1229cbc5bfcad57a0e33c0ce60be295d98",
+        "ignored_names": [
+          "github::tests::live_flock_read",
+          "all_packages_preserve_identities",
+          "duplex_callbacks_and_independent_uninstall",
+          "worker_exit_does_not_replay_a_request",
+          "test_dsh_plugin_create_session_rejects_streaming_session_in_another_room"
+        ]
+      },
+      {
+        "name": "full-bundled",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-hub",
+          "--features",
+          "bundled-adapters",
+          "--tests",
+          "--",
+          "--test-threads=2"
+        ],
+        "exit": 101,
+        "passed": 965,
+        "failed": 27,
+        "ignored": 1,
+        "targets": 50,
+        "scenarios": {},
+        "log_sha256": "95c5ba43cdef04b89867065db0300ec6b1a62519f0d98e15fbaeccac28686570",
+        "ignored_names": [
+          "github::tests::live_flock_read"
+        ]
+      },
+      {
+        "name": "adapters",
+        "cwd": ".",
+        "command": [
+          "cargo",
+          "test",
+          "--offline",
+          "--locked",
+          "--no-fail-fast",
+          "-p",
+          "flock-adapter-*",
+          "--tests",
+          "--",
+          "--test-threads=2"
+        ],
+        "exit": 101,
+        "passed": 538,
+        "failed": 12,
+        "ignored": 0,
+        "targets": 51,
+        "scenarios": {},
+        "log_sha256": "8b974f44fc684fa3486a9852bbd570ef71443bf5adc71445b2cbc357c17a46ed"
+      }
+    ],
+    "end_commit": "fa406512ccba49a7bed3dcd692ea1e1e7d0bced2",
+    "end_dirty": false
+  },
+  "coverage": {
+    "references": 173,
+    "unique": 172,
+    "scenarios": {
+      "T01": {
+        "named_cases": 6,
+        "passed_by_step": {
+          "store": 6
+        }
+      },
+      "T02": {
+        "named_cases": 10,
+        "passed_by_step": {
+          "bundled": 5,
+          "bundled-lib": 2,
+          "default": 5,
+          "default-lib": 2,
+          "vitest": 3
+        }
+      },
+      "T03": {
+        "named_cases": 9,
+        "passed_by_step": {
+          "bundled": 9,
+          "default": 9
+        }
+      },
+      "T04": {
+        "named_cases": 6,
+        "passed_by_step": {
+          "bundled": 6,
+          "default": 6
+        }
+      },
+      "T05": {
+        "named_cases": 26,
+        "passed_by_step": {
+          "bundled": 21,
+          "bundled-lib": 2,
+          "default": 19,
+          "default-lib": 2,
+          "store": 2,
+          "vitest": 1
+        }
+      },
+      "T06": {
+        "named_cases": 9,
+        "passed_by_step": {
+          "bundled": 4,
+          "default": 4,
+          "store": 2,
+          "vitest": 3
+        }
+      },
+      "T07": {
+        "named_cases": 3,
+        "passed_by_step": {
+          "bundled": 3,
+          "default": 3
+        }
+      },
+      "T08": {
+        "named_cases": 4,
+        "passed_by_step": {
+          "bundled": 4,
+          "default": 4
+        }
+      },
+      "T09": {
+        "named_cases": 7,
+        "passed_by_step": {
+          "bundled": 5,
+          "default": 5,
+          "store": 2
+        }
+      },
+      "T10": {
+        "named_cases": 10,
+        "passed_by_step": {
+          "bundled": 7,
+          "default": 6,
+          "store": 2,
+          "vitest": 1
+        }
+      },
+      "T11": {
+        "named_cases": 8,
+        "passed_by_step": {
+          "bundled": 5,
+          "bundled-lib": 1,
+          "default-lib": 1,
+          "runtime": 1,
+          "worker": 1
+        }
+      },
+      "T12": {
+        "named_cases": 4,
+        "passed_by_step": {
+          "bundled": 4,
+          "default": 3
+        }
+      },
+      "T13": {
+        "named_cases": 9,
+        "passed_by_step": {
+          "bundled": 4,
+          "default": 4,
+          "vitest": 5
+        }
+      },
+      "T14": {
+        "named_cases": 4,
+        "passed_by_step": {
+          "vitest": 4
+        }
+      },
+      "T15": {
+        "named_cases": 6,
+        "passed_by_step": {
+          "bundled": 2,
+          "default": 2,
+          "vitest": 4
+        }
+      },
+      "T16": {
+        "named_cases": 7,
+        "passed_by_step": {
+          "bundled": 5,
+          "core": 1,
+          "default": 5,
+          "store": 1
+        }
+      },
+      "T17": {
+        "named_cases": 13,
+        "passed_by_step": {
+          "bundled": 9,
+          "default": 9,
+          "store": 3,
+          "vitest": 1
+        }
+      },
+      "T18": {
+        "named_cases": 7,
+        "passed_by_step": {
+          "bundled": 1,
+          "default": 1,
+          "store": 4,
+          "vitest": 2
+        }
+      },
+      "T19": {
+        "named_cases": 15,
+        "passed_by_step": {
+          "bundled": 13,
+          "default": 13,
+          "vitest": 2
+        }
+      },
+      "T20": {
+        "named_cases": 6,
+        "passed_by_step": {
+          "bundled": 3,
+          "default": 3,
+          "store": 3
+        }
+      },
+      "T21": {
+        "named_cases": 3,
+        "passed_by_step": {
+          "bundled": 2,
+          "default": 2,
+          "vitest": 1
+        }
+      },
+      "T22": {
+        "named_cases": 1,
+        "passed_by_step": {
+          "demo": 1
+        }
+      }
+    },
+    "passed_cases": {
+      "T01": [
+        {
+          "case": "tests/room_channels_tests.rs::legacy_database_migrates_before_index_creation_and_reopens_idempotently",
+          "passed": {
+            "store": 140
+          }
+        },
+        {
+          "case": "tests/room_joint_store_tests.rs::concurrent_first_send_ab_ba_and_same_operation_publish_one_request",
+          "passed": {
+            "store": 163
+          }
+        },
+        {
+          "case": "tests/room_joint_store_tests.rs::channel_creation_message_request_operation_and_all_targets_commit_together",
+          "passed": {
+            "store": 161
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t01_unknown_history_never_gains_ownership_or_runs_an_automatic_handoff",
+          "passed": {
+            "store": 183
+          }
+        },
+        {
+          "case": "tests/room_channels_tests.rs::independent_sqlite_connections_converge_under_concurrent_ab_ba_creation",
+          "passed": {
+            "store": 138
+          }
+        },
+        {
+          "case": "tests/room_summary_tests.rs::legacy_rooms_migrate_idempotently_and_keep_the_revision_after_reopening",
+          "passed": {
+            "store": 229
+          }
+        }
+      ],
+      "T02": [
+        {
+          "case": "tests/room_joint_api.rs::t02_confirm_scoped_targets_revalidate_members_and_replay_once",
+          "passed": {
+            "default": 626,
+            "bundled": 675
+          }
+        },
+        {
+          "case": "tests/room_joint_api.rs::t02_session_binding_change_requires_reconfirmation_even_with_the_same_targets",
+          "passed": {
+            "default": 628,
+            "bundled": 677
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_parser_tests.rs::addresses_paths_and_invalid_words_do_not_yield_partial_mentions",
+          "passed": {
+            "default": 532,
+            "bundled": 581
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_parser_tests.rs::nested_markdown_and_escaped_backticks_do_not_expose_private_text",
+          "passed": {
+            "default": 537,
+            "bundled": 586
+          }
+        },
+        {
+          "case": "tests/room_channels_hub_tests.rs::member_removed_before_final_gate_check_leaves_no_channel_message_or_delivery",
+          "passed": {
+            "default": 414,
+            "bundled": 437
+          }
+        },
+        {
+          "case": "HumanComposer.test.tsx::S02 rechecks all and blocks changes even without a room event",
+          "passed": {
+            "vitest": "src/features/rooms/HumanComposer.test.tsx"
+          }
+        },
+        {
+          "case": "HumanComposer.test.tsx::S02 rechecks mention_only and blocks changes even without a room event",
+          "passed": {
+            "vitest": "src/features/rooms/HumanComposer.test.tsx"
+          }
+        },
+        {
+          "case": "HumanComposer.test.tsx::S07 locks two same-tick confirms to one submission",
+          "passed": {
+            "vitest": "src/features/rooms/HumanComposer.test.tsx"
+          }
+        },
+        {
+          "case": "unittests src/lib.rs::queue::tests::t02_confirmed_route_changed_while_waiting_to_publish_is_rejected",
+          "passed": {
+            "default-lib": 101,
+            "bundled-lib": 108
+          }
+        },
+        {
+          "case": "unittests src/lib.rs::queue::tests::auto_reserves_sessions_for_active_rooms_and_existing_warns",
+          "passed": {
+            "default-lib": 77,
+            "bundled-lib": 84
+          }
+        }
+      ],
+      "T03": [
+        {
+          "case": "tests/scheduler_stress_tests.rs::queue_inbox::room_broadcast_wakes_matching_sessions_and_cleans_cancelled_waiters",
+          "passed": {
+            "default": 846,
+            "bundled": 895
+          }
+        },
+        {
+          "case": "tests/scheduler_stress_tests.rs::queue_inbox::room_wait_is_not_an_ack_and_cancelled_waits_are_recoverable",
+          "passed": {
+            "default": 848,
+            "bundled": 897
+          }
+        },
+        {
+          "case": "tests/room_coord_inbox_race_repro.rs::rc03_only_s2_claims_in_either_listener_order",
+          "passed": {
+            "default": 569,
+            "bundled": 619
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_identity.rs::t03_bound_reply_has_exactly_one_receipt_even_with_anonymous_and_old_windows",
+          "passed": {
+            "default": 676,
+            "bundled": 725
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_identity.rs::t03_ack_requires_the_readers_store_session_channel_and_attempt",
+          "passed": {
+            "default": 674,
+            "bundled": 723
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t03_tail_or_foreign_waiter_does_not_block_older_push",
+          "passed": {
+            "default": 684,
+            "bundled": 733
+          }
+        },
+        {
+          "case": "tests/room_coord_inbox_race_repro.rs::rc02_new_workspace_bypasses_old_room_waiter",
+          "passed": {
+            "default": 565,
+            "bundled": 614
+          }
+        },
+        {
+          "case": "tests/reply_affinity_tests.rs::cross_room_reply_dispatches_to_the_sender_without_a_new_session",
+          "passed": {
+            "default": 363,
+            "bundled": 386
+          }
+        },
+        {
+          "case": "tests/reply_affinity_tests.rs::only_one_room_reader_can_absorb_the_reply_and_push_cannot_replay_it",
+          "passed": {
+            "default": 377,
+            "bundled": 400
+          }
+        }
+      ],
+      "T04": [
+        {
+          "case": "tests/room_joint_return.rs::t04_queued_model_does_not_follow_later_room_changes",
+          "passed": {
+            "default": 701,
+            "bundled": 750
+          }
+        },
+        {
+          "case": "tests/room_joint_scheduling.rs::t04_same_millisecond_requests_keep_deadlines_models_workspaces_and_parents",
+          "passed": {
+            "default": 725,
+            "bundled": 774
+          }
+        },
+        {
+          "case": "tests/room_coord_routing_repro.rs::rc01_existing_session_serializes_rooms_and_returns_each_reply",
+          "passed": {
+            "default": 591,
+            "bundled": 640
+          }
+        },
+        {
+          "case": "tests/room_channels_hub_tests.rs::independent_channel_debounce_does_not_extend_a_ready_sibling",
+          "passed": {
+            "default": 411,
+            "bundled": 434
+          }
+        },
+        {
+          "case": "tests/room_joint_scheduling.rs::t04_native_id_discovered_after_new_blocks_same_session_until_receipt",
+          "passed": {
+            "default": 724,
+            "bundled": 773
+          }
+        },
+        {
+          "case": "tests/room_channels_hub_tests.rs::concurrent_first_sends_use_publication_order_for_channel_cursor_and_hops",
+          "passed": {
+            "default": 404,
+            "bundled": 427
+          }
+        }
+      ],
+      "T05": [
+        {
+          "case": "tests/room_coord_adapter_repro.rs::rc04_new_cli_session_routes_before_exit_without_ui",
+          "passed": {
+            "bundled": 488
+          }
+        },
+        {
+          "case": "tests/room_coord_adapter_repro.rs::t05_cli_failure_after_discovery_finishes_current_attempt_once",
+          "passed": {
+            "bundled": 498
+          }
+        },
+        {
+          "case": "unittests src/lib.rs::audit_store::inferred_checkout_cannot_replace_a_concurrent_user_or_worktree_binding",
+          "passed": {
+            "store": 9
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t05_outcome_rejects_an_old_attempt_and_a_provisional_session_mismatch",
+          "passed": {
+            "store": 184
+          }
+        },
+        {
+          "case": "unittests src/lib.rs::federation::tests::dispatch_maps_foreign_workspace_by_git_remote",
+          "passed": {
+            "default-lib": 63,
+            "bundled-lib": 67
+          }
+        },
+        {
+          "case": "unittests src/lib.rs::queue::tests::t05_legacy_broadcast_rechecks_the_session_before_commit",
+          "passed": {
+            "default-lib": 96,
+            "bundled-lib": 103
+          }
+        },
+        {
+          "case": "roomCoordRepro.test.tsx::only invokes the bound native session after an explicit message action",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordRepro.test.tsx"
+          }
+        },
+        {
+          "case": "tests/room_dsh_ws_dispatch_tests.rs::t05_dsh_never_injects_into_an_unexpected_workspace",
+          "passed": {
+            "default": 615,
+            "bundled": 665
+          }
+        },
+        {
+          "case": "tests/room_dsh_ws_dispatch_tests.rs::test_dsh_new_session_completion_before_ack_preserves_session_and_original_request",
+          "passed": {
+            "default": 617,
+            "bundled": 666
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t05_legacy_broadcast_checks_the_project_before_reusing_a_session",
+          "passed": {
+            "default": 706,
+            "bundled": 755
+          }
+        },
+        {
+          "case": "tests/room_chat_tests.rs::create_validates_first_then_links_a_real_worktree_and_defaults_the_cwd",
+          "passed": {
+            "default": 448,
+            "bundled": 471
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t05_auto_does_not_pin_a_previous_projects_pull_reader_after_rebinding",
+          "passed": {
+            "default": 683,
+            "bundled": 732
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t05_unresolved_pull_keeps_the_published_project_after_pause_rebind_and_reopen",
+          "passed": {
+            "default": 687,
+            "bundled": 736
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t05_moved_session_cannot_ack_auto_work_from_its_prior_project",
+          "passed": {
+            "default": 685,
+            "bundled": 734
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t05_auto_project_rechecked_at_the_persistent_take_and_start",
+          "passed": {
+            "default": 686,
+            "bundled": 735
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t05_auto_push_retains_the_published_project_when_the_room_moves",
+          "passed": {
+            "default": 700,
+            "bundled": 749
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t05_rebind_skips_stale_history_but_a_direct_reply_returns_to_its_author",
+          "passed": {
+            "default": 709,
+            "bundled": 757
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t05_new_with_cwd_overrides_resumable_parent",
+          "passed": {
+            "default": 707,
+            "bundled": 756
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t05_auto_still_resumes_the_exact_parent",
+          "passed": {
+            "default": 702,
+            "bundled": 751
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t05_confirmed_project_is_pinned_across_queue_delay_or_disappearance",
+          "passed": {
+            "default": 705,
+            "bundled": 754
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t05_confirmed_existing_session_cannot_move_the_request_to_another_workspace",
+          "passed": {
+            "default": 704,
+            "bundled": 753
+          }
+        },
+        {
+          "case": "tests/room_joint_api.rs::t05_human_new_directory_and_incompatible_parent_references",
+          "passed": {
+            "default": 629,
+            "bundled": 678
+          }
+        },
+        {
+          "case": "tests/reply_affinity_tests.rs::t05_no_new_permission_does_not_authorize_an_unrelated_adapter_fallback",
+          "passed": {
+            "default": 387,
+            "bundled": 410
+          }
+        },
+        {
+          "case": "tests/reply_affinity_tests.rs::t05_live_adapter_proof_resumes_the_only_allowed_session_before_background_refresh",
+          "passed": {
+            "default": 383,
+            "bundled": 406
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t05_unresolved_auto_pull_and_room_ack_require_the_intended_project",
+          "passed": {
+            "default": 688,
+            "bundled": 737
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t05_wrong_peer_reader_neither_blocks_resolution_nor_steals_a_live_offer",
+          "passed": {
+            "default": 689,
+            "bundled": 738
+          }
+        }
+      ],
+      "T06": [
+        {
+          "case": "tests/room_joint_api.rs::t06_second_insert_rolls_back_everything_and_same_confirmed_operation_can_retry",
+          "passed": {
+            "default": 632,
+            "bundled": 681
+          }
+        },
+        {
+          "case": "tests/room_coord_routing_repro.rs::rc13_second_insert_failure_must_leave_no_publication_or_work",
+          "passed": {
+            "default": 596,
+            "bundled": 645
+          }
+        },
+        {
+          "case": "tests/room_coord_routing_repro.rs::rc13_dispatch_failure_keeps_both_committed_target_results",
+          "passed": {
+            "default": 595,
+            "bundled": 644
+          }
+        },
+        {
+          "case": "tests/room_joint_api.rs::t06_request_outcomes_follow_delivery_events_history_and_reconnect",
+          "passed": {
+            "default": 630,
+            "bundled": 680
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t06_outcomes_count_each_target_once_and_include_authenticated_remote_returns",
+          "passed": {
+            "store": 186
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t06_a_ready_review_does_not_stand_in_for_a_second_independent_target",
+          "passed": {
+            "store": 185
+          }
+        },
+        {
+          "case": "flowGraph.test.ts::distinguishes the request outcome from per-target receipts and unconfirmed stops",
+          "passed": {
+            "vitest": "src/features/rooms/timeline/v2/flowGraph.test.ts"
+          }
+        },
+        {
+          "case": "roomCoordData.test.ts::keeps request and root status revisions atomic across a failed target retry",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordData.test.ts"
+          }
+        },
+        {
+          "case": "roomCoordRepro.test.tsx::shows multi-target request progress on the human message in both the board and chat",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordRepro.test.tsx"
+          }
+        }
+      ],
+      "T07": [
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t07_201_unread_in_order_across_restarts_without_replaying_taken_items",
+          "passed": {
+            "default": 693,
+            "bundled": 742
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t07_room_wait_from_tail_does_not_starve_older_pull",
+          "passed": {
+            "default": 690,
+            "bundled": 739
+          }
+        },
+        {
+          "case": "tests/room_joint_scheduling.rs::t09_unknown_execution_is_not_replayed_or_reported_as_cancelled",
+          "passed": {
+            "default": 728,
+            "bundled": 777
+          }
+        }
+      ],
+      "T08": [
+        {
+          "case": "tests/room_joint_scheduling.rs::t08_pull_keeps_bound_session_across_both_pause_orders_and_reboot",
+          "passed": {
+            "default": 726,
+            "bundled": 776
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t08_same_timestamp_resume_releases_old_pull_and_dropped_reader_wakes_new_pull",
+          "passed": {
+            "default": 691,
+            "bundled": 740
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_api.rs::t08_resume_wakes_the_bound_wait_already_observing_a_paused_reply",
+          "passed": {
+            "default": 663,
+            "bundled": 712
+          }
+        },
+        {
+          "case": "tests/room_coord_inbox_race_repro.rs::rc12_pause_before_pull_drain_defers_take",
+          "passed": {
+            "default": 580,
+            "bundled": 629
+          }
+        }
+      ],
+      "T09": [
+        {
+          "case": "tests/room_joint_scheduling.rs::t09_pause_cancel_and_stop_between_reservation_and_runtime_receipt",
+          "passed": {
+            "default": 727,
+            "bundled": 775
+          }
+        },
+        {
+          "case": "tests/room_coord_inbox_race_repro.rs::rc12_debounce_control_wins_against_old_snapshot",
+          "passed": {
+            "default": 577,
+            "bundled": 626
+          }
+        },
+        {
+          "case": "tests/room_coord_inbox_race_repro.rs::rc12_dispatch_wins_before_pause_or_cancel",
+          "passed": {
+            "default": 578,
+            "bundled": 627
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_restart.rs::t09_room_ack_cannot_reclaim_started_or_uncertain_push",
+          "passed": {
+            "default": 692,
+            "bundled": 741
+          }
+        },
+        {
+          "case": "tests/room_joint_scheduling.rs::t09_remote_reservation_pauses_before_rpc_and_does_not_replay_lost_receipt",
+          "passed": {
+            "default": 729,
+            "bundled": 778
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t09_outcome_revision_survives_retry_restart_stop_and_late_answer",
+          "passed": {
+            "store": 188
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t09_retry_retires_only_its_previous_reviews_and_unstarted_returns",
+          "passed": {
+            "store": 191
+          }
+        }
+      ],
+      "T10": [
+        {
+          "case": "tests/federation_polling_and_waiter_tests.rs::antigravity_stop_fallback_wakes_muse_poller_and_dedupes_flock_send",
+          "passed": {
+            "bundled": 91
+          }
+        },
+        {
+          "case": "tests/room_joint_store_tests.rs::t10_concurrent_explicit_and_native_replies_have_one_result_and_one_receipt",
+          "passed": {
+            "store": 170
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t10_outcome_needs_a_delivered_return_even_after_acceptance_and_progress",
+          "passed": {
+            "store": 190
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t10_progress_to_human_preserves_native_answer",
+          "passed": {
+            "default": 712,
+            "bundled": 762
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t10_unlinked_post_preserves_native_answer",
+          "passed": {
+            "default": 714,
+            "bundled": 764
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t10_question_to_peer_preserves_native_answer",
+          "passed": {
+            "default": 715,
+            "bundled": 763
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t10_native_insert_failure_reopens_and_publishes_without_rerunning_adapter",
+          "passed": {
+            "default": 713,
+            "bundled": 761
+          }
+        },
+        {
+          "case": "tests/room_coord_semantics_repro.rs::rc09_same_ack_for_two_requests_survives_but_replay_has_no_effect",
+          "passed": {
+            "default": 608,
+            "bundled": 657
+          }
+        },
+        {
+          "case": "tests/room_joint_return.rs::t10_ws_promotes_or_reclassifies_the_original_row_and_refreshes_late_usage_once",
+          "passed": {
+            "default": 717,
+            "bundled": 766
+          }
+        },
+        {
+          "case": "roomCoordData.test.ts::ignores invalid request revisions and does not infer final delivery from a receipt or reply",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordData.test.ts"
+          }
+        }
+      ],
+      "T11": [
+        {
+          "case": "tests/room_coord_adapter_repro.rs::t11_dsh_opposite_completion_order_keeps_channels_usage_and_notifications_separate",
+          "passed": {
+            "bundled": 501
+          }
+        },
+        {
+          "case": "tests/room_coord_adapter_repro.rs::t11_explicit_reply_and_repeated_dsh_completion_publish_once",
+          "passed": {
+            "bundled": 503
+          }
+        },
+        {
+          "case": "tests/room_coord_adapter_repro.rs::rc10_completion_after_registration_wakes_waiter",
+          "passed": {
+            "bundled": 486
+          }
+        },
+        {
+          "case": "tests/room_coord_adapter_repro.rs::t11_failed_generation_releases_session_but_cannot_finish_the_next_request",
+          "passed": {
+            "bundled": 504
+          }
+        },
+        {
+          "case": "tests/room_dsh_ws_dispatch_tests.rs::test_dsh_bundled_create_session_rejects_another_rooms_session",
+          "passed": {
+            "bundled": 664
+          }
+        },
+        {
+          "case": "tests/runtime.rs::runtime_create_session_inject_prompt_and_echo_safe_turn_completed",
+          "passed": {
+            "runtime": 10
+          }
+        },
+        {
+          "case": "tests/room_dsh_ws_dispatch_tests.rs::test_dsh_plugin_create_session_rejects_streaming_session_in_another_room",
+          "passed": {
+            "worker": 25
+          }
+        },
+        {
+          "case": "unittests src/lib.rs::webhook::tests::t11_room_usage_and_purpose_changes_do_not_repeat_the_creation_webhook",
+          "passed": {
+            "default-lib": 117,
+            "bundled-lib": 126
+          }
+        }
+      ],
+      "T12": [
+        {
+          "case": "tests/room_coord_adapter_repro.rs::t12_ui_socket_preserves_message_envelope_and_child_channel_in_stream",
+          "passed": {
+            "bundled": 505
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_api.rs::t12_rest_and_mcp_distinguish_receipts_from_history_beyond_1000_deliveries",
+          "passed": {
+            "default": 665,
+            "bundled": 714
+          }
+        },
+        {
+          "case": "tests/room_joint_inbox_api.rs::t12_mcp_cross_room_pull_reports_actions_after_receipt",
+          "passed": {
+            "default": 664,
+            "bundled": 713
+          }
+        },
+        {
+          "case": "tests/room_joint_api.rs::t12_ai_without_an_attributable_identity_never_publishes_as_human",
+          "passed": {
+            "default": 633,
+            "bundled": 682
+          }
+        }
+      ],
+      "T13": [
+        {
+          "case": "tests/room_joint_return.rs::t13_supplement_rechecks_the_original_session_project_and_model",
+          "passed": {
+            "default": 716,
+            "bundled": 765
+          }
+        },
+        {
+          "case": "tests/room_joint_api.rs::t13_realtime_history_supplement_stop_and_independent_quote",
+          "passed": {
+            "default": 635,
+            "bundled": 684
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::s07_ancestor_stop_while_child_runs_blocks_grandchild",
+          "passed": {
+            "default": 506,
+            "bundled": 555
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::s07_late_reply_cannot_restart_r1_but_r2_can_quote_it",
+          "passed": {
+            "default": 507,
+            "bundled": 556
+          }
+        },
+        {
+          "case": "roomChannels.test.tsx::T13 distinguishes an attributed supplement from a new quote and reports each stop result",
+          "passed": {
+            "vitest": "tests/ui/02/roomChannels.test.tsx"
+          }
+        },
+        {
+          "case": "roomResilience.test.tsx::T13 preserves the real request, embedded receipts and stop across a delayed history read",
+          "passed": {
+            "vitest": "tests/ui/02/roomResilience.test.tsx"
+          }
+        },
+        {
+          "case": "roomCoordData.test.ts::does not reuse a status or revision supplied without its request identity",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordData.test.ts"
+          }
+        },
+        {
+          "case": "roomCoordRepro.test.tsx::keeps known request outcomes on conflicting equal revisions and propagates legacy stops",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordRepro.test.tsx"
+          }
+        },
+        {
+          "case": "roomCoordRepro.test.tsx::only labels request stages backed by explicit request identity",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordRepro.test.tsx"
+          }
+        }
+      ],
+      "T14": [
+        {
+          "case": "roomChannels.test.tsx::T14 preserves per-channel reply, session, model, attachment and newer input through a late ACK",
+          "passed": {
+            "vitest": "tests/ui/02/roomChannels.test.tsx"
+          }
+        },
+        {
+          "case": "roomResilience.test.tsx::T14 routes one confirmed draft and leaves newer input and channel selection untouched after a late ACK",
+          "passed": {
+            "vitest": "tests/ui/02/roomResilience.test.tsx"
+          }
+        },
+        {
+          "case": "roomChannels.test.tsx::keeps an unlisted channel sendable without duplicating its draft: ACK then status",
+          "passed": {
+            "vitest": "tests/ui/02/roomChannels.test.tsx"
+          }
+        },
+        {
+          "case": "roomChannels.test.tsx::keeps an unlisted channel sendable without duplicating its draft: status then ACK",
+          "passed": {
+            "vitest": "tests/ui/02/roomChannels.test.tsx"
+          }
+        }
+      ],
+      "T15": [
+        {
+          "case": "tests/room_joint_api.rs::t15_channel_search_source_jump_and_tied_history_pages_after_main_flood",
+          "passed": {
+            "default": 636,
+            "bundled": 685
+          }
+        },
+        {
+          "case": "tests/room_coord_e2e_scenarios_tests.rs::s09_same_millisecond_pages_follow_insertion_order_and_reject_foreign_anchors",
+          "passed": {
+            "default": 468,
+            "bundled": 517
+          }
+        },
+        {
+          "case": "roomChannels.test.tsx::T15 locates an old source by ID beyond 501 unrelated main messages and scopes the search to its channel",
+          "passed": {
+            "vitest": "tests/ui/02/roomChannels.test.tsx"
+          }
+        },
+        {
+          "case": "roomResilience.test.tsx::T15 keeps independent history anchors and aborts both directions on a channel switch",
+          "passed": {
+            "vitest": "tests/ui/02/roomResilience.test.tsx"
+          }
+        },
+        {
+          "case": "roomChannels.test.tsx::T15 shows attributed streams before their request page and hides unknown or conflicting frames",
+          "passed": {
+            "vitest": "tests/ui/02/roomChannels.test.tsx"
+          }
+        },
+        {
+          "case": "roomCoordRepro.test.tsx::keeps a request update received before the first historical page",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordRepro.test.tsx"
+          }
+        }
+      ],
+      "T16": [
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::s04_default_off_then_deduplicate_tool_and_body_per_target",
+          "passed": {
+            "default": 500,
+            "bundled": 549
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::s04_pause_and_hop_exhaustion_emit_only_inert_notices",
+          "passed": {
+            "default": 505,
+            "bundled": 554
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t16_body_then_late_tool_same_turn_starts_beta_once",
+          "passed": {
+            "default": 509,
+            "bundled": 557
+          }
+        },
+        {
+          "case": "tests/room_context_dispatch_tests.rs::t16_only_successful_dispatch_consumes_context_and_history_never_wakes_a_peer",
+          "passed": {
+            "default": 456,
+            "bundled": 479
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t16_resumed_coordinator_can_start_another_review_on_the_same_root",
+          "passed": {
+            "default": 511,
+            "bundled": 560
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t16_cross_channel_tool_and_body_share_a_turn_but_independent_quotes_do_not",
+          "passed": {
+            "store": 193
+          }
+        },
+        {
+          "case": "unittests src/lib.rs::room_context::tests::only_the_resolved_recipient_loads_context",
+          "passed": {
+            "core": 47
+          }
+        }
+      ],
+      "T17": [
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t17_new_coordinator_can_resume_before_the_first_session_list_refresh",
+          "passed": {
+            "default": 512,
+            "bundled": 561
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_waits_for_the_coordinators_original_project_and_model",
+          "passed": {
+            "default": 523,
+            "bundled": 572
+          }
+        },
+        {
+          "case": "tests/room_summary_api_tests.rs::t17_two_http_senders_converge_on_one_channel_round_and_verified_summary_source",
+          "passed": {
+            "default": 803,
+            "bundled": 852
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_native_first_with_another_mention",
+          "passed": {
+            "default": 520,
+            "bundled": 569
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_mixed_resumes_a_new_turn_for_later_mentions",
+          "passed": {
+            "default": 518,
+            "bundled": 568
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_mixed_reopens_without_replaying_or_sharing_late_attachments",
+          "passed": {
+            "default": 519,
+            "bundled": 567
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_does_not_restart_already_finished_coordinator",
+          "passed": {
+            "default": 513,
+            "bundled": 562
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_for_explicit_request_with_automatic_mentions_off",
+          "passed": {
+            "default": 514,
+            "bundled": 563
+          }
+        },
+        {
+          "case": "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_mixed_and_standalone_cannot_both_be_confirmed",
+          "passed": {
+            "default": 517,
+            "bundled": 566
+          }
+        },
+        {
+          "case": "tests/room_round_publication_tests.rs::t17_opposite_live_transfers_share_one_round_but_not_another_topic_or_request",
+          "passed": {
+            "store": 209
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t17_outcome_keeps_a_child_review_separate_from_the_coordinators_final",
+          "passed": {
+            "store": 198
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t17_an_earlier_review_cannot_advance_the_retried_request",
+          "passed": {
+            "store": 195
+          }
+        },
+        {
+          "case": "roomCoordRepro.test.tsx::updates all messages for the same request, isolating child and other-room projections",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordRepro.test.tsx"
+          }
+        }
+      ],
+      "T18": [
+        {
+          "case": "tests/room_round_publication_tests.rs::t18_concurrent_retry_and_proposal_check_source_and_persist_clear_authority",
+          "passed": {
+            "store": 214
+          }
+        },
+        {
+          "case": "tests/room_round_publication_tests.rs::t18_closed_round_saves_late_callback_without_launching_more_work",
+          "passed": {
+            "store": 211
+          }
+        },
+        {
+          "case": "tests/room_round_publication_tests.rs::t18_omitted_and_forged_round_fail_after_the_observed_epoch_changes",
+          "passed": {
+            "store": 213
+          }
+        },
+        {
+          "case": "tests/room_round_publication_tests.rs::t18_a_fresh_round_can_publish_after_a_close_or_stop_without_a_human_reset",
+          "passed": {
+            "store": 212
+          }
+        },
+        {
+          "case": "roomSummary.test.tsx::shows a conflict toast on save (409) and preserves the draft",
+          "passed": {
+            "vitest": "tests/ui/02/roomSummary.test.tsx"
+          }
+        },
+        {
+          "case": "roomSummary.test.tsx::shows a conflict toast on delete (409) and preserves the draft",
+          "passed": {
+            "vitest": "tests/ui/02/roomSummary.test.tsx"
+          }
+        },
+        {
+          "case": "tests/room_summary_api_tests.rs::t18_http_mcp_omitted_round_fields_cannot_bypass_the_coordinator_or_revive_a_clear",
+          "passed": {
+            "default": 804,
+            "bundled": 853
+          }
+        }
+      ],
+      "T19": [
+        {
+          "case": "tests/workspace_sync_tests.rs::needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff",
+          "passed": {
+            "default": 871,
+            "bundled": 920
+          }
+        },
+        {
+          "case": "tests/workspace_sync_tests.rs::workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on_new_code",
+          "passed": {
+            "default": 873,
+            "bundled": 922
+          }
+        },
+        {
+          "case": "tests/room_joint_goal.rs::t19_request_goal_replay_partial_retry_review_and_result_survive_reopen",
+          "passed": {
+            "default": 654,
+            "bundled": 703
+          }
+        },
+        {
+          "case": "tests/room_joint_goal.rs::t19_request_stop_interrupts_only_its_unlocked_review_verifier",
+          "passed": {
+            "default": 656,
+            "bundled": 705
+          }
+        },
+        {
+          "case": "tests/room_coord_goal_s10_tests.rs::t19_remote_request_checks_callback_route_and_keeps_unconfirmed_exit_visible",
+          "passed": {
+            "default": 492,
+            "bundled": 541
+          }
+        },
+        {
+          "case": "tests/federation_tests.rs::federated_cli_needs_input_answer_preserves_inbound_task",
+          "passed": {
+            "default": 168,
+            "bundled": 169
+          }
+        },
+        {
+          "case": "tests/federation_tests.rs::federated_goal_answer_rapid_reply_waits_for_inflight_cli_turn_and_resumes_real_session",
+          "passed": {
+            "default": 170,
+            "bundled": 171
+          }
+        },
+        {
+          "case": "tests/federation_tests.rs::federated_goal_answer_rejects_premature_and_duplicate_without_breaking_multi_round",
+          "passed": {
+            "default": 172,
+            "bundled": 173
+          }
+        },
+        {
+          "case": "tests/federation_tests.rs::federated_goal_answer_survives_turn1_post_report_exit_error_and_grace_timeout",
+          "passed": {
+            "default": 174,
+            "bundled": 175
+          }
+        },
+        {
+          "case": "tests/federation_tests.rs::federated_goal_cancel_during_answer_handoff_aborts_both_turns",
+          "passed": {
+            "default": 173,
+            "bundled": 174
+          }
+        },
+        {
+          "case": "tests/federation_tests.rs::federated_goal_dsh_rapid_answer_waits_for_session_idle",
+          "passed": {
+            "default": 175,
+            "bundled": 176
+          }
+        },
+        {
+          "case": "tests/federation_tests.rs::federated_goal_retry_resets_stale_worker_session_id_and_avoids_busy_collision",
+          "passed": {
+            "default": 176,
+            "bundled": 177
+          }
+        },
+        {
+          "case": "tests/room_joint_goal.rs::t19_stop_prevents_claim_and_late_report_but_not_independent_requests",
+          "passed": {
+            "default": 655,
+            "bundled": 704
+          }
+        },
+        {
+          "case": "roomCoordData.test.ts::T19 includes the chosen originating request only on the room Goal submission",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordData.test.ts"
+          }
+        },
+        {
+          "case": "roomGoalRequest.test.tsx::T19 links only an explicitly selected live Human request and blocks a stale selection",
+          "passed": {
+            "vitest": "tests/ui/02/roomGoalRequest.test.tsx"
+          }
+        }
+      ],
+      "T20": [
+        {
+          "case": "tests/room_requests_tests.rs::t20_a_legacy_ack_without_session_needs_an_authenticated_return_receipt",
+          "passed": {
+            "store": 200
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t20_a_late_v1_reply_cannot_satisfy_a_retried_turn_even_after_ack",
+          "passed": {
+            "store": 199
+          }
+        },
+        {
+          "case": "tests/room_requests_tests.rs::t20_federated_additional_target_preserves_one_request_and_never_reopens_it",
+          "passed": {
+            "store": 201
+          }
+        },
+        {
+          "case": "tests/workspace_sync_tests.rs::workspace_projection_two_hub_e2e_apply_conflict_and_gc",
+          "passed": {
+            "default": 874,
+            "bundled": 923
+          }
+        },
+        {
+          "case": "tests/federation_room_sync_tests.rs::early_and_replayed_replies_only_confirm_the_persisted_source_turn",
+          "passed": {
+            "default": 143,
+            "bundled": 144
+          }
+        },
+        {
+          "case": "tests/room_joint_federation.rs::t20_t21_paired_hubs_reconnect_and_replay_once",
+          "passed": {
+            "default": 645,
+            "bundled": 694
+          }
+        }
+      ],
+      "T21": [
+        {
+          "case": "tests/room_joint_api.rs::t21_human_preview_and_send_refuse_unsupported_subchannel_transport",
+          "passed": {
+            "default": 637,
+            "bundled": 686
+          }
+        },
+        {
+          "case": "tests/room_joint_federation.rs::t20_t21_paired_hubs_reconnect_and_replay_once",
+          "passed": {
+            "default": 645,
+            "bundled": 694
+          }
+        },
+        {
+          "case": "roomCoordData.test.ts::T02 T21 rejects downgraded or misrouted previews and acknowledgments",
+          "passed": {
+            "vitest": "tests/ui/02/roomCoordData.test.ts"
+          }
+        }
+      ],
+      "T22": [
+        {
+          "case": "tests/room_joint_demo.rs::t22_desktop_to_hub_review_restart_and_remote_delivery",
+          "passed": {
+            "demo": 30
+          }
+        }
+      ]
+    }
+  },
+  "old_tests": {
+    "71": {
+      "counts": {
+        "original": 328,
+        "renamed": 1
+      },
+      "files": 35,
+      "titles": 342,
+      "unix_only": {
+        "crates/flock-adapter-codex/src/runtime.rs": [
+          "handshake_timeout_is_retryable_without_starting_exec_or_a_turn",
+          "legacy_fallback_and_exec_only_hold_only_the_turn_permit",
+          "new_room_title_is_sent_to_codex_and_saved_for_flock",
+          "permission_mode_reaches_app_server_and_exec",
+          "startup_limit_releases_after_initialize_while_first_turn_runs",
+          "turn_limit_queues_second_turn_until_first_finishes"
+        ],
+        "crates/flock-adapter-grok/src/runtime.rs": [
+          "fingerprint_tracks_non_utf8_wal_paths"
+        ],
+        "crates/flock-hub/src/mcp.rs": [
+          "mcp_memory_proxies_vault_actions_etag_and_sync_warning",
+          "worktree_ambiguous_name_requires_id_or_repo_root",
+          "worktree_create_list_status_and_remove",
+          "worktree_gc_dry_run_and_remove_skips_dirty_and_unmerged",
+          "worktree_mcp_create_rolls_back_store_failure_and_honors_merged_ttl",
+          "worktree_merge_and_unmerged_remove_refusal"
+        ]
+      }
+    },
+    "72": {
+      "counts": {
+        "original": 389,
+        "renamed": 2
+      },
+      "files": 30,
+      "titles": 397,
+      "unix_only": {
+        "crates/flock-hub/src/mcp.rs": [
+          "mcp_memory_proxies_vault_actions_etag_and_sync_warning",
+          "worktree_ambiguous_name_requires_id_or_repo_root",
+          "worktree_create_list_status_and_remove",
+          "worktree_gc_dry_run_and_remove_skips_dirty_and_unmerged",
+          "worktree_mcp_create_rolls_back_store_failure_and_honors_merged_ttl",
+          "worktree_merge_and_unmerged_remove_refusal"
+        ]
+      }
+    }
+  },
+  "renamed": {
+    "only labels request stages backed by explicit request and turn identity": "only labels request stages backed by explicit request identity",
+    "pull_only_reply_is_readable_once_even_though_enqueue_already_marked_it_delivered": "pull_only_reply_is_claimed_once_by_the_qualified_room_or_peer_reader",
+    "registered_ab_waiter_never_absorbs_or_acks_main_or_ac": "registered_ab_waiter_never_absorbs_or_acks_main_or_bc"
+  },
+  "runs": {
+    "joint": "r-1d7abbfd18",
+    "extended": "r-634b0c9d8c"
+  },
+  "matched_failure_messages": {
+    "1": "assertion `left == right` failed   left: \"TEMP/TMPDIR/ROAMING/Cursor/User/workspaceStorage/repo/state.vscdb\"  right: \"TEMP/TMPDIR/ROAMING/Cursor/User/workspaceStorage/repo/state.vscdb\"",
+    "2": "assertion `left == right` failed   left: \"TEMP/TMPDIR/kimi//u{d800}/sessions/bucket/extra/one\"  right: \"//?/TEMP/TMPDIR/kimi//u{d800}/sessions/bucket/extra/one\"",
+    "3": "assertion `left == right` failed   left: \"TEMP/TMPDIR/kimi/sessions/bucket/extra/good\"  right: \"//?/TEMP/TMPDIR/kimi/sessions/bucket/extra/good\"",
+    "4": "assertion `left == right` failed   left: \"TEMP/TMPDIR/kimi/sessions/good\"  right: \"//?/TEMP/TMPDIR/kimi/sessions/good\"",
+    "5": "assertion `left == right` failed   left: 409  right: 200",
+    "6": "assertion `left == right` failed   left: Array []  right: Array [String(\"wt-UUID\")]",
+    "7": "assertion `left == right` failed   left: Bool(true)  right: false",
+    "8": "assertion `left == right` failed   left: IoError  right: Unverified",
+    "9": "assertion `left == right` failed   left: Some(\"0.4.0\")  right: Some(\"0.2.0\")",
+    "10": "assertion `left == right` failed   left: Some(\"CHECKOUT\")  right: None",
+    "11": "assertion `left == right` failed   left: Some(\"TEMP/TMPDIR/.pi/agent/sessions/--Users-admin-myrepo--/2026-12-29T03-03-31-215Z_UUID.jsonl\")  right: Some(\"//?/TEMP/TMPDIR/.pi/agent/sessions/--Users-admin-myrepo--/2026-12-29T03-03-31-215Z_UUID.jsonl\")",
+    "12": "assertion `left == right` failed: /api/v1/sessiongraph/vault   left: 503  right: 200",
+    "13": "assertion `left == right` failed: /api/v1/sessiongraph/vault   left: 503  right: 400",
+    "14": "assertion `left == right` failed: /api/v1/sessiongraph/vault   left: 503  right: 409",
+    "15": "assertion `left == right` failed: /api/v1/sessiongraph/vault/consolidate   left: 503  right: 200",
+    "16": "assertion `left == right` failed: {\"dry_run\":false,\"removed\":[],\"skipped\":[{\"id\":\"wt-UUID\",\"path\":\"TEMP/.flock-worktrees/TMPDIR/expiry\",\"reason\":\"remove failed: invalid request: sidecar did not remove the registered checkout\"}],\"pruned_git_entries\":false,\"freed_estimated_bytes\":0}   left: Array []  right: Array [String(\"wt-UUID\")]",
+    "17": "assertion failed: fs::symlink_metadata(paths.dsh_node_modules_link()).is_err()",
+    "18": "assertion failed: is_link_to(&link_path, &prior_target)",
+    "19": "assertion failed: response.starts_with(\"HTTP/1.1 400 \")",
+    "20": "called `Option::unwrap()` on a `None` value",
+    "21": "called `Result::unwrap()` on an `Err` value: InvalidRequest(\"Iroh gateway at BUILD/flock-iroh-gateway.exe is not the managed release; it cannot be updated in place\")",
+    "22": "flock_memory {\"action\":\"vault_consolidate\",\"dry_run\":true}: {\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32053,\"message\":\"module 'memory' is disabled or not running (install with: flock module install memory (or npm i -g @flock-hub/memory))\",\"data\":{\"code\":\"module_required\",\"module\":\"memory\",\"message\":\"module 'memory' is disabled or not running\",\"install_hint\":\"flock module install memory (or npm i -g @flock-hub/memory)\"}}}",
+    "23": "flock_memory {\"action\":\"vault_save\",\"id\":\"fit\",\"type\":\"reference\",\"title\":\"a\",\"content\":\"正文\"}: {\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32053,\"message\":\"module 'memory' is disabled or not running (install with: flock module install memory (or npm i -g @flock-hub/memory))\",\"data\":{\"code\":\"module_required\",\"module\":\"memory\",\"message\":\"module 'memory' is disabled or not running\",\"install_hint\":\"flock module install memory (or npm i -g @flock-hub/memory)\"}}}",
+    "24": "flock_memory: {\"code\":-32053,\"message\":\"module 'memory' is disabled or not running (install with: flock module install memory (or npm i -g @flock-hub/memory))\",\"data\":{\"code\":\"module_required\",\"module\":\"memory\",\"message\":\"module 'memory' is disabled or not running\",\"install_hint\":\"flock module install memory (or npm i -g @flock-hub/memory)\"}}",
+    "25": "flock_sessiongraph {\"operation\":\"index\",\"source\":\"dsh\",\"force\":true}: {\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32602,\"message\":\"unknown session source /\"dsh/\"\",\"data\":{\"code\":\"SESSIONGRAPH_INVALID_REQUEST\",\"category\":\"invalid_request\",\"http_status\":400,\"retryable\":false}}}",
+    "26": "flock_sessiongraph: {\"code\":-32602,\"message\":\"unknown session source /\"dsh/\"\",\"data\":{\"code\":\"SESSIONGRAPH_INVALID_REQUEST\",\"category\":\"invalid_request\",\"http_status\":400,\"retryable\":false}}",
+    "27": "{\"dry_run\":false,\"removed\":[\"wt-UUID\"],\"skipped\":[{\"id\":\"wt-UUID\",\"path\":\"TEMP/.flock-worktrees/TMPDIR/expired\",\"reason\":\"remove failed: invalid request: sidecar did not remove the registered checkout\"}],\"pruned_git_entries\":true,\"freed_estimated_bytes\":0}"
+  },
+  "comparison": {
+    "default": {
+      "baseline_count": 36,
+      "integration_count": 33,
+      "new": [],
+      "matching_failures": {
+        "flock-hub/src/lib.rs::federation_iroh::tests::explicit_download_url_updates_without_a_release_manifest": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:3108:56",
+          "message": "21"
+        },
+        "flock-hub/src/lib.rs::federation_iroh::tests::github_install_and_preferred_tag_update_verify_matching_assets": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:2580:54",
+          "message": "21"
+        },
+        "flock-hub/src/lib.rs::federation_iroh::tests::github_install_and_update_require_a_valid_manifest": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:2529:58",
+          "message": "21"
+        },
+        "flock-hub/src/lib.rs::federation_iroh::tests::latest_version_env_override_detects_update_up_to_date_and_downgrade": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:2847:9",
+          "message": "9"
+        },
+        "flock-hub/src/lib.rs::federation_iroh::tests::update_module_download_failure_keeps_old_binary_and_reports_error": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:3144:46",
+          "message": "21"
+        },
+        "flock-hub/src/lib.rs::modules::manager::tests::modules_http_routes_auth_and_503_contract": {
+          "at": "crates/flock-hub/src/modules/manager.rs:1443:9",
+          "message": "7"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::doctor_checks_actual_wal_mode_index_without_creating_sidecars": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:126:9",
+          "message": "25"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::invalid_rpc_parameters_never_clear_an_existing_index": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:126:9",
+          "message": "25"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::sessiongraph_paging_lineage_and_memory_retrieval": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:126:9",
+          "message": "25"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::tools_list_describes_both_public_contracts": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:237:14",
+          "message": "20"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::vault_etags_cross_transports_and_preview_never_writes": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:126:9",
+          "message": "22"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::vault_limits_are_inclusive_and_rejections_are_atomic": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:126:9",
+          "message": "23"
+        },
+        "flock-hub/tests/mcp_security_gates_tests.rs::admin_can_read_evidence_and_role_is_checked_per_request": {
+          "at": "crates/flock-hub/tests/mcp_security_gates_tests.rs:176:9",
+          "message": "26"
+        },
+        "flock-hub/tests/mcp_security_gates_tests.rs::only_admin_can_change_notes_or_preview_consolidation": {
+          "at": "crates/flock-hub/tests/mcp_security_gates_tests.rs:176:9",
+          "message": "24"
+        },
+        "flock-hub/tests/mcp_security_gates_tests.rs::peer_cannot_index_or_read_raw_evidence": {
+          "at": "crates/flock-hub/tests/mcp_security_gates_tests.rs:176:9",
+          "message": "26"
+        },
+        "flock-hub/tests/mcp_security_gates_tests.rs::peer_keeps_graph_and_memory_retrieval": {
+          "at": "crates/flock-hub/tests/mcp_security_gates_tests.rs:176:9",
+          "message": "26"
+        },
+        "flock-hub/tests/security_regression_tests.rs::delete_encoded_parent_is_rejected_by_the_vault_handler": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:377:5",
+          "message": "19"
+        },
+        "flock-hub/tests/security_regression_tests.rs::http_vault_rejects_unsafe_components_after_url_decoding": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "13"
+        },
+        "flock-hub/tests/security_regression_tests.rs::json_body_over_two_mib_is_rejected_before_execution": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/security_regression_tests.rs::junction_cannot_redirect_vault_read_write_or_delete": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "14"
+        },
+        "flock-hub/tests/security_regression_tests.rs::local_transport_still_requires_safe_host_and_origin": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/security_regression_tests.rs::pagination_and_query_limits_use_bytes_and_pre_dedup_counts": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "13"
+        },
+        "flock-hub/tests/security_regression_tests.rs::peer_can_read_but_cannot_modify_index_read_raw_or_open_admin_ws": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/security_regression_tests.rs::previews_leave_files_indexes_and_sidecars_unchanged_even_at_integer_limits": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "15"
+        },
+        "flock-hub/tests/security_regression_tests.rs::status_defaults_to_local_and_context_stays_on_utf8_boundaries": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/security_regression_tests.rs::workspace_inference_checks_directory_components_and_git_marker": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:929:5",
+          "message": "10"
+        },
+        "flock-hub/tests/security_regression_tests.rs::zero_and_extreme_pages_preserve_counts_and_cursor_direction": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::delete_keep_branch_controls_git_branch_removal": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:633:5",
+          "message": "5"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::gc_preview_and_execution_keep_expired_unmerged_branch": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:924:9",
+          "message": "16"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::gc_protects_live_rooms_and_branch_drift_in_preview_and_execution": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:904:5",
+          "message": "6"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::gc_removes_expired_checkout_but_keeps_unmerged_history_and_clears_missing_records": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:854:13",
+          "message": "27"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:791:5",
+          "message": "6"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::peer_token_can_use_all_worktree_http_operations_through_build_router": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:468:5",
+          "message": "5"
+        }
+      },
+      "baseline_only": [
+        "flock-hub/tests/workspace_sync_tests.rs::needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff",
+        "flock-hub/tests/workspace_sync_tests.rs::workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on_new_code",
+        "flock-hub/tests/workspace_sync_tests.rs::workspace_projection_two_hub_e2e_apply_conflict_and_gc"
+      ]
+    },
+    "bundled": {
+      "baseline_count": 30,
+      "integration_count": 27,
+      "new": [],
+      "matching_failures": {
+        "flock-hub/src/lib.rs::federation_iroh::tests::explicit_download_url_updates_without_a_release_manifest": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:3108:56",
+          "message": "21"
+        },
+        "flock-hub/src/lib.rs::federation_iroh::tests::github_install_and_preferred_tag_update_verify_matching_assets": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:2580:54",
+          "message": "21"
+        },
+        "flock-hub/src/lib.rs::federation_iroh::tests::github_install_and_update_require_a_valid_manifest": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:2529:58",
+          "message": "21"
+        },
+        "flock-hub/src/lib.rs::federation_iroh::tests::latest_version_env_override_detects_update_up_to_date_and_downgrade": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:2847:9",
+          "message": "9"
+        },
+        "flock-hub/src/lib.rs::federation_iroh::tests::update_module_download_failure_keeps_old_binary_and_reports_error": {
+          "at": "crates/flock-hub/src/federation_iroh.rs:3144:46",
+          "message": "21"
+        },
+        "flock-hub/src/lib.rs::modules::manager::tests::modules_http_routes_auth_and_503_contract": {
+          "at": "crates/flock-hub/src/modules/manager.rs:1443:9",
+          "message": "7"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::tools_list_describes_both_public_contracts": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:237:14",
+          "message": "20"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::vault_etags_cross_transports_and_preview_never_writes": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:126:9",
+          "message": "22"
+        },
+        "flock-hub/tests/mcp_cli_e2e_tests.rs::vault_limits_are_inclusive_and_rejections_are_atomic": {
+          "at": "crates/flock-hub/tests/mcp_cli_e2e_tests.rs:126:9",
+          "message": "23"
+        },
+        "flock-hub/tests/mcp_security_gates_tests.rs::only_admin_can_change_notes_or_preview_consolidation": {
+          "at": "crates/flock-hub/tests/mcp_security_gates_tests.rs:176:9",
+          "message": "24"
+        },
+        "flock-hub/tests/security_regression_tests.rs::delete_encoded_parent_is_rejected_by_the_vault_handler": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:377:5",
+          "message": "19"
+        },
+        "flock-hub/tests/security_regression_tests.rs::http_vault_rejects_unsafe_components_after_url_decoding": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "13"
+        },
+        "flock-hub/tests/security_regression_tests.rs::json_body_over_two_mib_is_rejected_before_execution": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/security_regression_tests.rs::junction_cannot_redirect_vault_read_write_or_delete": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "14"
+        },
+        "flock-hub/tests/security_regression_tests.rs::local_transport_still_requires_safe_host_and_origin": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/security_regression_tests.rs::pagination_and_query_limits_use_bytes_and_pre_dedup_counts": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "13"
+        },
+        "flock-hub/tests/security_regression_tests.rs::peer_can_read_but_cannot_modify_index_read_raw_or_open_admin_ws": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/security_regression_tests.rs::previews_leave_files_indexes_and_sidecars_unchanged_even_at_integer_limits": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "15"
+        },
+        "flock-hub/tests/security_regression_tests.rs::status_defaults_to_local_and_context_stays_on_utf8_boundaries": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/security_regression_tests.rs::workspace_inference_checks_directory_components_and_git_marker": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:929:5",
+          "message": "10"
+        },
+        "flock-hub/tests/security_regression_tests.rs::zero_and_extreme_pages_preserve_counts_and_cursor_direction": {
+          "at": "crates/flock-hub/tests/security_regression_tests.rs:157:5",
+          "message": "12"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::delete_keep_branch_controls_git_branch_removal": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:633:5",
+          "message": "5"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::gc_preview_and_execution_keep_expired_unmerged_branch": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:924:9",
+          "message": "16"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::gc_protects_live_rooms_and_branch_drift_in_preview_and_execution": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:904:5",
+          "message": "6"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::gc_removes_expired_checkout_but_keeps_unmerged_history_and_clears_missing_records": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:854:13",
+          "message": "27"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::gc_skips_dirty_and_unmerged_and_respects_merged_only_and_ttl": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:791:5",
+          "message": "6"
+        },
+        "flock-hub/tests/worktree_api_tests.rs::peer_token_can_use_all_worktree_http_operations_through_build_router": {
+          "at": "crates/flock-hub/tests/worktree_api_tests.rs:468:5",
+          "message": "5"
+        }
+      },
+      "baseline_only": [
+        "flock-hub/tests/workspace_sync_tests.rs::needs_review_approve_applies_verifies_and_remote_verify_fail_pulls_diff",
+        "flock-hub/tests/workspace_sync_tests.rs::workspace_projection_mixed_conflict_halts_batch_and_goal_verify_runs_on_new_code",
+        "flock-hub/tests/workspace_sync_tests.rs::workspace_projection_two_hub_e2e_apply_conflict_and_gc"
+      ]
+    },
+    "adapters": {
+      "baseline_count": 12,
+      "integration_count": 12,
+      "new": [],
+      "matching_failures": {
+        "flock-adapter-claude/tests/malformed_boundary_tests.rs::incomplete_discovery_never_authorizes_pruning": {
+          "at": "crates/flock-adapter-claude/tests/malformed_boundary_tests.rs:88:5",
+          "message": "8"
+        },
+        "flock-adapter-codebuddy/tests/malformed_boundary_tests.rs::incomplete_discovery_never_authorizes_pruning": {
+          "at": "crates/flock-adapter-codebuddy/tests/malformed_boundary_tests.rs:78:5",
+          "message": "8"
+        },
+        "flock-adapter-codex/tests/malformed_boundary_tests.rs::incomplete_discovery_never_authorizes_pruning": {
+          "at": "crates/flock-adapter-codex/tests/malformed_boundary_tests.rs:121:5",
+          "message": "8"
+        },
+        "flock-adapter-dsh/tests/installer_and_assets.rs::installer_apply_preserves_prior_symlink_and_restores_on_rollback": {
+          "at": "crates/flock-adapter-dsh/tests/installer_and_assets.rs:136:5",
+          "message": "18"
+        },
+        "flock-adapter-dsh/tests/installer_and_assets.rs::installer_deletes_created_cordis_on_rollback_and_detects_symlink_drift": {
+          "at": "crates/flock-adapter-dsh/tests/installer_and_assets.rs:241:5",
+          "message": "17"
+        },
+        "flock-adapter-grok/src/lib.rs::sessiongraph::scan_health_tests::unreadable_workspace_preserves_previously_indexed_composer": {
+          "at": "crates/flock-adapter-grok/src/sessiongraph.rs:177:9",
+          "message": "1"
+        },
+        "flock-adapter-kimi/src/lib.rs::session_tests::canonical_paths_strip_verbatim_prefixes_even_with_non_unicode_kimi_home": {
+          "at": "crates/flock-adapter-kimi/src/session_tests.rs:263:5",
+          "message": "2"
+        },
+        "flock-adapter-kimi/src/lib.rs::session_tests::index_rejects_missing_root_traversal_siblings_and_root_itself": {
+          "at": "crates/flock-adapter-kimi/src/session_tests.rs:230:5",
+          "message": "3"
+        },
+        "flock-adapter-kimi/src/lib.rs::session_tests::index_skips_oversized_rows_and_recovers_lossy_utf8": {
+          "at": "crates/flock-adapter-kimi/src/session_tests.rs:293:5",
+          "message": "4"
+        },
+        "flock-adapter-kimi/tests/malformed_boundary_tests.rs::incomplete_discovery_never_authorizes_pruning": {
+          "at": "crates/flock-adapter-kimi/tests/malformed_boundary_tests.rs:109:5",
+          "message": "8"
+        },
+        "flock-adapter-pi/src/lib.rs::session_tests::scanner_discovers_locates_lists_and_extracts_work_record": {
+          "at": "crates/flock-adapter-pi/src/session_tests.rs:255:5",
+          "message": "11"
+        },
+        "flock-adapter-qoder/tests/malformed_boundary_tests.rs::incomplete_discovery_never_authorizes_pruning": {
+          "at": "crates/flock-adapter-qoder/tests/malformed_boundary_tests.rs:94:5",
+          "message": "8"
+        }
+      },
+      "baseline_only": []
+    }
+  },
+  "baseline_log_sha256": {
+    "adapters-filtered.log": "c6d875f6cd0499bf194ddf3134516504383678d1b047931530d5b389ef6c8e06",
+    "adapters-selected.log": "5d421cbb90f1fe6694e3bf05743f6f52e1920e33017d21177d5edadd03a445f4",
+    "adapters.log": "2921bc7da3d9a83c9b2be0f01ea3feccb74a63ed770319e20c3506e311ddb865",
+    "build.log": "ed2ae15355fc9d9d106bc633a7083c8af9c95c2f61e35191b95ec0a863aaf28d",
+    "bundled-sidecar.log": "4b50ef6e7a93ad0031d6fffb3b3a40fb482c61527de497ff39dbc1150a96f5ea",
+    "bundled.log": "c6adc877a97715de0287959b05245cfe9f56729b5fc5608b85576041af29676e",
+    "default-sidecar.log": "36c6f9e11610bac022de158223665ec54650c706555628cb6d71f523343db17e",
+    "default.log": "22f2366d461bf3c16b75cd5b766476973071ebdd287d471d705fb56399820019"
+  },
+  "demo_desktop": [
+    "T22A: 1 real Desktop component case passed",
+    "T22B: 1 real Desktop component case passed",
+    "T22C: 1 real Desktop component case passed"
+  ],
+  "upgrade": [
+    "master reopen 1: OK",
+    "master reopen 2: OK",
+    "pr71 reopen 1: OK",
+    "pr71 reopen 2: OK",
+    "pr72 reopen 1: OK",
+    "pr72 reopen 2: OK",
+    "master: 5 messages, 4 deliveries, integrity and foreign keys OK",
+    "pr71: 7 messages, 7 deliveries, integrity and foreign keys OK",
+    "pr72: 6 messages, 5 deliveries, integrity and foreign keys OK"
+  ],
+  "trace_sha256": "4d8a79098b2b41f5f733dba66f672de0e0af488f097aebd9ea08eb0f2c9a087a",
+  "case_manifest_sha256": "b5d6d7ef17ea2ff26c60ecb480fa1d814b7715459c3041f6116cb4f4d39dd070"
+}

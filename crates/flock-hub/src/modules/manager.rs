@@ -232,6 +232,13 @@ impl ModuleManager {
         self.sidecar_endpoint(ModuleId::Memory).await
     }
 
+    fn sidecar_client(&self, id: ModuleId) -> Result<&reqwest::Client> {
+        match id {
+            ModuleId::Memory => crate::memory_v2::loopback_client(),
+            _ => Ok(&self.http_client),
+        }
+    }
+
     pub async fn sidecar_endpoint(&self, id: ModuleId) -> Option<SidecarEndpoint> {
         let slot = match id {
             ModuleId::Worktree => &self.worktree_sidecar,
@@ -241,7 +248,7 @@ impl ModuleManager {
         let endpoint = slot.read().await.as_ref()?.endpoint.clone();
         // Never hold the process slot during network IO. A failed probe of the
         // old process must not evict a replacement that started in the meantime.
-        let health = endpoint.check_health(&self.http_client).await;
+        let health = endpoint.check_health(self.sidecar_client(id).ok()?).await;
         let mut guard = slot.write().await;
         let proc = guard.as_mut()?;
         if proc.endpoint != endpoint {
@@ -447,6 +454,7 @@ impl ModuleManager {
             return Ok(());
         }
 
+        let client = self.sidecar_client(id)?;
         let slot = match id {
             ModuleId::Worktree => &self.worktree_sidecar,
             ModuleId::Memory => &self.memory_sidecar,
@@ -457,7 +465,7 @@ impl ModuleManager {
             if let Some(proc) = guard.as_mut() {
                 if proc.is_alive()
                     && proc.binary_path == path
-                    && proc.endpoint.check_health(&self.http_client).await.is_ok()
+                    && proc.endpoint.check_health(client).await.is_ok()
                 {
                     return Ok(());
                 }
@@ -469,7 +477,7 @@ impl ModuleManager {
         }
 
         let sg_db = (id == ModuleId::Memory).then_some(self.sessiongraph_db.as_path());
-        match spawn_sidecar(id, path, &self.flock_home, sg_db, &self.http_client).await {
+        match spawn_sidecar(id, path, &self.flock_home, sg_db, client).await {
             Ok(proc) => {
                 if let Some(expected) = expected
                     && proc.endpoint.version.as_deref() != Some(expected)

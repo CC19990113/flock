@@ -9,7 +9,7 @@ use flock_core::{
 use flock_hub::inbox::ack_consumed_room_deliveries;
 use flock_hub::queue::{run_queue_tick, validate_and_enqueue};
 use flock_hub::{HubState, build_router};
-use flock_store::FlockStore;
+use flock_store::{AWAITING_DISPATCH_START, DISPATCH_RESULT_UNKNOWN, FlockStore};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
@@ -155,6 +155,10 @@ impl Hub {
                 .unwrap();
         }
         state.store.ensure_room(Some(ROOM), None).unwrap();
+        state
+            .store
+            .set_room_members(ROOM, &["alpha".into(), "beta".into(), "reader".into()])
+            .unwrap();
         Self {
             state,
             runtime,
@@ -328,19 +332,27 @@ async fn busy_session_debounces_in_order_while_another_session_progresses() {
     h.tick().await;
     let extended = h.row(&c).debounce_until.unwrap();
     assert!(extended > initial);
+    assert_eq!(h.row(&a).debounce_until, Some(initial));
     assert_eq!(h.calls().len(), 1);
     reach(extended).await;
     h.tick().await;
     h.until(&c, DeliveryStatus::Delivered).await;
     let calls = h.calls();
-    assert_eq!(calls.len(), 2);
-    let messages = &calls[1].messages;
-    assert_eq!(calls[1].session_key, "main");
-    assert_eq!(messages.len(), 3);
-    for (d, m) in [&a, &b, &c].into_iter().zip(messages) {
+    assert_eq!(calls.len(), 4);
+    let header = format!("[Flock room={ROOM} channel_id=main label=\"Main\"]\n");
+    for (d, call) in [&a, &b, &c].into_iter().zip(&calls[1..]) {
+        assert_eq!(call.session_key, "main");
+        assert_eq!(call.messages.len(), 1);
+        let m = &call.messages[0];
         assert_eq!(m.id, d.message_id);
         assert_eq!(m.created_at, d.created_at);
-        assert_eq!(m, &h.message(&m.id));
+        let mut dispatch_copy = m.clone();
+        dispatch_copy.content = dispatch_copy
+            .content
+            .strip_prefix(&header)
+            .expect("each independent dispatch must have the exact main channel header")
+            .to_owned();
+        assert_eq!(&dispatch_copy, &h.message(&m.id));
         let done = h.row(d);
         assert_eq!(done.status, DeliveryStatus::Delivered);
         assert_eq!(done.attempts, 1);
@@ -348,9 +360,9 @@ async fn busy_session_debounces_in_order_while_another_session_progresses() {
         assert!(done.wait_reason.is_none());
     }
     assert!(
-        messages
+        calls[1..]
             .windows(2)
-            .all(|w| w[0].created_at <= w[1].created_at)
+            .all(|w| w[0].messages[0].created_at <= w[1].messages[0].created_at)
     );
 }
 
@@ -374,8 +386,10 @@ async fn pause_and_resume_keep_order_and_dispatch_once() {
     h.tick().await;
     h.until(&b, DeliveryStatus::Delivered).await;
     h.tick().await;
-    assert_eq!(h.calls().len(), 1);
-    assert_eq!(ids(&h.calls()[0].messages), [a.message_id, b.message_id]);
+    let calls = h.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(ids(&calls[0].messages), [a.message_id]);
+    assert_eq!(ids(&calls[1].messages), [b.message_id]);
 }
 
 #[tokio::test]
@@ -536,10 +550,23 @@ async fn boot_recovery_handles_interrupted_dispatch_once_and_preserves_delivered
     h.tick().await;
     let done = h.until(&done, DeliveryStatus::Delivered).await;
     let d = h.enqueue("main", "interrupted").await;
+    let reserved = DeliveryRecord {
+        status: DeliveryStatus::Dispatched,
+        wait_reason: Some(AWAITING_DISPATCH_START.into()),
+        ..d.clone()
+    };
+    h.state
+        .store
+        .update_delivery_if_current(&d, &reserved, true)
+        .unwrap()
+        .unwrap();
+    // Legacy Dispatched without a reservation marker can already have
+    // executed. Boot may only requeue the provably unstarted item above.
+    let legacy = h.enqueue("main", "outcome unknown").await;
     h.state
         .store
         .update_delivery(
-            &d.id,
+            &legacy.id,
             DeliveryStatus::Dispatched,
             None,
             Some(1),
@@ -553,13 +580,23 @@ async fn boot_recovery_handles_interrupted_dispatch_once_and_preserves_delivered
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].id, d.id);
     assert_eq!(recovered[0].status, DeliveryStatus::Queued);
+    assert_eq!(recovered[0].attempts, 0);
+    let uncertain = h.row(&legacy);
+    assert_eq!(uncertain.status, DeliveryStatus::Dispatched);
+    assert_eq!(uncertain.attempts, 1);
+    assert_eq!(
+        uncertain.wait_reason.as_deref(),
+        Some(DISPATCH_RESULT_UNKNOWN)
+    );
     h.state.store.recover_deliveries_on_boot().unwrap();
     assert_eq!(h.row(&d).attempts, recovered[0].attempts);
     assert_eq!(h.state.store.list_pending_deliveries().unwrap().len(), 1);
     h.tick().await;
-    h.until(&d, DeliveryStatus::Delivered).await;
+    assert_eq!(h.until(&d, DeliveryStatus::Delivered).await.attempts, 1);
     assert_eq!(h.calls().len(), 2);
+    assert_eq!(ids(&h.calls()[1].messages), [d.message_id]);
     assert_eq!(h.row(&done), done);
+    assert_eq!(h.row(&legacy), uncertain);
 }
 
 #[tokio::test]
@@ -797,7 +834,7 @@ async fn room_consumption_drains_pull_copy_without_replaying_it() {
     let sent = h
         .send(request("human", vec![existing("reader", "read")], "pull"))
         .await;
-    assert_eq!(sent.deliveries[0].status, DeliveryStatus::Delivered);
+    assert_eq!(sent.deliveries[0].status, DeliveryStatus::Queued);
     let messages = h.wait("reader", "read", "anchor").await.unwrap();
     assert_eq!(ids(&messages), [sent.message_id]);
     let pull = h.state.hub_inbox().wait_peer_inbox("reader", 1).await;
@@ -1029,21 +1066,29 @@ async fn partial_mcp_ack_survives_late_success_and_retries_only_unread_messages_
         let mut peer = h.state.store.get_peer("beta").unwrap().unwrap();
         peer.permissions.retry_backoff_ms = 0;
         h.state.store.upsert_peer(&peer).unwrap();
+        // The two unread requests each fail independently on their first
+        // attempt. The third is consumed by MCP before its runtime starts.
         h.runtime
             .failures
-            .store(usize::from(fail), Ordering::SeqCst);
+            .store(2 * usize::from(fail), Ordering::SeqCst);
         h.runtime.block_dispatch.store(true, Ordering::SeqCst);
         let a = h.enqueue("main", "first").await;
         let b = h.enqueue("main", "second").await;
         let c = h.enqueue("main", "third").await;
         h.tick().await;
         timeout(LIMIT, h.runtime.entered.notified()).await.unwrap();
-        assert_eq!(
-            ids(&h.calls()[0].messages),
-            [&a.message_id, &b.message_id, &c.message_id]
-        );
+        assert_eq!(h.calls().len(), 1);
+        assert_eq!(ids(&h.calls()[0].messages), [&a.message_id]);
         for d in [&a, &b, &c] {
             assert_eq!(h.row(d).status, DeliveryStatus::Dispatched);
+        }
+        assert_eq!(h.row(&a).attempts, 1);
+        for d in [&b, &c] {
+            assert_eq!(h.row(d).attempts, 0);
+            assert_eq!(
+                h.row(d).wait_reason.as_deref(),
+                Some(AWAITING_DISPATCH_START)
+            );
         }
 
         let result = mcp_wait(
@@ -1057,7 +1102,8 @@ async fn partial_mcp_ack_survives_late_success_and_retries_only_unread_messages_
         assert_eq!(result["messages"][0]["message_id"], c.message_id);
         let acked = h.row(&c);
         assert_eq!(acked.status, DeliveryStatus::Delivered);
-        assert_eq!(acked.attempts, 1);
+        assert_eq!(acked.attempts, 0);
+        assert!(acked.delivered_at.is_some());
         for d in [&a, &b] {
             assert_eq!(h.row(d).status, DeliveryStatus::Dispatched);
         }
@@ -1083,9 +1129,10 @@ async fn partial_mcp_ack_survives_late_success_and_retries_only_unread_messages_
             }
         }
         let calls = h.calls();
-        assert_eq!(calls.len(), if fail { 2 } else { 1 });
-        if fail {
-            assert_eq!(ids(&calls[1].messages), [&a.message_id, &b.message_id]);
+        assert_eq!(calls.len(), if fail { 4 } else { 2 });
+        for pair in calls.chunks_exact(2) {
+            assert_eq!(ids(&pair[0].messages), [&a.message_id]);
+            assert_eq!(ids(&pair[1].messages), [&b.message_id]);
         }
         assert!(h.state.store.list_pending_deliveries().unwrap().is_empty());
     }
@@ -1228,19 +1275,13 @@ async fn busy_room_cannot_extend_another_rooms_debounce_on_the_same_session() {
     h.until(noisy.last().unwrap(), DeliveryStatus::Delivered)
         .await;
     let calls = h.calls();
-    assert_eq!(calls.len(), 2);
-    for (call, room, expected) in [(&calls[0], "quiet", &quiet), (&calls[1], ROOM, &noisy)] {
-        assert_eq!(call.room_id, room);
+    assert_eq!(calls.len(), quiet.len() + noisy.len());
+    for (call, expected) in calls.iter().zip(quiet.iter().chain(&noisy)) {
+        assert_eq!(call.room_id, expected.room_id);
         assert_eq!(call.session_key, "main");
-        assert!(call.messages.iter().all(|m| m.room_id == room));
-        assert_eq!(
-            ids(&call.messages),
-            expected
-                .iter()
-                .map(|d| d.message_id.as_str())
-                .collect::<Vec<_>>()
-        );
-        assert!(expected.iter().all(|d| h.row(d).attempts == 1));
+        assert_eq!(ids(&call.messages), [expected.message_id.as_str()]);
+        assert_eq!(call.messages[0].room_id, expected.room_id);
+        assert_eq!(h.row(expected).attempts, 1);
     }
 }
 

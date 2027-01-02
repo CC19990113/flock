@@ -1,10 +1,11 @@
 import { act, StrictMode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "../../../src/api";
+import * as backend from "../../../src/api";
 import { useDesktopController, type Controller } from "../../../src/app/controller";
 import type { useHubEvents } from "../../../src/app/useHubEvents";
 import { getScopeId, publishWs, resetScope } from "../../../src/runtime/scope";
-import type { ChatMessage, Room, StatusResponse, WsUiEvent } from "../../../src/types";
+import type { ChatMessage, DeliveryRecord, Room, StatusResponse, WsUiEvent } from "../../../src/types";
 import { createHost } from "../06/S2/mount";
 import { federation, message, peer, room, status } from "../shared/data";
 
@@ -50,6 +51,129 @@ beforeEach(() => {
   vi.spyOn(api, "getFederationStatus").mockResolvedValue(federation);
 });
 afterEach(() => resetScope());
+
+it("T15 keeps independent history anchors and aborts both directions on a channel switch", async () => {
+  const page = (rows: ChatMessage[], has_more = false) => Object.assign([...rows], { has_more });
+  const main = Array.from({ length: 501 }, (_, i) => ({ ...message, id: "main-" + i }));
+  const topic = { ...message, id: "topic-1", channel_id: "topic" };
+  const before = Promise.withResolvers<ChatMessage[]>();
+  const after = Promise.withResolvers<ChatMessage[]>();
+  const read = vi.spyOn(api, "listRoomMessages").mockResolvedValueOnce(page(main.slice(-100), true))
+    .mockReturnValueOnce(before.promise).mockReturnValueOnce(after.promise)
+    .mockResolvedValueOnce(page([topic])).mockResolvedValueOnce(page([]))
+    .mockResolvedValueOnce(page(main.slice(0, -100))).mockResolvedValueOnce(page([]));
+  await mount();
+  await act(async () => push(snapshot));
+  await act(async () => { void model.roomHistory?.loadOlder(); });
+  await act(async () => model.refreshAll());
+  expect(read.mock.calls[1][2]).toMatchObject({ channel_id: "main", before_message_id: "main-401" });
+  expect(read.mock.calls[2][2]).toMatchObject({ channel_id: "main", after_message_id: "main-500" });
+  await act(async () => model.selectRoomChannel(room.id, "draft:pending"));
+  for (const index of [1, 2]) expect(read.mock.calls[index][2]?.signal?.aborted).toBe(true);
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(model.roomHistory).toBeUndefined();
+  await act(async () => {
+    model.selectRoomChannel(room.id, "topic");
+    before.resolve(page([{ ...message, id: "stale-before" }]));
+    after.resolve(page([{ ...message, id: "stale-after" }]));
+  });
+  expect(read.mock.calls[3][2]).toMatchObject({ channel_id: "topic", after_message_id: undefined });
+  expect(model.roomHistory).toMatchObject({ first: topic.id, last: topic.id, hasOlder: false });
+  await act(async () => model.selectRoomChannel(room.id, "main"));
+  expect(read.mock.calls[4][2]).toMatchObject({ channel_id: "main", after_message_id: "main-500" });
+  await act(async () => { await model.roomHistory?.loadOlder(); });
+  expect(read.mock.calls[5][2]).toMatchObject({ channel_id: "main", before_message_id: "main-401" });
+  expect(model.messages.filter(row => !row.channel_id)).toEqual(main);
+  await act(async () => model.selectRoomChannel(room.id, "topic"));
+  expect(read.mock.calls[6][2]).toMatchObject({ channel_id: "topic", after_message_id: topic.id });
+  expect(model.messages.filter(row => row.channel_id === "topic")).toEqual([topic]);
+});
+
+it("T13 preserves the real request, embedded receipts and stop across a delayed history read", async () => {
+  vi.spyOn(backend, "hasAdminToken").mockReturnValue(true);
+  const delivery: DeliveryRecord = {
+    id: "receipt", message_id: message.id, room_id: room.id, from_peer: "human",
+    target_peer: peer.id, target_session: "C2", session_strategy: { kind: "auto" },
+    attempts: 1, created_at: 1, updated_at: 1, status: "queued",
+  };
+  const cancelled = { ...delivery, status: "cancelled" as const, updated_at: 2 };
+  const request = { ...message, request_id: "req", request_stopped: false, from_peer: "human", deliveries: [delivery] };
+  const independent = { ...request, id: "independent", request_id: "other", reply_to: request.id, deliveries: [] };
+  const delayed = Promise.withResolvers<ChatMessage[]>();
+  vi.spyOn(api, "listRoomMessages").mockReturnValueOnce(delayed.promise).mockResolvedValue([]);
+  vi.spyOn(api, "stopRequest").mockResolvedValue({ request_id: "req", stopped: true, deliveries: [cancelled] });
+  await mount();
+  await act(async () => push(snapshot));
+  await act(async () => {
+    push({ type: "message_created", payload: request });
+    push({ type: "message_created", payload: independent });
+  });
+  expect(model.roomDeliveries).toEqual([delivery]);
+  expect(model.deliveries).toEqual([]);
+  model.interactionFor(room.id).enable(true);
+  await act(async () => { await model.handleStopRequest(room.id, "req"); });
+  await act(async () => delayed.resolve([request]));
+  expect(model.messages.find(row => row.id === message.id)).toMatchObject({ request_id: "req", request_stopped: true });
+  expect(model.messages.find(row => row.id === independent.id)?.request_stopped).toBe(false);
+  expect(model.roomDeliveries).toEqual([cancelled]);
+  expect(model.interactionFor(room.id).getSnapshot().paused).toBeUndefined();
+});
+
+it("T14 routes one confirmed draft and leaves newer input and channel selection untouched after a late ACK", async () => {
+  vi.spyOn(backend, "hasAdminToken").mockReturnValue(true);
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  const sent = Promise.withResolvers<Awaited<ReturnType<typeof api.sendHumanMessage>>>();
+  const write = vi.spyOn(api, "sendHumanMessage").mockReturnValueOnce(sent.promise);
+  await mount();
+  await act(async () => push(snapshot));
+  const interaction = model.interactionFor(room.id);
+  interaction.enable(true);
+  const main = interaction.forChannel("main");
+  main.edit({ content: "keep main", reply_to: "main-message" });
+  const topic = interaction.forChannel("draft", ["a", "b"], true);
+  topic.edit({ content: "review", attachments: [{ name: "notes" }],
+    routes: [{ peer_id: "a", session_strategy: { kind: "existing", session_id: "C2" }, model: "custom" }] });
+  const draft = topic.getSnapshot().draft;
+  const payload = { ...draft, channel_peers: ["a", "b"], preview_fingerprint: "plan" };
+  const submit = () => model.handleSendHumanMessage(room.id, payload, "[]", new AbortController().signal);
+  let sending!: Promise<void>;
+  await act(async () => {
+    model.selectRoomChannel(room.id, "draft:pending");
+    sending = topic.send(draft, submit);
+    await topic.send(draft, submit);
+  });
+  expect(write).toHaveBeenCalledExactlyOnceWith(room.id, payload);
+  topic.edit({ content: "new edit", reply_to: "topic-message" });
+  await act(async () => model.selectRoomChannel(room.id, "main"));
+  await act(async () => {
+    sent.resolve({ room_id: room.id, channel_id: "assigned", message_id: "sent", deliveries: [] });
+    await sending;
+  });
+  const promoted = interaction.forChannel("assigned", ["b", "a"]);
+  expect(promoted.getSnapshot().draft).toMatchObject({
+    content: "new edit", reply_to: "topic-message", attachments: draft.attachments, routes: draft.routes,
+  });
+  expect(main.getSnapshot().draft).toMatchObject({ content: "keep main", reply_to: "main-message" });
+  expect(model.roomHistory?.channelId).toBe("main");
+});
+
+it("keeps node identities across WS-first bootstrap, peer updates and status refreshes", async () => {
+  const remote = { ...peer, remote_node_id: "node-B", endpoint: {
+    kind: "remote" as const, url: "", remote_hub_id: "hub-7", remote_peer_id: "alice",
+  } };
+  vi.spyOn(api, "listRoomMessages").mockResolvedValue([]);
+  vi.mocked(api.status).mockResolvedValue({ ...status, local_node_id: "node-A", peers: [remote] });
+  await mount();
+  await act(async () => push({ ...snapshot, payload: { ...snapshot.payload, peers: [remote] } }));
+  expect(model.localNodeId).toBe("node-A");
+  expect(model.peers[0].remote_node_id).toBe("node-B");
+  await act(async () => push({ type: "peer_updated", payload: { ...remote, remote_node_id: "node-C" } }));
+  expect(model.peers[0].remote_node_id).toBe("node-C");
+  vi.mocked(api.status).mockResolvedValue({ ...status, local_node_id: "node-D", peers: [remote] });
+  await act(async () => model.refreshAll());
+  expect(model.localNodeId).toBe("node-D");
+  expect(model.peers[0].remote_node_id).toBe("node-B");
+});
 
 it("merges LAN pushes into an in-flight federation bootstrap without losing the rest of the status", async () => {
   const pending = Promise.withResolvers<typeof federation>();

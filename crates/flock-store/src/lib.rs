@@ -7,6 +7,16 @@ pub mod github;
 mod goals;
 mod projection;
 mod room_approvals;
+mod room_channels;
+mod room_handoffs;
+pub mod room_context;
+pub mod room_requests;
+pub mod room_outcomes;
+mod room_delivery;
+mod room_returns;
+mod room_outbox;
+mod room_summary;
+mod room_rounds;
 mod schedules;
 mod webhooks;
 mod worktrees;
@@ -14,7 +24,12 @@ mod worktrees;
 pub use command_log::*;
 pub use diagnostics::*;
 pub use diagnostic_sink::*;
+pub use flock_core::RoomSummary;
+pub use room_summary::{RoomSummaryDraft, SummaryGuards};
+pub use federation::{FederatedRoomUpdate, StagedHistory};
 pub use projection::ProjectionLockLease;
+pub use room_channels::RoomChannelRole;
+pub use room_rounds::{ClaimRoundResult, RoomRoundWriteError};
 pub use webhooks::WEBHOOKS_SCHEMA_VERSION;
 
 use flock_core::{
@@ -29,10 +44,54 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json";
+const ROOM_COLUMNS: &str = "id, title, archived, created_at, updated_at, goal_id, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json, summary_json, authority_hub_id, authority_epoch, summary_rev";
 const MESSAGE_COLUMNS: &str = "id, room_id, from_peer, from_session, content, reply_to, hop_count, attachments_json, created_at, token_usage_json";
 const SESSION_COLUMNS: &str = "peer_id, session_id, title, workspace_path, run_state, updated_at, summary, stalled, busy_since";
 const DELIVERY_COLUMNS: &str = "id, message_id, room_id, from_peer, target_peer, target_session, session_strategy_json, status, attempts, last_error, debounce_until, created_at, updated_at, delivered_at, next_retry_at, lease_until, wait_reason, remote_delivery_id, remote_status, remote_wait_reason, model";
+// Local delivery phases. Keep the wire status and existing databases compatible.
+/// Local-only child deliveries remain distinguishable after a restart or peer edit.
+pub const LOCAL_HANDOFF_PREFIX: &str = "del-handoff-";
+pub const LOCAL_PULL_PENDING: &str = "local_pull_pending";
+pub const LOCAL_PULL_TAKEN: &str = "local_pull_taken";
+pub const DISPATCH_RESULT_UNKNOWN: &str = "dispatch_result_unknown";
+pub const AWAITING_DISPATCH_START: &str = "awaiting_dispatch_start";
+pub const ROOM_PAUSED_REASON: &str = "room_paused: room dispatch is paused";
+pub const GLOBAL_PAUSED_REASON: &str = "global_paused: Flock global kill switch is active";
+
+fn message_op_key(sender: &str, op_id: &str) -> String {
+    format!("message_op:{sender}:{op_id}")
+}
+
+fn stop_request_key(message_id: &str) -> String {
+    format!("stop_request:{message_id}")
+}
+
+fn room_ai_handoff_key(room_id: &str) -> String {
+    format!("room_ai_handoff:{room_id}")
+}
+
+fn room_pause_key(room_id: &str) -> String {
+    format!("room_pause:{room_id}")
+}
+
+/// Data read under the same transaction as a final assistant reply.
+pub struct HandoffSnapshot<'a> {
+    pub previous: &'a [String],
+    pub depth: u32,
+    pub root_at: Option<i64>,
+    pub stopped: bool,
+    pub paused: bool,
+    pub in_flight: std::collections::HashMap<String, u32>,
+}
+
+/// A direct answer can have no local delivery when its requester lives on
+/// another Hub. An already dispatched mention has no delivery either, but
+/// its transcript must never be promoted to a direct answer.
+pub enum NativeReplyRoute<'a> {
+    Direct(Option<&'a DeliveryRecord>),
+    Handoff,
+}
+
 const DEPRECATED_PEER_IDS: [&str; 15] = [
     "workbuddy",
     "workbuddy_ai",
@@ -200,7 +259,12 @@ impl FlockStore {
                 members_json TEXT NOT NULL DEFAULT '[]',
                 default_cwd TEXT,
                 worktree_id TEXT,
-                peer_models_json TEXT NOT NULL DEFAULT '{}'
+                peer_models_json TEXT NOT NULL DEFAULT '{}',
+                summary_json TEXT,
+                summary_rev INTEGER NOT NULL DEFAULT 0,
+                summary_clear_idempotency_key TEXT,
+                authority_hub_id TEXT,
+                authority_epoch INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -214,6 +278,7 @@ impl FlockStore {
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL,
                 token_usage_json TEXT,
+                channel_id TEXT NOT NULL DEFAULT 'main',
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
 
@@ -507,6 +572,16 @@ impl FlockStore {
             "peer_models_json",
             "TEXT NOT NULL DEFAULT '{}'",
         )?;
+        Self::ensure_column_exists(&conn, "rooms", "summary_json", "TEXT")?;
+        Self::ensure_column_exists(&conn, "rooms", "summary_rev", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column_exists(&conn, "rooms", "summary_clear_idempotency_key", "TEXT")?;
+        Self::ensure_column_exists(&conn, "rooms", "authority_hub_id", "TEXT")?;
+        Self::ensure_column_exists(
+            &conn,
+            "rooms",
+            "authority_epoch",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Self::ensure_column_exists(&conn, "messages", "token_usage_json", "TEXT")?;
         Self::ensure_column_exists(&conn, "deliveries", "next_retry_at", "INTEGER")?;
         Self::ensure_column_exists(&conn, "deliveries", "lease_until", "INTEGER")?;
@@ -548,6 +623,14 @@ impl FlockStore {
         github::init(&conn)?;
         webhooks::init_webhooks_schema(&conn)?;
         room_approvals::init_room_approvals_schema(&conn)?;
+        room_channels::init_room_channels_schema(&conn)?;
+        room_context::init_room_context_schema(&conn)?;
+        room_requests::init_room_requests_schema(&conn)?;
+        room_handoffs::init_schema(&conn)?;
+        room_delivery::init_room_delivery_schema(&conn)?;
+        room_outcomes::init_schema(&conn)?;
+        room_outbox::init_schema(&conn)?;
+        room_rounds::init_room_rounds_schema(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_goals_parent ON goals (parent_goal_id);
              CREATE INDEX IF NOT EXISTS idx_goals_root ON goals (root_goal_id);",
@@ -908,16 +991,71 @@ impl FlockStore {
         Ok(matches!(val.as_deref(), Some("1") | Some("true")))
     }
 
-    pub fn set_paused(&self, paused: bool) -> Result<()> {
+    pub fn is_room_ai_handoff_enabled(&self, room_id: &str) -> Result<bool> {
         let conn = self.lock_conn()?;
-        let v = if paused { "1" } else { "0" };
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('global_paused', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![v],
+        Self::room_ai_handoff_enabled_on(&conn, room_id)
+    }
+
+    fn room_ai_handoff_enabled_on(conn: &Connection, room_id: &str) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 AND value = '1')",
+            params![room_ai_handoff_key(room_id)],
+            |row| row.get(0),
         )
-        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    pub fn set_room_ai_handoff_enabled(&self, room_id: &str, enabled: bool) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let key = room_ai_handoff_key(room_id);
+        if enabled {
+            let changed = conn.execute(
+                "INSERT INTO meta (key, value) SELECT ?1, '1' FROM rooms WHERE id = ?2
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, room_id],
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+            if changed == 0 {
+                return Err(FlockError::NotFound(format!("unknown room '{room_id}'")));
+            }
+        } else {
+            conn.execute("DELETE FROM meta WHERE key = ?1", params![key])
+                .map_err(|e| FlockError::Storage(e.to_string()))?;
+        }
         Ok(())
+    }
+
+    pub fn is_room_paused(&self, room_id: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let key = room_pause_key(room_id);
+        Ok(conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+            .is_some())
+    }
+
+    pub fn request_is_stopped(&self, message_id: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let key = stop_request_key(message_id);
+        Ok(conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+            .is_some())
+    }
+
+    /// Compatibility entry point for old clients addressing an exact message.
+    pub fn stop_request(&self, message_id: &str) -> Result<Option<Vec<DeliveryRecord>>> {
+        Ok(self.stop_request_on_lineage(message_id, true)?.map(|(_, changed)| changed))
     }
 
     pub fn get_idle_sleep_minutes(&self) -> Result<u32> {
@@ -1042,6 +1180,10 @@ impl FlockStore {
 
     pub fn get_peer(&self, peer_id: &str) -> Result<Option<PeerProfile>> {
         let conn = self.lock_conn()?;
+        Self::get_peer_on(&conn, peer_id)
+    }
+
+    fn get_peer_on(conn: &Connection, peer_id: &str) -> Result<Option<PeerProfile>> {
         conn.query_row(
             "SELECT id, display_name, harness_kind, capabilities_json, description, endpoint_json, permissions_json, aliases_json
              FROM peers WHERE id = ?1",
@@ -1171,6 +1313,10 @@ impl FlockStore {
 
     pub fn get_session(&self, peer_id: &str, session_id: &str) -> Result<Option<SessionRef>> {
         let conn = self.lock_conn()?;
+        Self::get_session_on(&conn, peer_id, session_id)
+    }
+
+    fn get_session_on(conn: &Connection, peer_id: &str, session_id: &str) -> Result<Option<SessionRef>> {
         let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE peer_id = ?1 AND session_id = ?2");
         conn.query_row(
             &sql,
@@ -1302,33 +1448,20 @@ impl FlockStore {
 
     // --- Rooms & Messages ---
 
-    pub fn ensure_room(&self, room_id: Option<&str>, title: Option<&str>) -> Result<Room> {
+    /// Allocate a room identity for routing without making the room visible.
+    pub fn draft_room(room_id: Option<&str>, title: Option<&str>) -> Room {
         let id = room_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("room-{}", Uuid::new_v4()));
         let now = now_unix_ms();
-        let conn = self.lock_conn()?;
-        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
-        if let Some(existing) = conn
-            .query_row(&select_sql, params![id], row_to_room)
-            .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))?
-        {
-            return Ok(existing);
-        }
         let room_title = title
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("Room {}", id.chars().take(12).collect::<String>()));
-        conn.execute(
-            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json) VALUES (?1, ?2, 0, ?3, ?4, '[]', '[]', NULL, NULL, '{}')",
-            params![id, room_title, now, now],
-        )
-        .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(Room {
+        Room {
             id,
             title: room_title,
             archived: false,
@@ -1341,7 +1474,42 @@ impl FlockStore {
             worktree_id: None,
             peer_sessions: std::collections::HashMap::new(),
             peer_models: std::collections::HashMap::new(),
-        })
+            summary: None,
+            authority_hub_id: None,
+            authority_epoch: 0,
+            summary_rev: 0,
+        }
+    }
+
+    fn insert_draft_room_on(conn: &Connection, room: &Room, members: &[String]) -> Result<()> {
+        conn.execute(
+            "INSERT INTO rooms (id, title, archived, created_at, updated_at, cloud_opt_in_peers_json, members_json, default_cwd, worktree_id, peer_models_json)
+             VALUES (?1, ?2, 0, ?3, ?3, ?4, ?5, NULL, NULL, '{}')",
+            params![
+                room.id,
+                room.title,
+                room.created_at,
+                serde_json::to_string(&room.cloud_opt_in_peers)?,
+                serde_json::to_string(&normalize_room_members(members))?,
+            ],
+        )
+        .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn ensure_room(&self, room_id: Option<&str>, title: Option<&str>) -> Result<Room> {
+        let room = Self::draft_room(room_id, title);
+        let conn = self.lock_conn()?;
+        let select_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
+        if let Some(existing) = conn
+            .query_row(&select_sql, params![room.id], row_to_room)
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        {
+            return Ok(existing);
+        }
+        Self::insert_draft_room_on(&conn, &room, &[])?;
+        Ok(room)
     }
 
     pub fn create_room(
@@ -1399,17 +1567,25 @@ impl FlockStore {
             worktree_id,
             peer_sessions: std::collections::HashMap::new(),
             peer_models: std::collections::HashMap::new(),
+            summary: None,
+            authority_hub_id: None,
+            authority_epoch: 0,
+            summary_rev: 0,
         })
     }
 
     pub fn get_room(&self, room_id: &str) -> Result<Option<Room>> {
         let conn = self.lock_conn()?;
+        Self::get_room_on(&conn, room_id)
+    }
+
+    fn get_room_on(conn: &Connection, room_id: &str) -> Result<Option<Room>> {
         let sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
         let room = conn
             .query_row(&sql, params![room_id], row_to_room)
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
-        room.map(|room| hydrate_room(&conn, room)).transpose()
+        room.map(|room| hydrate_room(conn, room)).transpose()
     }
 
     pub fn list_rooms(&self) -> Result<Vec<Room>> {
@@ -1490,6 +1666,22 @@ impl FlockStore {
         default_cwd: Option<&str>,
         worktree_id: Option<&str>,
     ) -> Result<Option<Room>> {
+        self.update_room_workspace(id, default_cwd, worktree_id, false)
+    }
+
+    /// A lookup may finish after a user linked a checkout or another message
+    /// selected one. Never replace either binding with a stale inference.
+    pub fn set_room_workspace_if_unset(&self, id: &str, cwd: &str) -> Result<Option<Room>> {
+        self.update_room_workspace(id, Some(cwd), None, true)
+    }
+
+    fn update_room_workspace(
+        &self,
+        id: &str,
+        default_cwd: Option<&str>,
+        worktree_id: Option<&str>,
+        only_if_unset: bool,
+    ) -> Result<Option<Room>> {
         let default_cwd = normalize_optional_room_text(default_cwd);
         let worktree_id = normalize_optional_room_text(worktree_id);
         let mut conn = self.lock_conn()?;
@@ -1504,7 +1696,9 @@ impl FlockStore {
         else {
             return Ok(None);
         };
-        if cur.default_cwd != default_cwd || cur.worktree_id != worktree_id {
+        if (!only_if_unset || (cur.default_cwd.is_none() && cur.worktree_id.is_none()))
+            && (cur.default_cwd != default_cwd || cur.worktree_id != worktree_id)
+        {
             cur.default_cwd = default_cwd;
             cur.worktree_id = worktree_id;
             cur.updated_at = now_unix_ms();
@@ -1644,6 +1838,8 @@ impl FlockStore {
             params![id],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM meta WHERE key = ?1", params![room_ai_handoff_key(id)])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM deliveries WHERE room_id = ?1", params![id])
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM messages WHERE room_id = ?1", params![id])
@@ -1656,17 +1852,307 @@ impl FlockStore {
     }
 
     pub fn insert_message(&self, msg: &ChatMessage) -> Result<()> {
+        self.insert_message_and_deliveries(msg, &[])
+    }
+
+    /// Commit a locally published message and all its delivery records together.
+    pub fn insert_message_and_deliveries(
+        &self,
+        msg: &ChatMessage,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Self::insert_message_on(&tx, msg)?;
+        for delivery in deliveries {
+            Self::insert_delivery_on(&tx, delivery, None)?;
+        }
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(())
     }
 
+    /// The caller holds the hub publication and delivery locks. Re-read the
+    /// tool targets, lineage and limits in the same write transaction as the
+    /// reply so a concurrent stop cannot slip between the check and insertion.
+    /// The decision callback must be synchronous and must not call the store.
+    pub fn publish_handoff_reply(
+        &self,
+        reply: &ChatMessage,
+        started_at: i64,
+        decide: impl FnOnce(&HandoffSnapshot) -> (Vec<DeliveryRecord>, Option<ChatMessage>),
+    ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
+        self.publish_handoff_reply_on_node(reply, started_at, "", decide)
+    }
+
+    pub fn publish_handoff_reply_on_node(
+        &self,
+        reply: &ChatMessage,
+        started_at: i64,
+        local_node_id: &str,
+        decide: impl FnOnce(&HandoffSnapshot) -> (Vec<DeliveryRecord>, Option<ChatMessage>),
+    ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
+        self.publish_handoff_reply_with_return(reply, started_at, local_node_id, None, decide)
+    }
+
+    pub fn publish_handoff_reply_with_return(
+        &self,
+        reply: &ChatMessage,
+        started_at: i64,
+        local_node_id: &str,
+        return_delivery: Option<&DeliveryRecord>,
+        decide: impl FnOnce(&HandoffSnapshot) -> (Vec<DeliveryRecord>, Option<ChatMessage>),
+    ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
+        let route = match return_delivery {
+            Some(back) => NativeReplyRoute::Direct(Some(back)),
+            None => NativeReplyRoute::Handoff,
+        };
+        self.publish_handoff_reply_with_updates(
+            reply, started_at, local_node_id, route, &mut Vec::new(), decide,
+        )
+    }
+
+    pub fn publish_handoff_reply_with_updates(
+        &self,
+        reply: &ChatMessage,
+        started_at: i64,
+        local_node_id: &str,
+        route: NativeReplyRoute<'_>,
+        refreshed: &mut Vec<String>,
+        decide: impl FnOnce(&HandoffSnapshot) -> (Vec<DeliveryRecord>, Option<ChatMessage>),
+    ) -> Result<(bool, Vec<DeliveryRecord>, Option<ChatMessage>)> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        // An immediate publication and a recovery worker can overlap.
+        // Only one of them may insert the message or its downstream work.
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1)",
+            params![reply.id], |r| r.get::<_,bool>(0))
+            .map_err(|e| FlockError::Storage(e.to_string()))?
+        {
+            return Ok((false, Vec::new(), None));
+        }
+        tx.execute("DELETE FROM room_reply_outbox WHERE reply_id=?1", params![reply.id])
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let channel_id = match reply.reply_to.as_deref() {
+            Some(parent) => Self::message_channel_on(&tx, &reply.room_id, parent)?
+                .ok_or_else(|| FlockError::InvalidRequest("unknown handoff parent".into()))?,
+            None => flock_core::MAIN_CHANNEL_ID.to_owned(),
+        };
+        let enabled = Self::room_ai_handoff_enabled_on(&tx, &reply.room_id)?;
+        let source = room_handoffs::HandoffSource::resolve(&tx, reply, &Default::default())?;
+        let return_delivery = match route {
+            NativeReplyRoute::Direct(back) => back,
+            NativeReplyRoute::Handoff => None,
+        };
+        let same_result = Self::matching_return_on(
+            &tx,
+            reply,
+            &channel_id,
+            Some(started_at),
+            return_delivery,
+            None,
+            refreshed,
+        )?;
+        let (mut deliveries, notice) = if enabled {
+            let mut previous: Vec<_> = match &source {
+                Some(source) => source
+                    .previous(&tx, reply, false)?
+                    .into_iter()
+                    .map(|(peer, _)| peer)
+                    .collect(),
+                None => Vec::new(),
+            };
+            // Explicit returns are not handoff requests. Count the verified
+            // destination before budgeting any mentions in the transcript,
+            // even if that window already finished its continuation.
+            if let Some(saved) = &same_result {
+                previous.push(
+                    tx.query_row(
+                        "SELECT return_peer FROM room_returns WHERE message_id=?1",
+                        [&saved.id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| FlockError::Storage(e.to_string()))?,
+                );
+            }
+            let snapshot = Self::handoff_snapshot(&tx, reply, &previous)?;
+            decide(&snapshot)
+        } else {
+            (Vec::new(), None)
+        };
+        let stopped = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key='stop_request:' || ?1)",
+            params![reply.reply_to], |row| row.get::<_, bool>(0),
+        ).map_err(|e| FlockError::Storage(e.to_string()))?;
+        let stale_round = match reply.reply_to.as_deref() {
+            Some(parent) => room_rounds::stale_source_on(&tx, &reply.room_id, parent)?,
+            None => false,
+        };
+        if stopped || stale_round {
+            deliveries.clear();
+        }
+        if let Some(back) = return_delivery
+            && same_result.is_none()
+            && (!(stopped || stale_round) || back.target_peer == "human")
+            && !deliveries.iter().any(|d| d.target_peer == back.target_peer
+                && d.target_session == back.target_session)
+        {
+            deliveries.push(back.clone());
+        }
+        // Keep handoff targets even when the return itself was already sent.
+        let publish = !deliveries.is_empty() || same_result.is_none();
+        if publish {
+            Self::insert_channel_message_on(&tx, reply, &channel_id)?;
+            for delivery in &deliveries {
+                if delivery.message_id != reply.id || delivery.room_id != reply.room_id {
+                    return Err(FlockError::InvalidRequest("invalid reply delivery".into()));
+                }
+                Self::insert_delivery_on(&tx, delivery, None)?;
+            }
+            deliveries = Self::deliveries_for_message_on(&tx, &reply.id)?;
+            // Keep a suppressed mention visible without turning a tool
+            // echo or a blocked handoff into the coordinator's answer.
+            let transcript = deliveries.is_empty() && matches!(route, NativeReplyRoute::Handoff);
+            room_requests::record_request_on(
+                &tx, reply, &channel_id, &deliveries, &room_requests::RequestOrigin {
+                    local_node_id: (!local_node_id.is_empty()).then_some(local_node_id),
+                    purpose: transcript.then_some("message"),
+                    ..Default::default()
+                },
+            )?;
+            Self::record_return_on(&tx, reply, &deliveries, true)?;
+            if let Some(source) = source {
+                source.record(&tx, reply, true)?;
+            }
+        }
+        if let Some(msg) = &notice {
+            Self::insert_checked_channel_message_on(&tx, msg, &channel_id)?;
+        }
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok((publish, deliveries, notice))
+    }
+
+    fn handoff_snapshot<'a>(
+        conn: &Connection,
+        reply: &ChatMessage,
+        previous: &'a [String],
+    ) -> Result<HandoffSnapshot<'a>> {
+        room_requests::handoff_snapshot_on(conn, reply, previous)
+    }
+
+    pub fn list_deliveries_for_message(&self, message_id: &str) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        Self::deliveries_for_message_on(&conn, message_id)
+    }
+
+    fn deliveries_for_message_on(conn: &Connection, message_id: &str) -> Result<Vec<DeliveryRecord>> {
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS} FROM deliveries
+             WHERE message_id = ?1 ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![message_id], row_to_delivery)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| FlockError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_message_op(
+        &self,
+        sender: &str,
+        op_id: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let conn = self.lock_conn()?;
+        Self::message_op_on(&conn, sender, op_id)
+    }
+
+    fn message_op_on(
+        conn: &Connection,
+        sender: &str,
+        op_id: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let key = message_op_key(sender, op_id);
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&value)
+            .map_err(|e| FlockError::Storage(format!("invalid message op metadata: {e}")))?;
+        Ok(Some((
+            parsed
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| FlockError::Storage("message op metadata missing message_id".into()))?
+                .to_string(),
+            parsed
+                .get("room_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| FlockError::Storage("message op metadata missing room_id".into()))?
+                .to_string(),
+            parsed
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| FlockError::Storage("message op metadata missing fingerprint".into()))?
+                .to_string(),
+        )))
+    }
+
+    pub fn insert_message_and_deliveries_idempotent(
+        &self,
+        msg: &ChatMessage,
+        deliveries: &[DeliveryRecord],
+        sender: &str,
+        op_id: &str,
+        fingerprint: &str,
+    ) -> Result<(bool, ChatMessage, Vec<DeliveryRecord>)> {
+        let channel = self.inherited_channel(msg)?;
+        self.publish_message_with_deliveries_idempotent(
+            msg, Some(&channel), None, "", "", deliveries, Some((sender, op_id, fingerprint)),
+        )
+        .map(|(created, message, rows, _)| (created, message, rows))
+    }
+
+    fn inherited_channel(&self, msg: &ChatMessage) -> Result<String> {
+        match msg.reply_to.as_deref() {
+            None => Ok(flock_core::MAIN_CHANNEL_ID.to_owned()),
+            Some(parent) => self.message_channel_id(&msg.room_id, parent)?.ok_or_else(|| {
+                FlockError::InvalidRequest("reply_to must identify a message in this room".into())
+            }),
+        }
+    }
+
     fn insert_message_on(conn: &Connection, msg: &ChatMessage) -> Result<()> {
+        let channel_id = match msg.reply_to.as_deref() {
+            None => flock_core::MAIN_CHANNEL_ID.to_owned(),
+            Some(parent) => Self::message_channel_on(conn, &msg.room_id, parent)?.ok_or_else(|| {
+                FlockError::InvalidRequest("reply_to must identify a message in this room".into())
+            })?,
+        };
+        Self::insert_channel_message_on(conn, msg, &channel_id)
+    }
+
+    fn insert_channel_message_on(
+        conn: &Connection,
+        msg: &ChatMessage,
+        channel_id: &str,
+    ) -> Result<()> {
         let attachments_json = serde_json::to_string(&msg.attachments)?;
         let token_usage_json = msg
             .token_usage
@@ -1675,8 +2161,8 @@ impl FlockStore {
             .transpose()?;
         conn.execute(
             &format!(
-                "INSERT INTO messages ({MESSAGE_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+                "INSERT INTO messages ({MESSAGE_COLUMNS}, channel_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
             ),
             params![
                 msg.id,
@@ -1688,7 +2174,8 @@ impl FlockStore {
                 msg.hop_count,
                 attachments_json,
                 msg.created_at,
-                token_usage_json
+                token_usage_json,
+                channel_id,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -1716,43 +2203,35 @@ impl FlockStore {
         since_ms: i64,
         usage: &TokenUsage,
     ) -> Result<bool> {
+        self.attach_channel_token_usage(
+            room_id, flock_core::MAIN_CHANNEL_ID, peer_id, session_id, since_ms, usage,
+        )
+    }
+
+    pub fn attach_channel_token_usage(
+        &self,
+        room_id: &str,
+        channel_id: &str,
+        peer_id: &str,
+        session_id: Option<&str>,
+        since_ms: i64,
+        usage: &TokenUsage,
+    ) -> Result<bool> {
         if usage.is_zero() {
             return Ok(false);
         }
-        let conn = self.lock_conn()?;
-        let target_id: Option<String> = if let Some(sid) =
-            session_id.map(str::trim).filter(|s| !s.is_empty())
-        {
-            conn.query_row(
-                "SELECT id FROM messages
-                 WHERE room_id = ?1 AND from_peer = ?2 AND from_session = ?3
-                   AND created_at >= ?4 AND token_usage_json IS NULL
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![room_id, peer_id, sid, since_ms],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))?
-        } else {
-            conn.query_row(
-                "SELECT id FROM messages
-                 WHERE room_id = ?1 AND from_peer = ?2
-                   AND created_at >= ?3 AND token_usage_json IS NULL
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![room_id, peer_id, since_ms],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))?
-        };
-        let Some(message_id) = target_id else {
-            return Ok(false);
-        };
+        let session = session_id.map(str::trim).filter(|s| !s.is_empty());
         let json = serde_json::to_string(usage)?;
-        let updated = conn
+        let updated = self.lock_conn()?
             .execute(
-                "UPDATE messages SET token_usage_json = ?2 WHERE id = ?1 AND token_usage_json IS NULL",
-                params![message_id, json],
+                "UPDATE messages SET token_usage_json = ?6 WHERE id = (
+                    SELECT id FROM messages
+                    WHERE room_id = ?1 AND channel_id = ?2 AND from_peer = ?3
+                      AND (?4 IS NULL OR from_session = ?4)
+                      AND created_at >= ?5 AND token_usage_json IS NULL
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1
+                )",
+                params![room_id, channel_id, peer_id, session, since_ms, json],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(updated > 0)
@@ -1905,17 +2384,26 @@ impl FlockStore {
         Ok(out)
     }
 
+    /// Room-wide history across all channels, retained for existing callers.
     pub fn list_room_messages(&self, room_id: &str, limit: usize) -> Result<Vec<ChatMessage>> {
-        let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS}
              FROM messages WHERE room_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2"
         );
+        self.recent_messages(&sql, params![room_id, limit as i64])
+    }
+
+    fn recent_messages(
+        &self,
+        sql: &str,
+        bindings: impl rusqlite::Params,
+    ) -> Result<Vec<ChatMessage>> {
+        let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare(&sql)
+            .prepare(sql)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![room_id, limit as i64], row_to_message)
+            .query_map(bindings, row_to_message)
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1926,9 +2414,8 @@ impl FlockStore {
         Ok(out)
     }
 
-    /// Chronological cursor pagination for a room: messages strictly after
-    /// `after_message_id` (or from the start when `None`/blank). Returns the page
-    /// and whether more messages exist beyond it. The anchor must belong to `room_id`.
+    /// Chronological cursor pagination for a room. Preserve the inbox's
+    /// default and cap, including its blank anchor meaning "from the start".
     pub fn list_room_messages_after(
         &self,
         room_id: &str,
@@ -1936,56 +2423,47 @@ impl FlockStore {
         limit: usize,
     ) -> Result<(Vec<ChatMessage>, bool)> {
         let limit = if limit == 0 { 50 } else { limit.clamp(1, 200) };
-        let fetch = (limit + 1) as i64;
-        let conn = self.lock_conn()?;
         let anchor = after_message_id.map(str::trim).filter(|s| !s.is_empty());
-        let mut out: Vec<ChatMessage> = Vec::new();
-        if let Some(aid) = anchor {
-            let (created_at, rowid): (i64, i64) = conn
-                .query_row(
-                    "SELECT created_at, rowid FROM messages WHERE id = ?1 AND room_id = ?2",
-                    params![aid, room_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| FlockError::Storage(e.to_string()))?
-                .ok_or_else(|| {
-                    FlockError::InvalidRequest("unknown after_message_id in room".into())
-                })?;
-            let sql = format!(
-                "SELECT {MESSAGE_COLUMNS}
-                 FROM messages
-                 WHERE room_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))
-                 ORDER BY created_at ASC, rowid ASC LIMIT ?4"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![room_id, created_at, rowid, fetch], row_to_message)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            for r in rows {
-                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
-            }
-        } else {
-            let sql = format!(
-                "SELECT {MESSAGE_COLUMNS}
-                 FROM messages WHERE room_id = ?1
-                 ORDER BY created_at ASC, rowid ASC LIMIT ?2"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![room_id, fetch], row_to_message)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            for r in rows {
-                out.push(r.map_err(|e| FlockError::Storage(e.to_string()))?);
-            }
+        self.room_message_page(room_id, anchor, limit, false)
+    }
+
+    /// The newest page when no anchor is supplied, otherwise the page
+    /// immediately preceding the anchor. The result is always chronological.
+    pub fn list_room_messages_before(
+        &self,
+        room_id: &str,
+        before_message_id: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ChatMessage>, bool)> {
+        self.room_message_page(room_id, before_message_id, limit.clamp(1, 500), true)
+    }
+
+    /// HTTP history accepts larger pages than the inbox and defaults to the tail.
+    pub fn list_room_messages_page(
+        &self,
+        room_id: &str,
+        after: Option<&str>,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ChatMessage>, bool)> {
+        match (after, before) {
+            (Some(_), Some(_)) => Err(FlockError::InvalidRequest(
+                "after_message_id and before_message_id are mutually exclusive".into(),
+            )),
+            (Some(id), None) => self.room_message_page(room_id, Some(id), limit.clamp(1, 500), false),
+            (None, id) => self.list_room_messages_before(room_id, id, limit),
         }
-        let has_more = out.len() > limit;
-        out.truncate(limit);
-        Ok((out, has_more))
+    }
+
+    fn room_message_page(
+        &self,
+        room_id: &str,
+        anchor: Option<&str>,
+        limit: usize,
+        backwards: bool,
+    ) -> Result<(Vec<ChatMessage>, bool)> {
+        self.channel_page(room_id, None, anchor, limit, backwards)
+            .map(|(rows, more)| (rows.into_iter().map(|row| row.message).collect(), more))
     }
 
     pub fn search_messages(
@@ -1994,101 +2472,54 @@ impl FlockStore {
         room_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MessageSearchHit>> {
+        self.search_messages_in_channel(query, room_id, None, limit)
+    }
+
+    pub fn search_messages_in_channel(
+        &self,
+        query: &str,
+        room_id: Option<&str>,
+        channel_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MessageSearchHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let effective_limit = limit.min(200) as i64;
-        let room_filter = room_id.map(str::trim).filter(|s| !s.is_empty());
+        let room_id = room_id.map(str::trim).filter(|s| !s.is_empty());
+        let limit = limit.min(200) as i64;
         let conn = self.lock_conn()?;
-
-        // 1. Try FTS5 MATCH first.
-        let fts_messages: Vec<ChatMessage> = (|| -> rusqlite::Result<Vec<ChatMessage>> {
-            let mut out = Vec::new();
-            if let Some(rid) = room_filter {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at, m.token_usage_json
-                     FROM messages_fts f
-                     JOIN messages m ON m.id = f.message_id
-                     WHERE messages_fts MATCH ?1 AND m.room_id = ?2
-                     ORDER BY m.created_at DESC, m.rowid DESC
-                     LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(params![trimmed, rid, effective_limit], row_to_message)?;
-                for r in rows {
-                    out.push(r?);
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content, m.reply_to, m.hop_count, m.attachments_json, m.created_at, m.token_usage_json
-                     FROM messages_fts f
-                     JOIN messages m ON m.id = f.message_id
-                     WHERE messages_fts MATCH ?1
-                     ORDER BY m.created_at DESC, m.rowid DESC
-                     LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![trimmed, effective_limit], row_to_message)?;
-                for r in rows {
-                    out.push(r?);
-                }
-            }
-            Ok(out)
-        })()
-        .unwrap_or_default();
-
-        if !fts_messages.is_empty() {
-            return Ok(fts_messages
-                .into_iter()
-                .map(|message| {
-                    let snippet = build_snippet(&message.content, trimmed);
-                    MessageSearchHit { message, snippet }
-                })
-                .collect());
-        }
-
-        // 2. Fall back to SQL LIKE so CJK substrings and punctuation match cleanly.
-        let pattern = format!("%{}%", escape_like_lower(trimmed));
-        let mut out = Vec::new();
-        if let Some(rid) = room_filter {
+        // Scope both paths before applying LIMIT. CJK substrings and malformed
+        // MATCH expressions still have the legacy literal LIKE fallback.
+        let mut hits = conn.prepare(
+            "SELECT m.id, m.room_id, m.from_peer, m.from_session, m.content,
+                    m.reply_to, m.hop_count, m.attachments_json, m.created_at, m.token_usage_json
+             FROM messages_fts f JOIN messages m ON m.id = f.message_id
+             WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR m.room_id = ?2)
+                   AND (?3 IS NULL OR m.channel_id = ?3)
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?4",
+        ).and_then(|mut stmt| {
+            stmt.query_map(params![trimmed, room_id, channel_id, limit], row_to_message)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        }).unwrap_or_default();
+        if hits.is_empty() {
             let sql = format!(
-                "SELECT {MESSAGE_COLUMNS}
-                 FROM messages
-                 WHERE room_id = ?1 AND LOWER(content) LIKE ?2 ESCAPE '\\'
-                 ORDER BY created_at DESC, rowid DESC
-                 LIMIT ?3"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![rid, pattern, effective_limit], row_to_message)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            for r in rows {
-                let message = r.map_err(|e| FlockError::Storage(e.to_string()))?;
-                let snippet = build_snippet(&message.content, trimmed);
-                out.push(MessageSearchHit { message, snippet });
-            }
-        } else {
-            let sql = format!(
-                "SELECT {MESSAGE_COLUMNS}
-                 FROM messages
+                "SELECT {MESSAGE_COLUMNS} FROM messages
                  WHERE LOWER(content) LIKE ?1 ESCAPE '\\'
-                 ORDER BY created_at DESC, rowid DESC
-                 LIMIT ?2"
+                   AND (?2 IS NULL OR room_id = ?2)
+                   AND (?3 IS NULL OR channel_id = ?3)
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?4"
             );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![pattern, effective_limit], row_to_message)
-                .map_err(|e| FlockError::Storage(e.to_string()))?;
-            for r in rows {
-                let message = r.map_err(|e| FlockError::Storage(e.to_string()))?;
-                let snippet = build_snippet(&message.content, trimmed);
-                out.push(MessageSearchHit { message, snippet });
-            }
+            let pattern = format!("%{}%", escape_like_lower(trimmed));
+            hits = conn.prepare(&sql).and_then(|mut stmt| {
+                stmt.query_map(params![pattern, room_id, channel_id, limit], row_to_message)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            }).map_err(|e| FlockError::Storage(e.to_string()))?;
         }
-        Ok(out)
+        Ok(hits.into_iter().map(|message| {
+            let snippet = build_snippet(&message.content, trimmed);
+            MessageSearchHit { message, snippet }
+        }).collect())
     }
 
     // --- Deliveries ---
@@ -2103,6 +2534,22 @@ impl FlockStore {
         delivery: &DeliveryRecord,
         origin: Option<(&str, &str, &str)>,
     ) -> Result<()> {
+        Self::insert_routed_delivery_on(conn, delivery, origin, None)
+    }
+
+    fn insert_routed_delivery_on(
+        conn: &Connection,
+        delivery: &DeliveryRecord,
+        origin: Option<(&str, &str, &str)>,
+        confirmation: Option<&room_requests::HumanConfirmation>,
+    ) -> Result<()> {
+        let is_pull = matches!(
+            delivery.wait_reason.as_deref(),
+            Some(LOCAL_PULL_PENDING | LOCAL_PULL_TAKEN)
+        );
+        let mut delivery =
+            Self::apply_pause_on_insert(conn, delivery)?.unwrap_or_else(|| delivery.clone());
+        let workspace = Self::pin_delivery_route_on_insert(conn, &mut delivery, confirmation)?;
         let strategy_json = serde_json::to_string(&delivery.session_strategy)?;
         let status_json = serde_json::to_string(&delivery.status)?;
         let remote_status_json = delivery
@@ -2114,8 +2561,8 @@ impl FlockStore {
                 (Some(hub), Some(id), Some(room))
             });
         let sql = format!(
-            "INSERT INTO deliveries ({DELIVERY_COLUMNS}, origin_hub_id, origin_delivery_id, origin_room_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
+            "INSERT INTO deliveries ({DELIVERY_COLUMNS}, origin_hub_id, origin_delivery_id, origin_room_id, local_pull, delivery_workspace)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         );
         conn.execute(
             &sql,
@@ -2144,6 +2591,8 @@ impl FlockStore {
                 origin_hub_id,
                 origin_delivery_id,
                 origin_room_id,
+                is_pull,
+                workspace,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;
@@ -2261,8 +2710,10 @@ impl FlockStore {
         let conn = self.lock_conn()?;
         let affected = conn
             .execute(
-                "UPDATE deliveries SET wait_reason = ?2, updated_at = ?3 WHERE id = ?1",
-                params![delivery_id, wait_reason, now],
+                "UPDATE deliveries SET wait_reason = ?2, updated_at = MAX(updated_at + 1, ?3)
+                 WHERE id = ?1 AND status NOT IN (?4, ?5, ?6) AND local_pull=0",
+                params![delivery_id, wait_reason, now, serde_json::to_string(&DeliveryStatus::Cancelled)?,
+                        serde_json::to_string(&DeliveryStatus::Failed)?, serde_json::to_string(&DeliveryStatus::Delivered)?],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         if affected == 0 {
@@ -2333,7 +2784,12 @@ impl FlockStore {
         else {
             return Ok(None);
         };
-        if cur.status.is_terminal() {
+        // An inbound callback can precede the original HTTP response. The
+        // first writer binds the remote id under the IMMEDIATE transaction.
+        if cur.status.is_terminal()
+            || remote_delivery_id.trim().is_empty()
+            || cur.remote_delivery_id.as_deref().is_some_and(|id| id != remote_delivery_id)
+        {
             return Ok(None);
         }
         if let Some(ts) = target_session {
@@ -2347,7 +2803,7 @@ impl FlockStore {
         cur.remote_status = Some(remote_status);
         cur.remote_wait_reason = remote_wait_reason.map(str::to_string);
         cur.wait_reason = remote_wait_reason.map(str::to_string);
-        cur.updated_at = now;
+        cur.updated_at = now.max(cur.updated_at.saturating_add(1));
         conn.execute(
             "UPDATE deliveries
              SET target_session = ?2, status = ?3, last_error = NULL, debounce_until = NULL,
@@ -2398,7 +2854,12 @@ impl FlockStore {
         else {
             return Ok(None);
         };
-        if cur.status.is_terminal() {
+        // An inbound callback can precede the original HTTP response. The
+        // first writer binds the remote id under the IMMEDIATE transaction.
+        if cur.status.is_terminal()
+            || remote_delivery_id.trim().is_empty()
+            || cur.remote_delivery_id.as_deref().is_some_and(|id| id != remote_delivery_id)
+        {
             return Ok(None);
         }
         if let Some(ts) = target_session.filter(|s| !s.trim().is_empty()) {
@@ -2435,7 +2896,7 @@ impl FlockStore {
                 }
             }
         }
-        cur.updated_at = now;
+        cur.updated_at = now.max(cur.updated_at.saturating_add(1));
         let local_status_json = serde_json::to_string(&cur.status)?;
         let remote_status_json = serde_json::to_string(&remote_status)?;
         conn.execute(
@@ -2529,6 +2990,200 @@ impl FlockStore {
         Ok(rows)
     }
 
+    /// A wakeup can be lost or the daemon restarted before the first poll.
+    pub fn pending_local_pull(&self, peer: &str) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS} FROM deliveries
+             WHERE status = ?1 AND target_peer = ?2 AND wait_reason = ?3 AND local_pull = 1
+               AND NOT EXISTS (SELECT 1 FROM meta WHERE
+                    (key='global_paused' AND value IN ('1','true'))
+                    OR key='room_pause:' || deliveries.room_id
+                    OR key='stop_request:' || deliveries.message_id)
+             ORDER BY created_at, rowid"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    serde_json::to_string(&DeliveryStatus::Queued)?,
+                    peer,
+                    LOCAL_PULL_PENDING,
+                ],
+                row_to_delivery,
+            )
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
+    /// Publish a transition only if its snapshot still owns this attempt.
+    /// New work also checks the kill switch in the write itself. A receipt for
+    /// an already started attempt is still allowed while paused.
+    pub fn update_delivery_if_current(
+        &self,
+        expected: &DeliveryRecord,
+        next: &DeliveryRecord,
+        require_unpaused: bool,
+    ) -> Result<Option<DeliveryRecord>> {
+        Ok(self.update_delivery_with_changes(expected, next, require_unpaused)?.0)
+    }
+
+    /// Also return the attempts made obsolete by an automatic retry. The
+    /// caller publishes those UI changes only after this transaction commits.
+    pub fn update_delivery_with_changes(
+        &self,
+        expected: &DeliveryRecord,
+        next: &DeliveryRecord,
+        require_unpaused: bool,
+    ) -> Result<(Option<DeliveryRecord>, Vec<DeliveryRecord>)> {
+        let mut conn = self.lock_conn()?;
+        let requeued = next.status.is_pending()
+            && !expected.status.is_pending()
+            && expected.wait_reason.as_deref() != Some(AWAITING_DISPATCH_START);
+        let claiming_session = !matches!(expected.session_strategy, SessionStrategy::New { .. })
+            && (expected.status.is_pending()
+                || expected.wait_reason.as_deref() == Some(AWAITING_DISPATCH_START))
+            && (next.status == DeliveryStatus::Delivered
+                || next.wait_reason.as_deref() == Some(LOCAL_PULL_TAKEN));
+        let retire = expected.attempts > 0 && (requeued || next.attempts != expected.attempts);
+        if !claiming_session && !retire {
+            return Ok((Self::update_current_on(&conn, expected, next, require_unpaused)?, Vec::new()));
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        if claiming_session && !Self::delivery_session_matches_on(&tx, expected, next.target_session.as_deref())? {
+            return Ok((None, Vec::new()));
+        }
+        let updated = Self::update_current_on(&tx, expected, next, require_unpaused)?;
+        let retired = if retire && updated.is_some() {
+            Self::retire_handoffs_on(&tx, expected)?
+        } else {
+            Vec::new()
+        };
+        tx.commit().map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok((updated, retired))
+    }
+
+    /// Either the prepared prompt still describes every reserved item, or
+    /// roll back the entire start and let the caller rebuild the prompt.
+    pub fn start_reserved_deliveries(
+        &self,
+        reserved: &[DeliveryRecord],
+    ) -> Result<Option<Vec<DeliveryRecord>>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        for d in reserved {
+            if let Some(session) = d.target_session.as_deref()
+                && (Self::session_dispatch_active_on(&tx, &d.target_peer, session)?
+                    || !Self::delivery_session_matches_on(&tx, d, Some(session))?)
+            {
+                return Ok(None);
+            }
+        }
+        let mut started = Vec::with_capacity(reserved.len());
+        for d in reserved {
+            if d.status != DeliveryStatus::Dispatched
+                || d.wait_reason.as_deref() != Some(AWAITING_DISPATCH_START)
+            {
+                return Ok(None);
+            }
+            let next = DeliveryRecord {
+                attempts: d.attempts + 1,
+                wait_reason: None,
+                ..d.clone()
+            };
+            let Some(row) = Self::update_current_on(&tx, d, &next, true)? else {
+                return Ok(None);
+            };
+            started.push(row);
+        }
+        tx.commit()
+            .map_err(|e| FlockError::Storage(e.to_string()))?;
+        Ok(Some(started))
+    }
+
+    fn update_current_on(
+        conn: &Connection,
+        expected: &DeliveryRecord,
+        next: &DeliveryRecord,
+        require_unpaused: bool,
+    ) -> Result<Option<DeliveryRecord>> {
+        if expected.id != next.id
+            || expected.room_id != next.room_id
+            || expected.message_id != next.message_id
+            || expected.target_peer != next.target_peer
+            || expected.from_peer != next.from_peer
+            || expected.session_strategy != next.session_strategy
+            || expected.model != next.model
+            || expected.status.is_terminal()
+            || next.attempts < expected.attempts
+        {
+            return Ok(None);
+        }
+        let reserved = expected.status == DeliveryStatus::Dispatched
+            && expected.wait_reason.as_deref() == Some(AWAITING_DISPATCH_START);
+        // Starting or claiming new work is guarded even if the caller
+        // accidentally uses the callback path. Receipts may arrive later.
+        let require_unpaused = require_unpaused
+            || ((expected.status.is_pending() || reserved)
+                && !matches!(next.status, DeliveryStatus::Failed | DeliveryStatus::Cancelled)
+                && !matches!(next.wait_reason.as_deref(), Some(ROOM_PAUSED_REASON | GLOBAL_PAUSED_REASON)));
+        let sql = format!(
+            "UPDATE deliveries
+             SET status = ?7, attempts = ?8, target_session = ?9, wait_reason = ?10,
+                 last_error = ?11, debounce_until = ?12, next_retry_at = ?13,
+                 delivered_at = ?14, updated_at = MAX(updated_at + 1, ?15)
+             WHERE id = ?1 AND status = ?2 AND attempts = ?3 AND updated_at = ?4
+               AND target_session IS ?5 AND wait_reason IS ?6
+               AND room_id = ?17 AND message_id = ?18 AND target_peer = ?19
+               AND from_peer = ?20 AND model IS ?21
+               AND (local_pull=0 OR ?10 IS NOT ?22)
+               AND (NOT ?16 OR NOT EXISTS (
+                    SELECT 1 FROM meta WHERE key = 'global_paused' AND value IN ('1','true')))
+               AND (NOT ?16 OR NOT EXISTS (
+                    SELECT 1 FROM meta WHERE key = 'room_pause:' || ?17))
+               AND (NOT ?23 OR NOT EXISTS (
+                    SELECT 1 FROM meta WHERE key = 'stop_request:' || ?18))
+             RETURNING {DELIVERY_COLUMNS}"
+        );
+        conn.query_row(
+            &sql,
+            params![
+                expected.id,
+                serde_json::to_string(&expected.status)?,
+                expected.attempts,
+                expected.updated_at,
+                expected.target_session,
+                expected.wait_reason,
+                serde_json::to_string(&next.status)?,
+                next.attempts,
+                next.target_session,
+                next.wait_reason,
+                next.last_error,
+                next.debounce_until,
+                next.next_retry_at,
+                next.delivered_at,
+                now_unix_ms(),
+                require_unpaused,
+                expected.room_id,
+                expected.message_id,
+                expected.target_peer,
+                expected.from_peer,
+                expected.model,
+                AWAITING_DISPATCH_START,
+                require_unpaused || next.status.is_pending(),
+            ],
+            row_to_delivery,
+        )
+        .optional()
+        .map_err(|e| FlockError::Storage(e.to_string()))
+    }
+
     pub fn list_pending_deliveries(&self) -> Result<Vec<DeliveryRecord>> {
         let conn = self.lock_conn()?;
         let q = serde_json::to_string(&DeliveryStatus::Queued)?;
@@ -2538,6 +3193,9 @@ impl FlockStore {
             "SELECT {DELIVERY_COLUMNS}
              FROM deliveries
              WHERE status IN (?1, ?2, ?3)
+               AND NOT EXISTS (
+                 SELECT 1 FROM meta WHERE key = 'stop_request:' || deliveries.message_id
+               )
              ORDER BY created_at ASC, rowid ASC"
         );
         let mut stmt = conn
@@ -2564,55 +3222,25 @@ impl FlockStore {
         debounce_until: Option<Option<i64>>,
         delivered_at: Option<Option<i64>>,
     ) -> Result<Option<DeliveryRecord>> {
-        let now = now_unix_ms();
-        let status_json = serde_json::to_string(&status)?;
-        {
-            let conn = self.lock_conn()?;
-            let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
-            let Some(mut cur) = conn
-                .query_row(&select_sql, params![delivery_id], row_to_delivery)
-                .optional()
-                .map_err(|e| FlockError::Storage(e.to_string()))?
-            else {
-                return Ok(None);
-            };
-
-            if let Some(ts) = target_session {
-                cur.target_session = Some(ts.to_string());
-            }
-            if let Some(att) = attempts {
-                cur.attempts = att;
-            }
-            if let Some(err_opt) = last_error {
-                cur.last_error = err_opt.map(str::to_string);
-            }
-            if let Some(deb_opt) = debounce_until {
-                cur.debounce_until = deb_opt;
-            }
-            if let Some(del_opt) = delivered_at {
-                cur.delivered_at = del_opt;
-            }
-            cur.status = status;
-            cur.updated_at = now;
-
-            conn.execute(
-                "UPDATE deliveries
-                 SET target_session = ?2, status = ?3, attempts = ?4, last_error = ?5, debounce_until = ?6, updated_at = ?7, delivered_at = ?8
-                 WHERE id = ?1",
-                params![
-                    delivery_id,
-                    cur.target_session,
-                    status_json,
-                    cur.attempts,
-                    cur.last_error,
-                    cur.debounce_until,
-                    cur.updated_at,
-                    cur.delivered_at
-                ],
-            )
-            .map_err(|e| FlockError::Storage(e.to_string()))?;
-            Ok(Some(cur))
+        let Some(current) = self.get_delivery(delivery_id)? else {
+            return Ok(None);
+        };
+        let mut next = current.clone();
+        if let Some(session) = target_session {
+            next.target_session = Some(session.to_owned());
         }
+        next.status = status;
+        next.attempts = attempts.unwrap_or(current.attempts);
+        if let Some(error) = last_error {
+            next.last_error = error.map(str::to_owned);
+        }
+        if let Some(until) = debounce_until {
+            next.debounce_until = until;
+        }
+        if let Some(at) = delivered_at {
+            next.delivered_at = at;
+        }
+        self.update_delivery_if_current(&current, &next, false)
     }
 
     pub fn schedule_delivery_retry(
@@ -2622,54 +3250,37 @@ impl FlockStore {
         last_error: &str,
         next_retry_at: i64,
     ) -> Result<Option<DeliveryRecord>> {
-        let now = now_unix_ms();
-        let queued_json = serde_json::to_string(&DeliveryStatus::Queued)?;
-        let conn = self.lock_conn()?;
-        let select_sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id = ?1");
-        let Some(mut cur) = conn
-            .query_row(&select_sql, params![id], row_to_delivery)
-            .optional()
-            .map_err(|e| FlockError::Storage(e.to_string()))?
-        else {
+        let Some(current) = self.get_delivery(id)? else {
             return Ok(None);
         };
-
-        cur.status = DeliveryStatus::Queued;
-        cur.attempts = attempts;
-        cur.last_error = Some(last_error.to_string());
-        cur.debounce_until = None;
-        cur.next_retry_at = Some(next_retry_at);
-        cur.updated_at = now;
-
-        conn.execute(
-            "UPDATE deliveries
-             SET status = ?2, attempts = ?3, last_error = ?4, debounce_until = NULL, next_retry_at = ?5, updated_at = ?6
-             WHERE id = ?1",
-            params![
-                id,
-                queued_json,
-                cur.attempts,
-                cur.last_error,
-                cur.next_retry_at,
-                cur.updated_at
-            ],
-        )
-        .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(Some(cur))
+        let next = DeliveryRecord {
+            status: DeliveryStatus::Queued,
+            attempts,
+            last_error: Some(last_error.into()),
+            debounce_until: None,
+            next_retry_at: Some(next_retry_at),
+            ..current.clone()
+        };
+        self.update_delivery_if_current(&current, &next, false)
     }
 
     pub fn retry_delivery(&self, id: &str) -> Result<Option<DeliveryRecord>> {
-        self.transition_delivery(id, DeliveryStatus::Queued, |s| {
-            matches!(s, DeliveryStatus::Failed | DeliveryStatus::Cancelled)
-        })
+        Ok(self.retry_delivery_with_changes(id)?.0)
+    }
+
+    pub fn retry_delivery_with_changes(
+        &self,
+        id: &str,
+    ) -> Result<(Option<DeliveryRecord>, Vec<DeliveryRecord>)> {
+        self.transition_delivery(id, DeliveryStatus::Queued, |s| s == DeliveryStatus::Failed)
     }
 
     pub fn cancel_delivery(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>> {
-        self.transition_delivery(
+        Ok(self.transition_delivery(
             delivery_id,
             DeliveryStatus::Cancelled,
             DeliveryStatus::is_pending,
-        )
+        )?.0)
     }
 
     fn transition_delivery(
@@ -2677,7 +3288,7 @@ impl FlockStore {
         id: &str,
         next: DeliveryStatus,
         eligible: impl FnOnce(DeliveryStatus) -> bool,
-    ) -> Result<Option<DeliveryRecord>> {
+    ) -> Result<(Option<DeliveryRecord>, Vec<DeliveryRecord>)> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2690,16 +3301,29 @@ impl FlockStore {
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?
         else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
-        if !eligible(serde_json::from_str(&prior)?) {
-            return Ok(Some(current));
+        let reserved = current.status == DeliveryStatus::Dispatched
+            && current.wait_reason.as_deref() == Some(AWAITING_DISPATCH_START);
+        if !eligible(serde_json::from_str(&prior)?)
+            && !(next == DeliveryStatus::Cancelled && reserved)
+        {
+            return Ok((Some(current), Vec::new()));
+        }
+        if next == DeliveryStatus::Queued && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key='stop_request:' || ?1)",
+            [&current.message_id],
+            |row| row.get::<_, bool>(0),
+        ).map_err(|e| FlockError::Storage(e.to_string()))? {
+            return Ok((Some(current), Vec::new()));
         }
         let sql = format!(
             "UPDATE deliveries
-            SET status = ?2, debounce_until = NULL, next_retry_at = NULL, updated_at = ?3,
+            SET status = ?2, debounce_until = NULL, next_retry_at = NULL,
+                updated_at = MAX(updated_at + 1, ?3),
+                wait_reason = CASE WHEN ?4 AND local_pull=1 THEN ?7 ELSE NULL END,
                 last_error = CASE WHEN ?4 THEN NULL ELSE last_error END
-            WHERE id = ?1 AND status = ?5 RETURNING {DELIVERY_COLUMNS}"
+            WHERE id = ?1 AND status = ?5 AND attempts = ?6 RETURNING {DELIVERY_COLUMNS}"
         );
         let updated = tx
             .query_row(
@@ -2709,17 +3333,24 @@ impl FlockStore {
                     serde_json::to_string(&next)?,
                     now_unix_ms(),
                     next == DeliveryStatus::Queued,
-                    prior
+                    prior,
+                    current.attempts,
+                    LOCAL_PULL_PENDING
                 ],
                 row_to_delivery,
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+        let retired = if next == DeliveryStatus::Queued && current.attempts > 0 {
+            Self::retire_handoffs_on(&tx, &current)?
+        } else {
+            Vec::new()
+        };
         tx.commit()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
-        Ok(Some(updated))
+        Ok((Some(updated), retired))
     }
 
-    /// Recovers deliveries after daemon restart: resets in-flight `Debouncing`/`Dispatched` back to `Queued`.
+    /// A taken local pull may already have executed. It has no replay lease.
     pub fn recover_deliveries_on_boot(&self) -> Result<Vec<DeliveryRecord>> {
         let queued = serde_json::to_string(&DeliveryStatus::Queued)?;
         let waiting = serde_json::to_string(&DeliveryStatus::WaitingIdle)?;
@@ -2730,16 +3361,35 @@ impl FlockStore {
             let conn = self.lock_conn()?;
             conn.execute(
                 "UPDATE deliveries
-                 SET status = ?1, debounce_until = NULL, lease_until = NULL, updated_at = ?2
-                 WHERE status IN (?3, ?4)",
-                params![queued, now, debouncing, dispatched],
+                 SET status = ?1, debounce_until = NULL, lease_until = NULL,
+                     updated_at = MAX(updated_at + 1, ?2),
+                     wait_reason = CASE WHEN local_pull=1 THEN ?6 ELSE NULLIF(wait_reason, ?5) END
+                 WHERE status = ?3 OR (status = ?4 AND (wait_reason = ?5 OR lease_until IS NOT NULL))",
+                params![
+                    queued,
+                    now,
+                    debouncing,
+                    dispatched,
+                    AWAITING_DISPATCH_START,
+                    LOCAL_PULL_PENDING,
+                ],
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
+
+            // A local adapter may already have run externally. A restart
+            // cannot turn that uncertainty into an invitation to re-execute.
+            conn.execute(
+                "UPDATE deliveries SET wait_reason=?2, updated_at=MAX(updated_at + 1,?3)
+                 WHERE status=?1 AND local_pull=0 AND lease_until IS NULL
+                   AND wait_reason IS NOT ?2 AND wait_reason IS NOT ?4",
+                params![dispatched, DISPATCH_RESULT_UNKNOWN, now, LOCAL_PULL_TAKEN],
+            ).map_err(|e| FlockError::Storage(e.to_string()))?;
 
             let sql = format!(
                 "SELECT {DELIVERY_COLUMNS}
                  FROM deliveries
                  WHERE status IN (?1, ?2)
+                   AND NOT EXISTS(SELECT 1 FROM meta WHERE key = 'stop_request:' || deliveries.message_id)
                  ORDER BY created_at ASC, rowid ASC"
             );
             let mut stmt = conn
@@ -2880,7 +3530,13 @@ impl FlockStore {
         let select_sql = format!(
             "SELECT {DELIVERY_COLUMNS}
              FROM deliveries
-             WHERE target_peer = ?1 AND status = ?2
+             WHERE target_peer = ?1 AND status = ?2 AND local_pull = 0
+               AND NOT EXISTS (SELECT 1 FROM meta WHERE
+                   (key='global_paused' AND value IN ('1','true'))
+                   OR key='room_pause:' || deliveries.room_id
+                   OR key='stop_request:' || deliveries.message_id)
+               AND EXISTS (SELECT 1 FROM messages m WHERE m.id = deliveries.message_id
+                           AND m.room_id = deliveries.room_id AND m.channel_id = 'main')
              ORDER BY created_at ASC, rowid ASC"
         );
         let candidates = {
@@ -2901,6 +3557,9 @@ impl FlockStore {
         let room_sql = format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = ?1");
         let mut claimed = Vec::new();
         for mut d in candidates {
+            if d.id.starts_with(LOCAL_HANDOFF_PREFIX) {
+                continue;
+            }
             if claimed.len() >= limit {
                 break;
             }
@@ -2926,7 +3585,7 @@ impl FlockStore {
             d.status = DeliveryStatus::Dispatched;
             d.attempts = d.attempts.saturating_add(1);
             d.lease_until = Some(lease_until);
-            d.updated_at = now_ms;
+            d.updated_at = now_ms.max(d.updated_at.saturating_add(1));
 
             tx.execute(
                 "UPDATE deliveries
@@ -2980,6 +3639,15 @@ impl FlockStore {
                     "delivery '{did}' does not belong to target_peer '{peer_id}'"
                 )));
             }
+            // A peer can change endpoints after enqueue. The v1 CloudPull wire
+            // cannot represent a subset, even if a caller already knows its ID.
+            if Self::message_channel_on(&tx, &cur.room_id, &cur.message_id)?.as_deref()
+                != Some(flock_core::MAIN_CHANNEL_ID)
+            {
+                return Err(FlockError::InvalidRequest(
+                    "CloudPull cannot acknowledge a subset delivery".into(),
+                ));
+            }
             if cur.status == DeliveryStatus::Delivered {
                 already_delivered_ids.push(cur.id);
                 continue;
@@ -2990,10 +3658,15 @@ impl FlockStore {
                     cur.status
                 )));
             }
+            if cur.status != DeliveryStatus::Dispatched || cur.lease_until.is_none_or(|t| t <= now_ms) {
+                return Err(FlockError::InvalidRequest(format!(
+                    "delivery '{did}' has no active CloudPull lease"
+                )));
+            }
             cur.status = DeliveryStatus::Delivered;
             cur.lease_until = None;
             cur.delivered_at = Some(now_ms);
-            cur.updated_at = now_ms;
+            cur.updated_at = now_ms.max(cur.updated_at.saturating_add(1));
             tx.execute(
                 "UPDATE deliveries
                  SET status = ?2, lease_until = NULL, delivered_at = ?3, updated_at = ?4
@@ -3013,22 +3686,25 @@ impl FlockStore {
         })
     }
 
-    /// Returns distinct participant peer IDs observed in `room_id` (from `messages.from_peer`
-    /// and `deliveries.target_peer`).
+    /// v1 CloudPull can reply to live participants of main. A subset or an
+    /// imported transcript cannot establish a destination for a cloud call.
     pub fn list_room_participant_peers(&self, room_id: &str) -> Result<Vec<String>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT peer_id FROM (
-                     SELECT from_peer AS peer_id, created_at, rowid FROM messages WHERE room_id = ?1
+                     SELECT from_peer AS peer_id, created_at, rowid FROM messages
+                     WHERE room_id = ?1 AND channel_id = 'main' AND id NOT LIKE ?2
                      UNION ALL
-                     SELECT target_peer AS peer_id, created_at, rowid FROM deliveries WHERE room_id = ?1
+                     SELECT d.target_peer AS peer_id, d.created_at, d.rowid
+                     FROM deliveries d JOIN messages m ON m.id = d.message_id AND m.room_id = d.room_id
+                     WHERE d.room_id = ?1 AND m.channel_id = 'main' AND m.id NOT LIKE ?2
                  )
                  ORDER BY created_at DESC, rowid DESC",
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![room_id], |row| row.get::<_, String>(0))
+            .query_map(params![room_id, format!("{}%", flock_core::FEDERATION_HISTORY_ID_PREFIX)], |row| row.get::<_, String>(0))
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -3041,7 +3717,7 @@ impl FlockStore {
         Ok(out)
     }
 
-    /// Finds an existing non-ephemeral session ID for `peer_id` in `room_id` (prioritizing
+    /// Finds a live main-channel session for a v1 CloudPull reply (prioritizing
     /// `reply_to` message `from_session`, then room messages, then delivered/dispatched deliveries).
     pub fn find_latest_peer_session_in_room(
         &self,
@@ -3050,18 +3726,20 @@ impl FlockStore {
         reply_to: Option<&str>,
     ) -> Result<Option<String>> {
         let conn = self.lock_conn()?;
+        let history = format!("{}%", flock_core::FEDERATION_HISTORY_ID_PREFIX);
         if let Some(parent_id) = reply_to.map(str::trim).filter(|s| !s.is_empty()) {
             let parent_sid: Option<Option<String>> = conn
                 .query_row(
-                    "SELECT from_session FROM messages WHERE id = ?1 AND room_id = ?2 AND from_peer = ?3",
-                    params![parent_id, room_id, peer_id],
+                    "SELECT from_session FROM messages WHERE id = ?1 AND room_id = ?2
+                     AND from_peer = ?3 AND channel_id = 'main' AND id NOT LIKE ?4",
+                    params![parent_id, room_id, peer_id, history],
                     |row| row.get(0),
                 )
                 .optional()
                 .map_err(|e| FlockError::Storage(e.to_string()))?;
             if let Some(Some(sid)) = parent_sid {
                 let trimmed = sid.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with("__new__:") {
+                if !trimmed.is_empty() && !flock_core::is_new_session_key(trimmed) {
                     return Ok(Some(trimmed.to_string()));
                 }
             }
@@ -3071,15 +3749,16 @@ impl FlockStore {
             .query_row(
                 "SELECT from_session FROM messages
                  WHERE room_id = ?1 AND from_peer = ?2 AND from_session IS NOT NULL AND TRIM(from_session) != ''
+                   AND channel_id = 'main' AND id NOT LIKE ?3
                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![room_id, peer_id],
+                params![room_id, peer_id, history],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         if let Some(sid) = msg_sid {
             let trimmed = sid.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("__new__:") {
+            if !trimmed.is_empty() && !flock_core::is_new_session_key(trimmed) {
                 return Ok(Some(trimmed.to_string()));
             }
         }
@@ -3088,18 +3767,20 @@ impl FlockStore {
         let dispatched = serde_json::to_string(&DeliveryStatus::Dispatched)?;
         let del_sid: Option<String> = conn
             .query_row(
-                "SELECT target_session FROM deliveries
-                 WHERE room_id = ?1 AND target_peer = ?2 AND status IN (?3, ?4)
-                   AND target_session IS NOT NULL AND TRIM(target_session) != ''
-                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![room_id, peer_id, delivered, dispatched],
+                "SELECT d.target_session FROM deliveries d
+                 JOIN messages m ON m.id = d.message_id AND m.room_id = d.room_id
+                 WHERE d.room_id = ?1 AND d.target_peer = ?2 AND d.status IN (?3, ?4)
+                   AND d.target_session IS NOT NULL AND TRIM(d.target_session) != ''
+                   AND m.channel_id = 'main' AND m.id NOT LIKE ?5
+                 ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1",
+                params![room_id, peer_id, delivered, dispatched, history],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         Ok(del_sid
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.starts_with("__new__:")))
+            .filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s)))
     }
 
     /// Reverse-looks up the unique non-human, non-system peer associated with `session_id`.
@@ -3117,7 +3798,7 @@ impl FlockStore {
         room_id: Option<&str>,
     ) -> Result<Option<String>> {
         let sid = session_id.trim();
-        if sid.is_empty() || sid.starts_with("__new__:") {
+        if sid.is_empty() || flock_core::is_new_session_key(sid) {
             return Ok(None);
         }
 
@@ -3365,6 +4046,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRef> {
 }
 
 fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
+    let id: String = row.get(0)?;
     let archived_int: i64 = row.get(2)?;
     let opt_in_raw: String = row.get::<_, Option<String>>(6)?.unwrap_or_else(|| "[]".to_string());
     let cloud_opt_in_peers: Vec<String> = serde_json::from_str(&opt_in_raw).unwrap_or_default();
@@ -3374,8 +4056,25 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         row.get::<_, Option<String>>(10)?.unwrap_or_else(|| "{}".to_string());
     let peer_models: std::collections::HashMap<String, String> =
         serde_json::from_str(&peer_models_raw).unwrap_or_default();
+    let summary = row
+        .get::<_, Option<String>>(11)?
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    11,
+                    rusqlite::types::Type::Text,
+                    format!(
+                        "invalid summary_json for room '{id}' at line {}, column {}",
+                        error.line(),
+                        error.column()
+                    )
+                    .into(),
+                )
+            })
+        })
+        .transpose()?;
     Ok(Room {
-        id: row.get(0)?,
+        id,
         title: row.get(1)?,
         archived: archived_int != 0,
         created_at: row.get(3)?,
@@ -3387,6 +4086,10 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         worktree_id: row.get(9)?,
         peer_sessions: std::collections::HashMap::new(),
         peer_models,
+        summary,
+        authority_hub_id: row.get(12)?,
+        authority_epoch: row.get(13)?,
+        summary_rev: row.get(14)?,
     })
 }
 
@@ -3396,7 +4099,7 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
         let mut stmt = conn
             .prepare(
                 "SELECT peer_id FROM (
-                    SELECT from_peer AS peer_id FROM messages WHERE room_id = ?1
+                    SELECT from_peer AS peer_id FROM messages WHERE room_id = ?1 AND id NOT LIKE ?2
                     UNION ALL
                     SELECT target_peer AS peer_id FROM deliveries WHERE room_id = ?1
                 )
@@ -3405,7 +4108,7 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
             )
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![room.id], |row| row.get::<_, String>(0))
+            .query_map(params![room.id, format!("{}%", flock_core::FEDERATION_HISTORY_ID_PREFIX)], |row| row.get::<_, String>(0))
             .map_err(|e| FlockError::Storage(e.to_string()))?;
         let mut backfilled = Vec::new();
         for row in rows {
@@ -3468,7 +4171,7 @@ fn hydrate_room(conn: &Connection, mut room: Room) -> Result<Room> {
             continue;
         };
         let session_id = session_id.trim();
-        if peer_id == "human" || session_id.is_empty() || session_id.starts_with("__new__:") {
+        if peer_id == "human" || session_id.is_empty() || flock_core::is_new_session_key(session_id) {
             continue;
         }
         peer_sessions
@@ -3615,6 +4318,57 @@ mod audit_store {
     use super::*;
 
     #[test]
+    fn list_room_messages_after_preserves_inbox_defaults_and_cap() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("room"), None).unwrap();
+        for i in 0..205 {
+            store.insert_message(&ChatMessage {
+                id: format!("m{i}"),
+                room_id: "room".into(),
+                from_peer: "human".into(),
+                from_session: None,
+                content: "history".into(),
+                reply_to: None,
+                hop_count: 0,
+                attachments: Vec::new(),
+                created_at: i / 3,
+                token_usage: None,
+            }).unwrap();
+        }
+        let (page, more) = store.list_room_messages_after("room", Some(" "), 0).unwrap();
+        assert_eq!(page.len(), 50);
+        assert_eq!(page[0].id, "m0");
+        assert!(more);
+        let (page, more) = store.list_room_messages_after("room", Some("m0"), 500).unwrap();
+        assert_eq!(page.len(), 200);
+        assert_eq!(page[199].id, "m200");
+        assert!(more);
+        let (tail, more) = store.list_room_messages_before("room", None, 3).unwrap();
+        assert_eq!(tail, store.list_room_messages("room", 3).unwrap());
+        assert!(more);
+        let (page, more) = store.list_room_messages_before("room", Some("m4"), 4).unwrap();
+        assert_eq!(page.first().unwrap().id, "m0");
+        assert_eq!(page.last().unwrap().id, "m3");
+        assert!(!more);
+    }
+
+    #[test]
+    fn room_ai_handoff_requires_explicit_opt_in_and_resets_on_delete() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("room"), None).unwrap();
+        store.lock_conn().unwrap().execute(
+            "INSERT INTO meta (key, value) VALUES ('room_ai_handoff:room', 'unexpected')",
+            [],
+        ).unwrap();
+        assert!(!store.is_room_ai_handoff_enabled("room").unwrap());
+        store.set_room_ai_handoff_enabled("room", true).unwrap();
+        assert!(store.is_room_ai_handoff_enabled("room").unwrap());
+        store.delete_room("room").unwrap();
+        store.ensure_room(Some("room"), None).unwrap();
+        assert!(!store.is_room_ai_handoff_enabled("room").unwrap());
+    }
+
+    #[test]
     fn room_sessions_ignore_placeholders_and_undelivered_attempts() {
         let store = FlockStore::open_in_memory().unwrap();
         store.ensure_room(Some("r"), None).unwrap();
@@ -3648,6 +4402,32 @@ mod audit_store {
         let room = store.get_room("r").unwrap().unwrap();
         assert_eq!(room.peer_sessions.len(), 1);
         assert_eq!(room.peer_sessions["peer"], "actual");
+    }
+
+    #[test]
+    fn inferred_checkout_cannot_replace_a_concurrent_user_or_worktree_binding() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("r"), None).unwrap();
+        for (cwd, tree) in [
+            (Some("/explicit"), None),
+            (None, Some("wt")),
+            (Some("/linked"), Some("wt")),
+        ] {
+            let current = store.set_room_workspace("r", cwd, tree).unwrap();
+            let observed = store.set_room_workspace_if_unset("r", "/inferred").unwrap();
+            assert_eq!(observed, current);
+            assert_eq!(store.get_room("r").unwrap(), current);
+        }
+        store.set_room_workspace("r", None, None).unwrap();
+        let first = store
+            .set_room_workspace_if_unset("r", "/first")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.default_cwd.as_deref(), Some("/first"));
+        assert_eq!(
+            store.set_room_workspace_if_unset("r", "/later").unwrap(),
+            Some(first)
+        );
     }
 
     #[test]

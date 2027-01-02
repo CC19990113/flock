@@ -1,6 +1,7 @@
 import type { DeliveryRecord, PeerStatusSummary } from "@/types";
 import type { RoomItem } from "../../stream/view";
 import type { TimelineV2Labels } from "./labels";
+import { messageReceipts, requestStage, stopStatus, type StopStatus } from "./roomCoord";
 import { resolveStrictSender, type ResolvedSender } from "./sender";
 import { getTotalTokens, resolveMessageUsage, type MessageTokenUsage } from "./tokenUsage";
 
@@ -21,7 +22,8 @@ const ACTIVE_DELIVERY_STATUSES = new Set([
   "remote_waiting",
 ]);
 
-export type FlowNodeStatus = "running" | "failed" | "delivering" | "completed" | "sent";
+export type FlowNodeStatus = "running" | "failed" | "delivering" | "completed" | "sent" | "cancelled" | StopStatus
+  | "pending_answer" | "pending_summary" | "partial_success" | "delivered" | "request_unconfirmed" | "received";
 export type FlowNodeKind = "human" | "ai" | "system" | "stream" | "delivery";
 
 export interface FlowNode {
@@ -93,7 +95,9 @@ export function cleanSnippet(text: string, maxLen = 64): string {
 }
 
 function emptyCounts(): Record<FlowNodeStatus, number> {
-  return { running: 0, failed: 0, delivering: 0, completed: 0, sent: 0 };
+  return { running: 0, failed: 0, delivering: 0, completed: 0, sent: 0, cancelled: 0,
+    pending_answer: 0, pending_summary: 0, partial_success: 0, delivered: 0, request_unconfirmed: 0, received: 0,
+    stopped: 0, unconfirmed: 0, already_failed: 0, already_received: 0 };
 }
 
 type Point = { x: number; y: number };
@@ -242,7 +246,12 @@ export function buildRoomFlowGraph(
   }
 
   const nodes: FlowNode[] = [];
-  const nodeDeliveryFlags: Array<{ hasActive: boolean; hasFailed: boolean; lastFailed: boolean }> = [];
+  const nodeDeliveryFlags: Array<{
+    hasActive: boolean;
+    lastFailed: boolean;
+    lastItem: number;
+    outcome?: FlowNodeStatus;
+  }> = [];
   const nodesByPeer = new Map<string, number[]>();
   const nodesByPeerSession = new Map<string, number>();
 
@@ -310,7 +319,7 @@ export function buildRoomFlowGraph(
       y: 0,
     };
     nodes.push(node);
-    nodeDeliveryFlags.push({ hasActive: false, hasFailed: false, lastFailed: false });
+    nodeDeliveryFlags.push({ hasActive: false, lastFailed: false, lastItem: -1 });
     peerList.push(idx);
     nodesByPeer.set(peerNorm, peerList);
     if (sid) {
@@ -420,16 +429,15 @@ export function buildRoomFlowGraph(
 
     // Track per-message delivery health for this node
     if (message) {
-      const msgDeliveries = deliveriesByMsg.get(message.id) ?? [];
-      if (msgDeliveries.length > 0) {
-        const failed = msgDeliveries.some((d) => d.status === "failed");
-        const active = msgDeliveries.some((d) => ACTIVE_DELIVERY_STATUSES.has(d.status));
-        if (failed) nodeDeliveryFlags[nodeIdx].hasFailed = true;
-        if (active) nodeDeliveryFlags[nodeIdx].hasActive = true;
-        nodeDeliveryFlags[nodeIdx].lastFailed = failed;
-      } else {
-        nodeDeliveryFlags[nodeIdx].lastFailed = false;
-      }
+      const msgDeliveries = messageReceipts(message, deliveriesByMsg.get(message.id));
+      deliveriesByMsg.set(message.id, msgDeliveries);
+      const flags = nodeDeliveryFlags[nodeIdx];
+      flags.lastItem = i;
+      const stage = requestStage(message);
+      flags.lastFailed = stage === "unknown" && msgDeliveries.some(d => d.status === "failed");
+      flags.hasActive = stage === "unknown" && msgDeliveries.some(d => ACTIVE_DELIVERY_STATUSES.has(d.status));
+      flags.outcome = stage === "unconfirmed" ? "request_unconfirmed" : stage !== "unknown" ? stage
+        : msgDeliveries.some(d => d.status === "cancelled") ? "cancelled" : undefined;
     }
 
     // Determine source parent item(s) for transition edge(s)
@@ -505,12 +513,15 @@ export function buildRoomFlowGraph(
     if (!pMsgId) continue;
     const fromNode = itemToNode[i];
     const msgDeliveries = deliveriesByMsg.get(pMsgId) ?? [];
+    const item = items[i];
+    const stage = item.kind === "message" ? requestStage(item.message) : "unknown";
+    const stopped = stage === "stopped";
 
     for (const d of msgDeliveries) {
       const targetNorm = normPeer(d.target_peer);
       if (!targetNorm) continue;
       const isFailed = d.status === "failed";
-      const isActive = ACTIVE_DELIVERY_STATUSES.has(d.status);
+      const isActive = !stopped && ACTIVE_DELIVERY_STATUSES.has(d.status);
       const existingSession =
         d.target_session?.trim() ||
         (d.session_strategy?.kind === "existing" ? d.session_strategy.session_id : null);
@@ -526,24 +537,22 @@ export function buildRoomFlowGraph(
         "delivery",
       );
       const tNode = nodes[targetNode];
-      if (!tNode.jumpKey) {
-        tNode.jumpKey = items[i].key;
-        tNode.messageId = pMsgId;
-      }
-      if (!tNode.snippet && d.last_error) {
-        tNode.snippet = cleanSnippet(d.last_error);
-      } else if (!tNode.snippet && isActive) {
-        tNode.snippet = labels.board.deliveryPending;
-      }
-      if (!tNode.model && d.model) {
-        tNode.model = d.model;
-      }
-      if (tNode.timestamp === 0) {
-        tNode.timestamp = d.updated_at || d.created_at || nodes[fromNode].timestamp;
-      }
-      if (tNode.kind === "delivery") {
-        if (isFailed) nodeDeliveryFlags[targetNode].hasFailed = true;
-        if (isActive) nodeDeliveryFlags[targetNode].hasActive = true;
+      // A session can span many requests. Never attach an old stop result
+      // to a newer turn or link a fresh delivery to the previous request.
+      const flags = nodeDeliveryFlags[targetNode];
+      if (i > flags.lastItem && !tNode.hasStreaming) {
+        flags.lastItem = i;
+        flags.outcome = stopped ? stopStatus(d.status) : d.status === "cancelled" ? "cancelled"
+          : stage !== "unknown" && d.status === "delivered" ? "received" : undefined;
+        flags.lastFailed = !stopped && isFailed;
+        flags.hasActive = isActive;
+        if (tNode.kind === "delivery" || flags.outcome || isActive || isFailed) {
+          tNode.jumpKey = item.key;
+          tNode.messageId = pMsgId;
+          tNode.snippet = d.last_error ? cleanSnippet(d.last_error) : isActive ? labels.board.deliveryPending : "";
+          tNode.model = d.model ?? null;
+          tNode.timestamp = d.updated_at || d.created_at || nodes[fromNode].timestamp;
+        }
       }
 
       if (!alreadyReplied) {
@@ -573,12 +582,12 @@ export function buildRoomFlowGraph(
     const flags = nodeDeliveryFlags[idx];
     if (node.hasStreaming) {
       node.status = "running";
-    } else if (flags.hasActive && node.kind === "delivery") {
-      node.status = "delivering";
-    } else if (flags.hasFailed && (node.kind === "delivery" || flags.lastFailed)) {
+    } else if (flags.lastFailed) {
       node.status = "failed";
     } else if (flags.hasActive) {
       node.status = "delivering";
+    } else if (flags.outcome) {
+      node.status = flags.outcome;
     } else if (node.kind === "human") {
       node.status = "sent";
     } else {

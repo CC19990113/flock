@@ -19,6 +19,7 @@ function rowAtTop(list: HTMLElement, viewportTop: number) {
 export function useReadingPosition(roomId: string, expanded: boolean) {
   const [saved, save] = useViewState<Bookmark | null>("rooms", ["reading", roomId], null);
   const anchor = useRef(saved);
+  const activeId = useRef(roomId);
   const panel = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const applied = useRef(0);
@@ -153,6 +154,13 @@ export function useReadingPosition(roomId: string, expanded: boolean) {
   }, [restore, roomId]);
 
   useLayoutEffect(() => {
+    if (activeId.current !== roomId) {
+      activeId.current = roomId;
+      anchor.current = saved;
+      visibleRow.current = null;
+      smoothFollowRef.current = false;
+      setReading(!!saved);
+    }
     restore();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(restore);
     if (panel.current) observer?.observe(panel.current);

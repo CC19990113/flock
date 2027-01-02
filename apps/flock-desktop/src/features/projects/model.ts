@@ -61,11 +61,44 @@ interface Location {
 }
 
 // Hub paths can be from a different OS. Preserve case, drive roots and UNC prefixes.
-function pathKey(path?: string | null) {
+export function pathKey(path?: string | null) {
   if (typeof path !== "string" || !path.trim()) return "";
   const value = /^(?:[a-z]:[\\/]|\\\\)/i.test(path) ? path.replace(/\\/g, "/") : path;
   if (/^([a-z]:)?\/+$/i.test(value)) return value.replace(/\/+$/, "/");
   return value.replace(/\/+$/, "");
+}
+
+export type ProjectHit =
+  | { kind: "task"; text: string; goalId: string; id: string }
+  | { kind: "goal" | "room" | "worktree" | "agent"; text: string; id: string };
+
+// The card already shows the repository. Only add shortcuts for matches hidden inside it.
+export function projectHits(project: Project, search: string): ProjectHit[] | null {
+  const query = search.trim().toLowerCase();
+  if (!query) return [];
+  const matches = (value?: string | null) => typeof value === "string" && value.toLowerCase().includes(query);
+  const rootMatch = matches(project.repoRoot) || project.worktrees.some(w => matches(w.record.repo_root));
+  const hits: ProjectHit[] = [];
+  for (const { task, goal } of project.tasks) {
+    if (matches(task.key) || matches(task.title)) hits.push({
+      kind: "task", text: task.title && task.title !== task.key ? task.key + " · " + task.title : task.key, id: task.id, goalId: goal.id,
+    });
+  }
+  for (const { goal } of project.goals) {
+    if (matches(goal.title)) hits.push({ kind: "goal", text: goal.title, id: goal.id });
+  }
+  for (const { room } of project.rooms) {
+    if (matches(room.title)) hits.push({ kind: "room", text: room.title || room.id, id: room.id });
+  }
+  for (const { record, current_branch } of project.worktrees) {
+    const text = [current_branch, record.branch, record.name, rootMatch ? undefined : record.path].find(matches);
+    if (text) hits.push({ kind: "worktree", text, id: record.id });
+  }
+  for (const agent of project.agents) {
+    const text = [agent.name, agent.peerId].find(matches);
+    if (text) hits.push({ kind: "agent", text, id: agent.peerId });
+  }
+  return rootMatch || hits.length ? hits : null;
 }
 
 // A shared identifier is not enough to select a tree if two records claim it.

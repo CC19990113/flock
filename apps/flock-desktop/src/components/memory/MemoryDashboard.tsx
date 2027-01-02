@@ -17,6 +17,8 @@ import type {
   SessionGraphWarnings,
 } from "../../types";
 import { feedKey } from "../../features/sessiongraph/query/model/feed";
+import { MemoryEmbeddingPanel } from "./MemoryEmbeddingPanel";
+import { MemoryRefinerPanel } from "./MemoryRefinerPanel";
 import {
   parseDigestSegments,
   sourceBadgeClass,
@@ -80,6 +82,8 @@ export function MemoryWarnings({ warnings, busy, onRetryNode }: MemoryWarningsPr
 
 interface MemoryDashboardProps extends MemoryWarningsProps {
   online: boolean;
+  showModelSettings?: boolean;
+  onEmbeddingChange?: () => void;
   errorMsg?: string | null;
   onRetry: () => void;
   status: SessionGraphStatusResponse | null;
@@ -93,8 +97,22 @@ interface MemoryDashboardProps extends MemoryWarningsProps {
   sourceLabel: (src: string) => string;
 }
 
+function ModelSection({ title, children }: { title: string; children: React.ReactNode }) {
+  const [open, setOpen] = React.useState(false);
+  return (
+    <details onToggle={event => setOpen(event.currentTarget.open)} className="min-w-0">
+      <summary className="cursor-pointer rounded-md py-2.5 text-xs font-semibold text-foreground marker:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring">
+        {title}
+      </summary>
+      {open && <div className="pb-3">{children}</div>}
+    </details>
+  );
+}
+
 export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
   online,
+  showModelSettings = true,
+  onEmbeddingChange,
   errorMsg,
   warnings,
   busy,
@@ -111,6 +129,7 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
   sourceLabel,
 }) => {
   const { t, resolvedLocale } = usePreferences();
+  const locale = resolvedLocale === "zh-CN" ? "zh" : "en";
 
   if (!online) {
     return (
@@ -376,6 +395,17 @@ export const MemoryDashboard: React.FC<MemoryDashboardProps> = ({
             </div>
           )}
         </>
+      )}
+
+      {showModelSettings && (
+        <div className="shrink-0 divide-y divide-border/70 rounded-xl bg-secondary/35 px-3.5">
+          <ModelSection title={t.sessiongraph.embeddingSectionTitle}>
+            <MemoryEmbeddingPanel locale={locale} onChange={onEmbeddingChange} />
+          </ModelSection>
+          <ModelSection title={t.sessiongraph.refinerSectionTitle}>
+            <MemoryRefinerPanel locale={locale} />
+          </ModelSection>
+        </div>
       )}
 
       {/* L1–L4 Progressive Disclosure Ladder */}

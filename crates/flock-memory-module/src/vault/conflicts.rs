@@ -274,6 +274,7 @@ impl VaultStore {
                 "preview and pass its ETag in If-Match",
             )
         })?)?;
+        let mut vector_delete_keys = Vec::new();
         let mut report = self.with_image(true, |old| {
             let history = archived(&self.root, workspace, old.scanned_at)?;
             let current = self.review_report(&old, workspace, history);
@@ -295,6 +296,7 @@ impl VaultStore {
                         .ok_or_else(|| MemoryError::conflict("note is not in a conflict"))?;
                     let note = group.iter().find(|n| n.id == id).unwrap();
                     survivors.extend(group.iter().filter(|n| n.id != id));
+                    vector_delete_keys.push(note.key());
                     notes.remove(&note.key());
                     remaining.push(note.clone());
                     Revision::Archive(note)
@@ -331,6 +333,7 @@ impl VaultStore {
             self.save(&old, &next.notes, next.indexes, survivors, &[revision])?;
             Ok(result)
         })?;
+        self.delete_note_vectors(vector_delete_keys);
         self.sync_after_publish(&mut report.warnings);
         Ok(report)
     }
@@ -342,9 +345,28 @@ pub(super) async fn handler(
     payload: Payload<ReviewRequest>,
 ) -> Result<Response> {
     let Json(req) = payload.map_err(invalid_json)?;
+    let preview = matches!(req.action, Action::Preview);
     let tag = condition(&headers)?;
-    let report =
-        blocking(move || VaultStore::from_state(&state).review_conflicts(req, tag.as_deref()))
-            .await?;
-    Ok(tagged(&report.etag, &report))
+    let store_state = Arc::clone(&state);
+    let report = blocking(move || {
+        VaultStore::from_state(&store_state).review_conflicts(req, tag.as_deref())
+    })
+    .await?;
+    if !preview || report.conflicts.is_empty() {
+        return Ok(tagged(&report.etag, &report));
+    }
+    // A workspace note can appear in both a title group and a topic group.
+    let mut seen = BTreeSet::new();
+    let notes = report
+        .conflicts
+        .iter()
+        .flatten()
+        .filter(|note| seen.insert(&note.id))
+        .map(|note| refiner::RefineNote {
+            id: note.id.clone(),
+            content: note.content.clone(),
+        })
+        .collect();
+    let input = refiner::ConflictsRefineInput { notes };
+    Ok(refinement::preview(&state, &report.etag, &report, input).await)
 }

@@ -32,6 +32,7 @@ export type WsAdapterOutboundMessage = {
     readonly peer_id: string;
     readonly session_id: string;
     readonly run_state: RunState;
+    readonly failed_request_id?: string;
     readonly title?: string;
     readonly workspace_path?: string;
     readonly summary?: string;
@@ -41,6 +42,7 @@ export type WsAdapterOutboundMessage = {
     readonly session_id: string;
     readonly room_id?: string;
     readonly message_id?: string;
+    readonly request_id?: string;
     readonly kind?: StreamDeltaKind;
     readonly delta: string;
     readonly call_id?: string;
@@ -53,6 +55,9 @@ export type WsAdapterOutboundMessage = {
     readonly peer_id: string;
     readonly session_id: string;
     readonly room_id?: string;
+    readonly message_id?: string;
+    readonly request_id?: string;
+    readonly token_usage?: import('./services.ts').TurnUsage;
     readonly content: string;
 } | {
     readonly type: 'approval_blocked';

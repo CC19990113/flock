@@ -572,7 +572,7 @@ fn cli_args_zero_interference_and_stream_parser() {
 }
 
 #[tokio::test]
-async fn runtime_adapter_dispatch_anti_echo_and_workspace_routing() {
+async fn runtime_adapter_dispatch_native_reply_and_workspace_routing() {
     let sb = Sandbox::new();
     seed_sample_zcode_db(&sb.layout.cli_db_path());
 
@@ -733,7 +733,7 @@ echo '{"sessionId":"sess_fake_100","type":"turn.completed","payload":{"response"
         assert_eq!(out.direct_reply.as_deref(), Some("Hello World"));
         assert!(!adapter.is_session_busy("zcode", "sess_fake_100"));
 
-        // Verify anti-echo: when CLI executes mcp__flock__flock_send tool result, direct_reply is suppressed
+        // Tool activity alone does not identify the final reply. The Hub reconciles the two.
         #[cfg(unix)]
         let anti_echo_cli = {
             let p = sb._tmp.path().join("bin/zcode-anticho");
@@ -777,7 +777,7 @@ echo '{"sessionId":"sess_fake_200","type":"turn.completed","payload":{"response"
             .await
             .unwrap();
         assert!(anti_echo_out.delivered);
-        assert_eq!(anti_echo_out.direct_reply, None);
+        assert_eq!(anti_echo_out.direct_reply.as_deref(), Some("duplicate stdout reply"));
 
         // Verify Idle restored in store
         let stored = store.get_session("zcode", "sess_fake_100").unwrap().unwrap();

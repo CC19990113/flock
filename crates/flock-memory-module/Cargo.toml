@@ -20,12 +20,15 @@ clap = { workspace = true }
 flock-core = { path = "../flock-core" }
 flock-sessiongraph = { path = "../flock-sessiongraph" }
 flock-sync = { path = "../flock-sync" }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries", "copy-dylibs"] }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, ApiError, getAuthToken, isTauriEnv, setWebSessionToken } from "../api";
+import { api, ApiError, getAuthToken, hasAdminToken, isTauriEnv, setWebSessionToken } from "../api";
 import { usePreferences } from "../PreferencesContext";
 import { fmt } from "../i18n";
 import { getHarnessLabel, getHarnessMeta } from "../harnesses";
@@ -13,6 +13,9 @@ import { createCommandLogQueue } from "../runtime/commandLogs";
 import { reportFailure } from "../runtime/diagnostics";
 import { useHubEvents } from "./useHubEvents";
 import { createDeliveryLock, createRoomStore } from "../features/rooms";
+import { createRoomInteraction, memberKey, newerDelivery, type RoomInteraction } from "../features/rooms/timeline/v2/roomCoord";
+import { getTimelineV2Labels } from "../features/rooms/timeline/v2/labels";
+import { getRoomSummaryMessages } from "../features/rooms/summary/messages";
 import { mergeRuns, sortSchedules } from "../features/schedules/model";
 import { getModulesSnapshot, setModuleBusy, setModulesSnapshot } from "../features/modules/store";
 import { createModuleRequests, type ModuleAction } from "../features/modules/requests";
@@ -22,22 +25,52 @@ import { useUpdates } from "../runtime/updates";
 import { initialSyncRun, reduceSyncRun } from "../features/sessiongraph/sync/model";
 import { useSyncPoll } from "../runtime/polling";
 import type {
-  ApprovalBlockedPayload, ChatMessage, DeliveryRecord, FederationStatusResponse,
+  ApprovalBlockedPayload, ChatMessage, RoomMessagePage, DeliveryRecord, FederationStatusResponse,
   CreateRoomRequest, CreateWorktreeRequest, GoalControlRequest, GoalDetail,
   CreateScheduleRequest, ScheduledTask, ScheduleRunRecord, UpdateScheduleRequest,
   HarnessDetection, HarnessKind, HealthResponse, PeerProfile, PeerStatusSummary,
   ModuleActionRequest, ModuleActionResponse, ModuleId, ModuleStatusSnapshot,
-  ResolveRoomApprovalRequest, Room, RoomApproval, SendMessageRequest, SendMessageResponse, SessionGraphSetupResponse,
-  SessionRef, SleepStatusPayload, UpdateRoomRequest, WorktreeStatusView, WsUiEvent,
+  ResolveRoomApprovalRequest, Room, RoomApproval, HumanMessageRequest, SendMessageRequest, SessionGraphSetupResponse,
+  SessionRef, SleepStatusPayload, UpdateRoomRequest, RoomSummaryWriteRequest, WorktreeStatusView, WsUiEvent,
 } from "../types";
 import type { ReadKey } from "./messages";
-import { bindRoomStore, mergeRoomList, type RoomChanges } from "./rooms";
+import {
+  bindRoomStore, compareRoomSummary, mergeRoomList, mergeRoomMessage, updateRoomHistory, withRoomSummary, type RoomChanges,
+} from "./rooms";
 
 const ONBOARDING_DONE_KEY = "flock.desktop.onboardingCompleted.v1";
 const ONBOARDING_STATE_KEY = "flock.desktop.onboardingState.v1";
 const ONBOARDING_STEP_COUNT = 5;
 // Allow the full configurable CLI idle window before retiring orphaned fragments.
 const ROOM_STREAM_IDLE_MS = 24 * 60 * 60 * 1000;
+
+interface HistoryWindow {
+  first?: string;
+  last?: string;
+  hasOlder: boolean;
+  expanded: boolean;
+  legacyLimit?: 100 | 500;
+}
+
+type ChannelHistory = { bounds: HistoryWindow; confirmed: Set<string> };
+
+type PageDirection = "latest" | "before" | "after";
+
+// SQLite breaks timestamp ties by insertion order. Splice at the confirmed
+// boundary, moving any WS copies into their authoritative page positions.
+function mergeRoomPage(previous: ChatMessage[], roomId: string, page: ChatMessage[],
+  direction: PageDirection, anchor?: string) {
+  const room = previous.filter(m => m.room_id === roomId);
+  const known = new Map(room.map(m => [m.id, m]));
+  const rows = new Map(page.map(m => [m.id, mergeRoomMessage(known.get(m.id), m)]));
+  const overlap = direction === "latest" ? room.findIndex(m => rows.has(m.id)) : -1;
+  const index = room.findIndex(m => m.id === anchor);
+  const split = overlap >= 0 ? overlap : index < 0 ? 0 : index + (direction === "before" ? 0 : 1);
+  const keep = (m: ChatMessage) => !rows.has(m.id);
+  const merged = [...room.slice(0, split).filter(keep), ...rows.values(), ...room.slice(split).filter(keep)];
+  merged.sort((a, b) => a.created_at - b.created_at);
+  return [...previous.filter(m => m.room_id !== roomId), ...merged];
+}
 
 // Both a timeout and an explicit retirement must settle the caller, even
 // when a transport keeps a response body pending after abort().
@@ -80,7 +113,7 @@ function readOnboardingState(): OnboardingState {
 }
 
 export function useDesktopController(scopeId: number) {
-  const { t } = usePreferences();
+  const { t, resolvedLocale } = usePreferences();
   const [route, setRoute] = useState<RouteTarget>({ tab: "rooms" });
   const activeTab = route.tab;
   const [online, setOnline] = useState(false);
@@ -91,6 +124,7 @@ export function useDesktopController(scopeId: number) {
   const [webUnlockReady, setWebUnlockReady] = useState(() => isTauriEnv());
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [uptimeSecs, setUptimeSecs] = useState<number>(0);
+  const [localNodeId, setLocalNodeId] = useState<string>();
   const [paused, setPaused] = useState(false);
   const [sleeping, setSleeping] = useState(false);
   const [idleSleepMinutes, setIdleSleepMinutes] = useState(30);
@@ -142,6 +176,15 @@ export function useDesktopController(scopeId: number) {
   const [sessions, setSessions] = useState<SessionRef[]>([]);
   const [rooms, renderRooms] = useState<Room[]>([]);
   const roomsRef = useRef<Room[]>([]);
+  const interactions = useMemo(() => new Map<string, RoomInteraction>(), [scopeId]);
+  const interactionFor = useCallback((id: string) => {
+    let entry = interactions.get(id);
+    if (!entry) {
+      entry = createRoomInteraction();
+      interactions.set(id, entry);
+    }
+    return entry;
+  }, [interactions]);
   const [roomRead, setRoomRead] = useState<Pick<Resource<Room[]>, "status" | "refreshing" | "error">>({
     status: "loading", refreshing: false, error: null,
   });
@@ -156,29 +199,101 @@ export function useDesktopController(scopeId: number) {
   }, []);
   const [roomStore] = useState(() => createRoomStore());
   useLayoutEffect(() => bindRoomStore(roomStore), [roomStore]);
-  const history = useRef<{ id: string; refresh: () => void; cancel: () => void } | null>(null);
+  const history = useRef<{
+    id: string; channelId: string; refresh: () => void; cancel: () => void; loadOlder: () => Promise<void>;
+  } | null>(null);
+  const windows = useRef(new Map<string, Map<string, ChannelHistory>>());
+  const [pageState, setPageState] = useState<(HistoryWindow & {
+    roomId: string; channelId: string; loadingOlder: boolean; olderError?: Error;
+  }) | null>(null);
   const [historyVersion, renewHistory] = useReducer((version: number) => version + 1, 0);
   // Invalidate synchronously: React can batch both legs of A -> B -> A.
+  const summaryWriteVersion = useRef(0);
+  // A create followed by a clear can leave the same visible revision as before.
+  const summaryGenerations = useRef(new Map<string, number>());
+  const advanceSummary = (id: string) => {
+    const generations = summaryGenerations.current;
+    generations.set(id, (generations.get(id) ?? 0) + 1);
+  };
   const leaveRoom = useCallback(() => {
+    summaryWriteVersion.current += 1;
     if (!history.current) return;
     history.current.cancel();
     renewHistory();
   }, []);
   const [selectedRoomId, renderSelection] = useState("");
   const selectedRoomRef = useRef("");
+  const [selectedChannelId, renderChannel] = useState("main");
+  const selectedChannelRef = useRef("main");
+  const selectRoomChannel = useCallback((roomId: string, channelId: string) => {
+    if (selectedRoomRef.current !== roomId || !channelId.trim() || selectedChannelRef.current === channelId) return;
+    // Abort both reads immediately, including a batched main → topic → main.
+    history.current?.cancel();
+    selectedChannelRef.current = channelId;
+    renderChannel(channelId);
+    renewHistory();
+  }, []);
   const setSelectedRoomId = useCallback((id: string) => {
     if (selectedRoomRef.current === id) return;
     leaveRoom();
     selectedRoomRef.current = id;
+    selectedChannelRef.current = "main";
+    renderChannel("main");
     renderSelection(id);
   }, [leaveRoom]);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
-  const [messageReads, setMessageReads] = useState(() => createResourceStore<{
-    before: Set<string>; items: ChatMessage[];
-  }>(async () => { throw new Error("No room selected"); }));
+  const [{ messages }, setMessages] = useReducer(updateRoomHistory, { messages: [], outcomes: new Map() });
+  const [messageReads, setMessageReads] = useState(() => createResourceStore<{ items: ChatMessage[] }>(
+    async () => { throw new Error("No room selected"); }
+  ));
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
+  // Queue tracks snapshot membership. Keep receipts for loaded history even
+  // when the global delivery window no longer contains those IDs.
+  const receipts = useRef(new Map<string, DeliveryRecord>());
+  // A history page can contain receipts outside the global queue window.
+  // They belong to the loaded messages without changing queue membership.
+  const rememberMessageReceipts = useCallback((message: ChatMessage) => {
+    for (const row of message.deliveries ?? []) {
+      if (row.message_id !== message.id || row.room_id !== message.room_id) continue;
+      receipts.current.set(row.id, newerDelivery(receipts.current.get(row.id), row));
+    }
+  }, []);
+  // An ID lookup can land far outside the paged window. Retain its message
+  // and receipts for stop/WS updates without advancing either history cursor.
+  const rememberLocatedMessage = useCallback((message: ChatMessage) => {
+    const id = message.room_id;
+    if (scopeId !== getScopeId() || id !== selectedRoomRef.current || !message.id.trim()) return;
+    rememberMessageReceipts(message);
+    roomStore.reconcile(id, [message]);
+    setMessages(previous => mergeRoomPage(previous, id, [message], "latest"));
+  }, [scopeId, rememberMessageReceipts, roomStore]);
+  const mergeDeliveries = useCallback((rows: DeliveryRecord[], snapshot: boolean) => {
+    setMessages({ deliveries: rows });
+    const updates = new Map<string, DeliveryRecord>();
+    for (const row of rows) {
+      const latest = newerDelivery(receipts.current.get(row.id), row);
+      receipts.current.set(row.id, latest);
+      updates.set(row.id, latest);
+    }
+    setDeliveries(prev => {
+      if (snapshot) return [...updates.values()];
+      const existing = new Set(prev.map(row => row.id));
+      return [
+        ...[...updates.values()].filter(row => !existing.has(row.id)),
+        ...prev.map(d => updates.get(d.id) ?? d),
+      ];
+    });
+  }, []);
+  const roomDeliveries = useMemo(() => {
+    const ids = new Set(messages.filter(m => m.room_id === selectedRoomId).map(m => m.id));
+    return [...receipts.current.values()].filter(d => d.room_id === selectedRoomId && ids.has(d.message_id));
+  }, [deliveries, messages, selectedRoomId]);
+  useLayoutEffect(() => {
+    const loaded = new Set(messages.map(m => m.id));
+    const listed = new Set(deliveries.map(d => d.id));
+    for (const [id, row] of receipts.current) {
+      if (!listed.has(id) && !loaded.has(row.message_id)) receipts.current.delete(id);
+    }
+  }, [messages, deliveries]);
   const [goalSync] = useState(createGoalSync);
   const [goals, setGoals] = useState<GoalDetail[]>([]);
   const [schedules, setSchedules] = useState<ScheduledTask[]>([]);
@@ -213,7 +328,15 @@ export function useDesktopController(scopeId: number) {
       }
     }
     if (removed.size) {
-      setMessages(prev => prev.filter(message => !removed.has(message.room_id)));
+      for (const id of removed) {
+        interactions.delete(id);
+        windows.current.delete(id);
+        summaryGenerations.current.delete(id);
+      }
+      for (const [id, row] of receipts.current) {
+        if (removed.has(row.room_id)) receipts.current.delete(id);
+      }
+      setMessages({ removed });
       setApprovalAlerts(prev => prev.filter(alert => !alert.room_id || !removed.has(alert.room_id)));
     }
     setRooms(next);
@@ -223,7 +346,7 @@ export function useDesktopController(scopeId: number) {
     setSelectedRoomId(fallback);
     setRoute(prev => prev.tab === "rooms" && prev.roomId !== undefined && prev.roomId !== fallback
       ? { tab: "rooms", roomId: fallback } : prev);
-  }, [roomStore, setRooms, setSelectedRoomId]);
+  }, [roomStore, setRooms, setSelectedRoomId, interactions]);
   const [togglingPause, setTogglingPause] = useState(false);
   const [deliveryLock] = useState(createDeliveryLock);
   const writes = useRef(new Set<string>());
@@ -555,6 +678,7 @@ export function useDesktopController(scopeId: number) {
         setHealth(h);
         if (current("pause")) setPaused(st.paused);
         setUptimeSecs(st.uptime_secs);
+        setLocalNodeId(st.local_node_id);
         if (current("peers")) {
           setPeers(st.peers);
           setPeersLoading(false);
@@ -567,7 +691,9 @@ export function useDesktopController(scopeId: number) {
           setIdleSleepMinutes(st.idle_sleep_minutes);
         }
         if (rms) replaceRooms(rms);
-        if (delivs && current("deliveries")) setDeliveries(delivs);
+        // An intervening WS update invalidates list membership, not the
+        // per-ID evidence for other targets in that HTTP response.
+        if (delivs) mergeDeliveries(delivs, current("deliveries"));
         if (gls && current("goals")) setGoals(goalSync.snapshot(gls));
         if (pendingApprovals && current("approvals")) setApprovals(pendingApprovals);
         setOnline(true);
@@ -629,7 +755,7 @@ export function useDesktopController(scopeId: number) {
         }
       }
     },
-    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, refreshModules, goalSync]
+    [markRead, replaceRooms, scopeId, refreshFederation, refreshSchedules, refreshModules, goalSync, mergeDeliveries]
   );
 
   // An initial WS snapshot can retire the bootstrap poll before it supplied
@@ -642,6 +768,7 @@ export function useDesktopController(scopeId: number) {
         if (controller.signal.aborted || scopeId !== getScopeId()) return;
         setHealth(info);
         setUptimeSecs(state.uptime_secs);
+        setLocalNodeId(state.local_node_id);
       })
       .catch(() => { /* The next passive poll retries metadata. */ });
     return () => controller.abort();
@@ -649,65 +776,138 @@ export function useDesktopController(scopeId: number) {
 
   // Only join reads within one visit. A reconnect snapshot also starts a
   // fresh visit, even if the room ID and online state never changed.
-  const readingRoom = activeTab === "rooms" && online && !sleeping;
+  const readingRoom = activeTab === "rooms" && online && !sleeping && !selectedChannelId.startsWith("draft:");
   useLayoutEffect(() => {
     markRead("messages", false);
-    if (!readingRoom || !selectedRoomId || scopeId !== getScopeId()) return;
+    if (!readingRoom || !selectedRoomId || scopeId !== getScopeId() ||
+        selectedRoomId !== selectedRoomRef.current || selectedChannelId !== selectedChannelRef.current) return;
+    const id = selectedRoomId;
+    const channelId = selectedChannelId;
     let active = true;
     let pending: AbortController | undefined;
-    const reads = createResourceStore(async (id) => {
-      if (!active || id !== selectedRoomId) throw new Error("Room selection changed");
-      pending = new AbortController();
-      const before = new Set(messagesRef.current.filter(m => m.room_id === id).map(m => m.id));
-      const items = await readWithDeadline(pending, signal => api.listRoomMessages(id, undefined, { signal }));
-      return { before, items };
+    let older: AbortController | undefined;
+    let olderError: Error | undefined;
+    const current = () => active && selectedRoomRef.current === id &&
+      selectedChannelRef.current === channelId && scopeId === getScopeId();
+    const channels = windows.current.get(id) ?? new Map<string, ChannelHistory>();
+    windows.current.set(id, channels);
+    const cache = channels.get(channelId) ?? {
+      bounds: { hasOlder: false, expanded: false }, confirmed: new Set<string>(),
+    };
+    channels.set(channelId, cache);
+    const { bounds, confirmed } = cache;
+    const publish = () => {
+      if (current()) setPageState({ ...bounds, roomId: id, channelId, loadingOlder: !!older, olderError });
+    };
+    publish();
+
+    function commit(page: RoomMessagePage, direction: PageDirection, limit: 100 | 500) {
+      const anchor = direction === "before" ? bounds.first : bounds.last;
+      const first = page[0]?.id;
+      const last = page.at(-1)?.id;
+      const next = direction === "before" ? first : last;
+      if (page.some(m => !m.id.trim() || m.room_id !== id || (m.channel_id ?? "main") !== channelId) ||
+          (page.has_more && !next) ||
+          (direction !== "latest" && next && confirmed.has(next))) {
+        throw new Error("Invalid or repeated room history cursor");
+      }
+      if (page.length) {
+        for (const row of page) {
+          confirmed.add(row.id);
+          rememberMessageReceipts(row);
+        }
+        roomStore.reconcile(id, page);
+        setMessages(prev => mergeRoomPage(prev, id, page, direction, anchor));
+      }
+      // A short legacy poll can finish after the user expanded to 500.
+      if (limit === 100 && bounds.legacyLimit === 500 && page.has_more === undefined) return;
+      if (direction !== "after") {
+        bounds.first = first ?? bounds.first;
+        bounds.hasOlder = page.has_more ?? (limit === 100 && page.length >= limit);
+        bounds.legacyLimit = page.has_more === undefined ? limit : undefined;
+        bounds.expanded ||= direction === "before" || limit === 500;
+      }
+      if (direction !== "before") bounds.last = last ?? bounds.last;
+      publish();
+    }
+
+    const reads = createResourceStore(async (key) => {
+      if (!current() || key !== id) throw new Error("Room selection changed");
+      const items: ChatMessage[] = [];
+      do {
+        const tail = bounds.last;
+        const after = bounds.legacyLimit ? undefined : tail;
+        pending = new AbortController();
+        const limit = bounds.legacyLimit === 500 ? 500 : undefined;
+        const page = await readWithDeadline(pending, signal =>
+          api.listRoomMessages(id, limit, { signal, channel_id: channelId, after_message_id: after }));
+        if (!current()) throw new Error("Room selection changed");
+        // A Hub downgrade can silently ignore cursor parameters.
+        const advancing = !!after && page.has_more !== undefined;
+        commit(page, advancing ? "after" : "latest", limit ?? 100);
+        items.push(...page);
+        if (!limit && page.has_more === undefined && page.length >= 100 && tail &&
+            !page.some(m => m.id === tail)) {
+          // Missing overlap on an old Hub. Keep this window even if the
+          // single bounded recovery read fails or still leaves a gap.
+          await loadOlder();
+        }
+        if (!advancing || !page.has_more) break;
+      } while (current());
+      roomStore.expireBefore(Date.now() - ROOM_STREAM_IDLE_MS);
+      return { items };
     }, snapshot => snapshot.items.length === 0);
     setMessageReads(reads);
-    const accept = () => {
-      if (!active || selectedRoomRef.current !== selectedRoomId || scopeId !== getScopeId()) return;
-      const { status, data, refreshing } = reads.getSnapshot(selectedRoomId);
-      if (refreshing || status === "loading") return;
-      markRead("messages", status === "error");
-      if (status === "error" || !data) return;
-      roomStore.reconcile(selectedRoomId, data.items);
-      roomStore.expireBefore(Date.now() - ROOM_STREAM_IDLE_MS);
-      // Read pending React updates here so a WS push batched with the HTTP
-      // completion is retained exactly once, even before the next render.
-      const fetched = new Map(data.items.map((m) => [m.id, m]));
-      setMessages((prev) => [
-        ...prev.filter((m) => m.room_id !== selectedRoomId),
-        ...fetched.values(),
-        ...prev.filter((m) =>
-          m.room_id === selectedRoomId && !data.before.has(m.id) && !fetched.has(m.id)
-        ),
-      ]);
-    };
-    const unsubscribe = reads.subscribe(selectedRoomId, accept);
-    const refresh = () => { void reads.refresh(selectedRoomId); };
+    const unsubscribe = reads.subscribe(id, () => {
+      if (!current()) return;
+      const { status, refreshing } = reads.getSnapshot(id);
+      if (!refreshing && status !== "loading") markRead("messages", status === "error");
+    });
+    async function loadOlder() {
+      if (!current() || older || !bounds.hasOlder || !bounds.first) return;
+      const before = bounds.legacyLimit ? undefined : bounds.first;
+      older = new AbortController();
+      olderError = undefined;
+      publish();
+      try {
+        const page = await readWithDeadline(older, signal =>
+          api.listRoomMessages(id, before ? 100 : 500, { signal, channel_id: channelId, before_message_id: before }));
+        if (!current()) return;
+        commit(page, before && page.has_more !== undefined ? "before" : "latest", before ? 100 : 500);
+      } catch (cause) {
+        olderError = cause instanceof Error ? cause : new Error(String(cause));
+      } finally {
+        older = undefined;
+        publish();
+      }
+    }
+    const refresh = () => { void reads.refresh(id); };
     const cancel = () => {
       if (!active) return;
       active = false;
       history.current = null;
       unsubscribe();
       pending?.abort();
+      older?.abort();
       reads.dispose();
     };
-    history.current = { id: selectedRoomId, refresh, cancel };
+    history.current = { id, channelId, refresh, cancel, loadOlder };
     const detach = subscribeScope(cancel);
     refresh();
     return () => { detach(); cancel(); };
-  }, [readingRoom, selectedRoomId, historyVersion, scopeId, roomStore, markRead]);
+  }, [readingRoom, selectedRoomId, selectedChannelId, historyVersion, scopeId, roomStore, markRead, rememberMessageReceipts]);
+
+  const loadOlder = useCallback(async () => {
+    if (history.current?.id === selectedRoomId && history.current.channelId === selectedChannelId) {
+      await history.current.loadOlder();
+    }
+  }, [selectedRoomId, selectedChannelId]);
+  const roomHistory = readingRoom && pageState?.roomId === selectedRoomId && pageState.channelId === selectedChannelId
+    ? { ...pageState, loadOlder } : undefined;
 
   function applyDelivery(delivery: DeliveryRecord) {
     revision.current.deliveries++;
-    setDeliveries(prev => {
-      const idx = prev.findIndex(d => d.id === delivery.id);
-      if (idx === -1) return [delivery, ...prev];
-      if (prev[idx].updated_at > delivery.updated_at) return prev;
-      const next = [...prev];
-      next[idx] = delivery;
-      return next;
-    });
+    mergeDeliveries([delivery], false);
   }
 
   // A control response and its WS echo can arrive in either order.
@@ -773,9 +973,9 @@ export function useDesktopController(scopeId: number) {
         setPeersLoading(false);
         setPeersError(null);
         setSessions(snap.sessions);
-        replaceRooms(snap.rooms);
+        replaceRooms(mergeRoomList(snap.rooms, roomsRef.current, new Map()));
         setRoomRead({ status: snap.rooms.length ? "ready" : "empty", refreshing: false, error: null });
-        setDeliveries(snap.deliveries);
+        mergeDeliveries(snap.deliveries, true);
         if (snap.schedules) {
           rev.schedules++;
           scheduleRequest.current?.controller.abort();
@@ -843,13 +1043,17 @@ export function useDesktopController(scopeId: number) {
       case "room_updated": {
         const room = parsed.payload;
         refreshInFlightRef.current?.rooms.set(room.id, "replace");
-        setRooms((prev) => {
-          const idx = prev.findIndex((r) => r.id === room.id);
-          if (idx === -1) return [room, ...prev];
-          const next = [...prev];
-          next[idx] = room;
-          return next;
-        });
+        const next = [...roomsRef.current];
+        const idx = next.findIndex(r => r.id === room.id);
+        if (idx !== -1 && compareRoomSummary(room, next[idx]) <= 0) {
+          // Even an old summary can arrive with a newer title or activity time.
+          next[idx] = withRoomSummary(room, next[idx]);
+        } else {
+          advanceSummary(room.id);
+          if (idx === -1) next.unshift(room);
+          else next[idx] = room;
+        }
+        setRooms(next);
         break;
       }
       case "room_deleted": {
@@ -858,12 +1062,19 @@ export function useDesktopController(scopeId: number) {
         replaceRooms(roomsRef.current.filter(r => r.id !== deletedId), deletedId);
         break;
       }
+      case "message_updated":
       case "message_created": {
         const msg = parsed.payload;
+        rememberMessageReceipts(msg);
         const changes = refreshInFlightRef.current?.rooms;
         if (changes && !changes.has(msg.room_id)) changes.set(msg.room_id, "activity");
         setMessages((prev) => {
-          if (prev.some((m) => m.room_id === msg.room_id && m.id === msg.id)) return prev;
+          const index = prev.findIndex(m => m.room_id === msg.room_id && m.id === msg.id);
+          if (index >= 0) {
+            const next = prev.slice();
+            next[index] = mergeRoomMessage(prev[index], msg);
+            return next;
+          }
           return [...prev, msg];
         });
         setRooms((prev) => {
@@ -1285,6 +1496,7 @@ export function useDesktopController(scopeId: number) {
   async function changeDelivery(id: string, action: (id: string) => Promise<DeliveryRecord>) {
     // Both room views and Queue already hold deliveryLock for this ID.
     if (!online || sleeping || scopeId !== getScopeId()) return;
+    if (activeTab === "rooms") requireInteraction(receipts.current.get(id)?.room_id ?? "");
     const result = await action(id);
     if (scopeId !== getScopeId()) return;
     // A parallel delivery can finish while the first one's refresh is in flight.
@@ -1341,6 +1553,41 @@ export function useDesktopController(scopeId: number) {
     await refreshAll();
   };
 
+  const writeRoomSummary = async (id: string, action: "put" | "delete", request: () => Promise<Room>) => {
+    const version = ++summaryWriteVersion.current;
+    const generation = summaryGenerations.current.get(id);
+    const isCurrent = () => scopeId === getScopeId() && version === summaryWriteVersion.current && selectedRoomRef.current === id;
+    const before = roomsRef.current.find(room => room.id === id);
+    let result: Room;
+    try {
+      result = await request();
+    } catch (reason) {
+      if (!isCurrent()) return;
+      throw reason;
+    }
+    if (!isCurrent() || generation !== summaryGenerations.current.get(id)) return;
+    if (!rows.room(result) || result.id !== id || (action === "put") !== Boolean(result.summary)) {
+      throw new Error(getRoomSummaryMessages(resolvedLocale).notConfirmed);
+    }
+    const current = roomsRef.current.find(room => room.id === id);
+    if (!current || !before || compareRoomSummary(current, before) !== 0) return;
+    // A confirmed DELETE on older hubs has no clear revision, unlike a versioned WS clear.
+    const legacyClear = action === "delete" && result.summary_rev === undefined &&
+      (current.authority_epoch ?? 0) === (result.authority_epoch ?? 0);
+    if (!legacyClear && compareRoomSummary(result, current) <= 0) return;
+    advanceSummary(id);
+    refreshInFlightRef.current?.rooms.set(id, "replace");
+    const next = current === before ? result : {
+      ...withRoomSummary(current, result), updated_at: Math.max(current.updated_at, result.updated_at),
+    };
+    setRooms(prev => prev.map(room => room.id === id ? next : room));
+  };
+
+  const handlePutRoomSummary = (id: string, body: RoomSummaryWriteRequest) =>
+    writeRoomSummary(id, "put", () => api.putRoomSummary(id, body));
+  const handleDeleteRoomSummary = (id: string, baseRev: number) =>
+    writeRoomSummary(id, "delete", () => api.deleteRoomSummary(id, baseRev));
+
   const handleCreateRoom = async (req: CreateRoomRequest): Promise<Room> => {
     const result = await api.createRoom(req);
     if (scopeId !== getScopeId()) return result;
@@ -1360,13 +1607,81 @@ export function useDesktopController(scopeId: number) {
     return result;
   };
 
-  const handleSendRoomMessage = async (
-    roomId: string,
-    body: SendMessageRequest,
-  ): Promise<SendMessageResponse> => {
-    const result = await api.sendRoomMessage(roomId, body);
-    if (scopeId !== getScopeId()) return result;
-    if (history.current?.id === roomId) history.current.refresh();
+  function requireInteraction(id: string) {
+    const room = roomsRef.current.find(r => r.id === id);
+    if (scopeId !== getScopeId() || !onlineRef.current || sleepingRef.current || !hasAdminToken() ||
+        selectedRoomRef.current !== id || !room || room.archived || !interactions.get(id)?.getSnapshot().enabled) {
+      throw new Error(getTimelineV2Labels(resolvedLocale).human.readOnly);
+    }
+    return room;
+  }
+
+  // The feature-flagged legacy room route cannot provide a confirmed human plan.
+  const handleSendRoomMessage = async (_roomId: string, _body: SendMessageRequest) => {
+    throw new Error(getTimelineV2Labels(resolvedLocale).human.readOnly);
+  };
+
+  const handlePreviewHumanMessage = async (id: string, body: HumanMessageRequest, signal: AbortSignal) => {
+    requireInteraction(id);
+    return api.previewHumanMessage(id, body, signal);
+  };
+
+  const handleStopRequest = async (roomId: string, requestId: string) => {
+    requireInteraction(roomId);
+    const key = `stop:${requestId}`;
+    if (writes.current.has(key)) throw new Error(getTimelineV2Labels(resolvedLocale).control.pending);
+    writes.current.add(key);
+    try {
+      const result = await api.stopRequest(requestId);
+      if (result.deliveries.some(d => d.room_id !== roomId)) throw new Error("Unexpected room in stop response");
+      if (scopeId === getScopeId() && interactions.has(roomId)) {
+        revision.current.deliveries++;
+        mergeDeliveries(result.deliveries, false);
+        setMessages(prev => prev.map(message =>
+          message.room_id === roomId && message.request_id === requestId
+            ? { ...message, request_stopped: true } : message));
+        void refreshAll();
+      }
+      return result;
+    } finally {
+      writes.current.delete(key);
+    }
+  };
+
+  const handleRoomPause = async (roomId: string, next: boolean) => {
+    requireInteraction(roomId);
+    const key = `room-pause:${roomId}`;
+    if (writes.current.has(key)) throw new Error(getTimelineV2Labels(resolvedLocale).control.pending);
+    writes.current.add(key);
+    try {
+      const result = await (next ? api.pauseRoom(roomId) : api.resumeRoom(roomId));
+      if (scopeId !== getScopeId()) return;
+      interactions.get(roomId)?.setPaused(result.paused);
+      void refreshAll();
+    } finally {
+      writes.current.delete(key);
+    }
+  };
+
+  const handleSendHumanMessage = async (
+    roomId: string, body: HumanMessageRequest, members: string, signal: AbortSignal,
+  ) => {
+    const room = requireInteraction(roomId);
+    // Recheck local, fresh and current membership while the same operation
+    // is in flight. The Hub also checks the preview fingerprint at commit.
+    const fresh = (await api.listRooms({ signal })).find(r => r.id === roomId);
+    signal.throwIfAborted();
+    const current = requireInteraction(roomId);
+    const state = interactions.get(roomId)?.forOperation(body.op_id)?.getSnapshot();
+    if (!fresh || fresh.archived || ![room, fresh, current].every(r => memberKey(r) === members) ||
+        !state?.sending || state.draft.op_id !== body.op_id || !body.preview_fingerprint?.trim()) {
+      void refreshAll();
+      throw new Error(getTimelineV2Labels(resolvedLocale).human.changed);
+    }
+    const result = await api.sendHumanMessage(roomId, body);
+    if (scopeId !== getScopeId()) throw new Error("Desktop connection changed");
+    for (const delivery of result.deliveries) applyDelivery(delivery);
+    if (history.current?.id === roomId && history.current.channelId === result.channel_id) history.current.refresh();
     void refreshAll();
     return result;
   };
@@ -1438,7 +1753,7 @@ export function useDesktopController(scopeId: number) {
 
   return {
     desktop, activeTab, navigate, tauriEnv, isMacTauri, showWebUnlockCard, unlock,
-    health, online, authSyncing, reconnecting, paused, sleeping, uptimeSecs, failedReads,
+    health, online, authSyncing, reconnecting, paused, sleeping, uptimeSecs, localNodeId, failedReads,
     togglingPause, handleTogglePause, idleSleepMinutes, sleepBusy, powerError,
     onChangeIdleSleepMinutes: (minutes: number) => changePower(() => api.setSleepConfig(minutes)),
     onSleepDaemon: () => changePower(() => api.sleepDaemon(false)),
@@ -1448,8 +1763,10 @@ export function useDesktopController(scopeId: number) {
     handleInstallModule, handleUpdateModule, handleUninstallModule, handleToggleModuleEnabled,
     peers, peersLoading, peersError, visiblePeers, peersOnlineCount, peerAvatars, harnesses, sessions, federationStatus,
     rooms, selectedRoomId, messages, deliveries, currentRoomGoal, roomStore, approvalAlerts, approvals,
-    roomRead: { ...roomRead, retry: refreshAll }, messageReads,
+    roomRead: { ...roomRead, retry: refreshAll }, messageReads, roomHistory, roomDeliveries,
     handleUpdateRoom, handleDeleteRoom, handleCreateRoom, handleSendRoomMessage,
+    interactionFor, selectRoomChannel, rememberLocatedMessage, handlePreviewHumanMessage, handleSendHumanMessage, handleStopRequest, handleRoomPause,
+    handlePutRoomSummary, handleDeleteRoomSummary,
     handleResolveApproval,
     handleCreateWorktree, handleSavePeer, handleDeletePeer,
     goals, selectedGoalId, handleCreateGoal, handleCreateRoomGoal, handleControlGoal, handleDeleteGoal,

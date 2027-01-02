@@ -1,3 +1,4 @@
+import "../../tests/ui/shared/reactInputHost";
 import { renderToStaticMarkup } from "react-dom/server";
 import { act } from "react";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";

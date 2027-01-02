@@ -9,6 +9,7 @@ import type { ChatMessage, CreateScheduleRequest, MessageSearchHit, Room, Schedu
 import { getComposerMessages, NewRoomDialog, type ComposerRoom, type CreateRoomPayload } from "../../composer";
 import type { RoomStore } from "../../stream/view";
 import { FirstMessageError, useFirstMessage } from "../../useFirstMessage";
+import { roomBinding, useRoomDraft } from "../../useRoomDraft";
 import { createDeliveryLock } from "../model";
 import { buildRoomSchedulePrefill } from "../../schedulePrefill";
 import { ScheduleDialog } from "../../../schedules/ScheduleDialog";
@@ -67,7 +68,7 @@ function Workspace(props: RoomsPageProps) {
   const [showArchived, setArchived] = useViewState("rooms", "showArchived", false);
   const [directory, setDirectory] = useState(!id);
   const { sendFirst, failedText } = useFirstMessage(id, onSendRoomMessage);
-  const [creating, setCreating] = useState(false);
+  const { draft, open: openRoomDraft, close: closeRoomDraft } = useRoomDraft(route, navigate);
   const [replies, setReplies] = useState(() => new Map<string, ChatMessage>());
   const replyTo = replies.get(id);
   const onReply = useCallback((message: ChatMessage) => {
@@ -147,7 +148,7 @@ function Workspace(props: RoomsPageProps) {
       <div className={styles.directoryActions}>
         <h2>{directoryTitle}</h2>
         {onCreateRoom && <Button disabled={!canChat} title={canChat ? undefined : labels.offline}
-          onClick={() => setCreating(true)}>
+          onClick={() => openRoomDraft("")}>
           <MessageSquarePlus size={15} aria-hidden />{composer.newRoom}
         </Button>}
       </div>
@@ -250,13 +251,14 @@ function Workspace(props: RoomsPageProps) {
       labels={{ primary: directoryTitle, secondary: labels.timeline }}
       activePane={directory ? "primary" : "secondary"}
       onPaneChange={pane => setDirectory(pane === "primary")} />
-    {onCreateRoom && creating && <NewRoomDialog open onOpenChange={setCreating}
+    {onCreateRoom && draft && <NewRoomDialog open onOpenChange={open => { if (!open) closeRoomDraft(); }}
+      defaultCwd={draft.workspace}
       peers={peers} sessions={sessions} locale={composerLocale} error={canChat ? undefined : labels.offline}
       onCreateRoom={async payload => {
         if (!canChat) throw new Error(labels.offline);
-        const createdRoomId = await onCreateRoom(payload);
+        const createdRoomId = await onCreateRoom({ ...payload, ...roomBinding(draft, payload) });
         if (typeof createdRoomId === "string" && createdRoomId) {
-          setCreating(false);
+          closeRoomDraft();
           select(createdRoomId);
           void sendFirst(createdRoomId, payload.first_message);
         }

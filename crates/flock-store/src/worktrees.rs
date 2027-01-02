@@ -61,7 +61,16 @@ impl FlockStore {
     }
 
     pub fn peer_worktree_id(&self, room: &str, peer: &str) -> Result<Option<String>> {
-        self.lock_conn()?
+        let conn = self.lock_conn()?;
+        Self::peer_worktree_id_on(&conn, room, peer)
+    }
+
+    pub(super) fn peer_worktree_id_on(
+        conn: &Connection,
+        room: &str,
+        peer: &str,
+    ) -> Result<Option<String>> {
+        conn
             .query_row(
                 "SELECT worktree_id FROM room_peer_worktrees WHERE room_id=?1 AND peer_id=?2",
                 params![room, peer],

@@ -11,6 +11,28 @@
  *
  * @module dsh-plugin-flock/services
  */
+function usageFromFrame(value) {
+    if (!value || typeof value !== 'object')
+        return undefined;
+    const raw = value;
+    const count = (...names) => {
+        for (const name of names) {
+            const n = raw[name];
+            if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)
+                return n;
+        }
+        return 0;
+    };
+    const input_tokens = count('inputTokens', 'input_tokens', 'prompt_tokens', 'input');
+    const output_tokens = count('outputTokens', 'output_tokens', 'completion_tokens', 'output');
+    const cache_read_tokens = count('cacheReadTokens', 'cache_read_tokens', 'cacheRead');
+    const cache_write_tokens = count('cacheWriteTokens', 'cache_write_tokens', 'cacheWrite');
+    const total_tokens = count('totalTokens', 'total_tokens', 'total') ||
+        (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens);
+    if (!total_tokens)
+        return undefined;
+    return { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens };
+}
 const ERROR_FRAME_TYPES = new Set(['error', 'abort', 'aborted', 'failed', 'cancelled', 'canceled']);
 function extractFrameErrorMessage(rec, fallbackType) {
     const err = rec.error ?? rec.reason ?? rec.message;
@@ -84,6 +106,9 @@ export function readStreamFrame(payload) {
     if (typeof frame !== 'object' || frame === null)
         return withId;
     const record = frame;
+    const usage = usageFromFrame(record.usage ?? (record.type === 'usage' ? record : undefined));
+    if (usage)
+        withId.usage = usage;
     if (record.type === 'end')
         return { ...withId, completed: true };
     if (record.type === 'start') {
@@ -112,6 +137,9 @@ export function readStreamFrame(payload) {
     const item = chunk;
     const chunkType = String(item.type);
     const observed = { ...withId, chunkType };
+    const chunkUsage = usageFromFrame(item.usage ?? (chunkType === 'usage' ? item : undefined));
+    if (chunkUsage)
+        observed.usage = chunkUsage;
     switch (chunkType) {
         case 'text-delta': {
             const text = typeof item.text === 'string'

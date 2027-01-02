@@ -28,6 +28,12 @@ export function getTotalTokens(usage: MessageTokenUsage): number {
   );
 }
 
+// A stored return can acquire an estimate and then a provider measurement.
+// Replayed projections may arrive in either order, including a zero placeholder.
+export function usageRank(usage?: MessageTokenUsage | null) {
+  return !usage || !getTotalTokens(usage) ? 0 : usage.estimated ? 1 : 2;
+}
+
 export function formatCompactTokens(tokens: number): string {
   const safe = Number.isFinite(tokens) && tokens > 0 ? Math.round(tokens) : 0;
   if (safe < 1000) return String(safe);

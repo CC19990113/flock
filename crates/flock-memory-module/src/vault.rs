@@ -15,13 +15,33 @@ pub mod conflicts;
 mod journal;
 pub mod learning;
 pub mod migration;
+mod refinement;
+pub use refinement::vault_consolidate;
+
+use crate::{
+    embed::{self, EmbeddingConfig, EmbeddingConfigUpdate, ModelCatalog, ModelManager},
+    refiner::{self, FlockAgentConfig, LocalModelConfig, MemoryRefiner, RefinerConfigUpdate, RefinerFeatures, RefinerMode},
+};
+use crate::semantic;
 
 /// Runtime paths backing the standalone Memory v2 HTTP routes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MemoryState {
     pub home: PathBuf,
     pub memory_dir: PathBuf,
-    pub sessiongraph_db: PathBuf,
+    pub sessiongraph_db: Option<PathBuf>,
+    pub model_manager: ModelManager,
+    pub backfill: semantic::BackfillJobs,
+}
+
+impl std::fmt::Debug for MemoryState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryState")
+            .field("home", &self.home)
+            .field("memory_dir", &self.memory_dir)
+            .field("sessiongraph_db", &self.sessiongraph_db)
+            .finish()
+    }
 }
 
 use axum::{
@@ -35,7 +55,7 @@ use axum::{
         header::{ETAG, IF_MATCH},
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use flock_core::now_unix_ms;
 use flock_sessiongraph::vault::{self, MemoryMetadata, MemoryScope, MemoryType, MemoryVault};
@@ -229,6 +249,10 @@ pub struct ConsolidateReport {
     #[serde(alias = "indexBytes")]
     pub index_bytes: usize,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    vector_delete_keys: Vec<String>,
+    #[serde(skip)]
+    refinement_notes: refinement::ConsolidationNotes,
 }
 
 impl ConsolidateReport {
@@ -300,6 +324,236 @@ pub struct MaintenanceReport {
     pub warnings: Vec<String>,
     #[serde(flatten)]
     pub request: MaintenanceRequest,
+}
+
+#[derive(Serialize)]
+struct EmbeddingStatusResponse {
+    #[serde(flatten)]
+    config: EmbeddingConfig,
+    #[serde(flatten)]
+    status: semantic::RuntimeStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EmbeddingCatalogResponse {
+    models: Vec<embed::ModelSpec>,
+    mirrors: Vec<embed::MirrorPreset>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingBackfillRequest {
+    target: EmbeddingBackfillTarget,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EmbeddingBackfillTarget {
+    Vault,
+    History,
+    All,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RefinerLocalModelUpdate {
+    timeout_secs: Option<u64>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    clear_api_key: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RefinerUpdateRequest {
+    mode: RefinerMode,
+    features: RefinerFeatures,
+    local_model: Option<RefinerLocalModelUpdate>,
+    flock_agent: Option<FlockAgentConfig>,
+}
+
+async fn embedding_status(
+    State(state): State<Arc<MemoryState>>,
+) -> Result<Json<EmbeddingStatusResponse>> {
+    let (config, status) = semantic::runtime_status(
+        &state.home, VaultStore::from_state(&state), &state.model_manager, &state.backfill
+    ).await.map_err(MemoryError::bad)?;
+    Ok(Json(EmbeddingStatusResponse {config, status}))
+}
+
+async fn embedding_catalog(
+    State(state): State<Arc<MemoryState>>,
+) -> Result<Json<EmbeddingCatalogResponse>> {
+    let catalog = ModelCatalog::default();
+    let mut models = catalog.entries().to_vec();
+    state
+        .model_manager
+        .populate_installed(&mut models)
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    Ok(Json(EmbeddingCatalogResponse {
+        models,
+        mirrors: embed::mirror_presets().to_vec(),
+    }))
+}
+
+async fn embedding_config(
+    State(state): State<Arc<MemoryState>>,
+    payload: Payload<EmbeddingConfigUpdate>,
+) -> Result<Response> {
+    let Json(update) = payload.map_err(invalid_json)?;
+    if update == EmbeddingConfigUpdate::default() {
+        return Err(MemoryError::bad("No embedding settings supplied"));
+    }
+    let writer = state.clone();
+    blocking(move || embed::apply_update(&writer.home, &writer.memory_dir, &update)
+        .map_err(|err| MemoryError::bad(err.to_string()))).await?;
+    state.backfill.wake();
+    embedding_status(State(state)).await.map(|Json(value)| Json(value).into_response())
+}
+
+async fn embedding_download(
+    State(state): State<Arc<MemoryState>>,
+    payload: Payload<embed::DownloadRequest>,
+) -> Result<Json<embed::DownloadProgress>> {
+    let Json(request) = payload.map_err(invalid_json)?;
+    state.model_manager.start_install(&ModelCatalog::default(), &request)
+        .map(Json).map_err(model_error)
+}
+
+fn model_error(err: embed::EmbedError) -> MemoryError {
+    match err {
+        embed::EmbedError::Busy => MemoryError::conflict(err.to_string()),
+        _ => MemoryError::bad(err.to_string()),
+    }
+}
+
+async fn embedding_model_delete(
+    State(state): State<Arc<MemoryState>>,
+    id: std::result::Result<Path<String>, PathRejection>,
+) -> Result<Json<serde_json::Value>> {
+    let Path(id) = id.map_err(|_| MemoryError::bad("invalid model id"))?;
+    blocking(move || {
+        state.model_manager.delete_model(&id).map_err(model_error)?;
+        Ok(Json(json!({"deleted": true, "model_id": id})))
+    }).await
+}
+
+async fn embedding_backfill(
+    State(state): State<Arc<MemoryState>>,
+    payload: Payload<EmbeddingBackfillRequest>,
+) -> Result<Json<serde_json::Value>> {
+    let Json(request) = payload.map_err(invalid_json)?;
+    let config = embed::load_optional_config(&state.memory_dir)
+        .map_err(|e| MemoryError::bad(e.to_string()))?
+        .ok_or_else(|| MemoryError::bad("Save embedding configuration before backfill"))?;
+    if !config.enabled {
+        return Err(MemoryError::bad("Embeddings are disabled"));
+    }
+    let vault = !matches!(request.target, EmbeddingBackfillTarget::History);
+    let history = !matches!(request.target, EmbeddingBackfillTarget::Vault)
+        && config.history_enabled();
+    if !vault && !history {
+        return Err(MemoryError::bad("Select history workspaces before backfill"));
+    }
+    if history && !state.sessiongraph_db.as_deref().is_some_and(FsPath::is_file) {
+        return Err(MemoryError::bad("No associated SessionGraph index"));
+    }
+    let job = state.backfill.reserve(vault, history)
+        .ok_or_else(|| MemoryError::conflict("An embedding pass is already running"))?;
+    tokio::spawn(async move {
+        job.run(&state, config).await;
+    });
+    Ok(Json(json!({"accepted": true, "vault": vault, "history": history})))
+}
+
+fn refiner_for(state: &MemoryState) -> MemoryRefiner {
+    MemoryRefiner::for_runtime(&state.home, &state.memory_dir)
+}
+
+pub(crate) fn schedule_note_vector_sync(state: &MemoryState, note: &VaultNote) {
+    if !state.memory_dir.join("embedding.json").is_file() {
+        return;
+    }
+    let Some(handle) = tokio::runtime::Handle::try_current().ok() else {
+        return;
+    };
+    let home = state.home.clone();
+    let root = state.memory_dir.clone();
+    let note = note.clone();
+    handle.spawn(async move {
+        let config = match embed::load_optional_config(&root) {
+            Ok(Some(config)) if config.enabled => config,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%error, note = %note.id, "embedding sync deferred after note publish");
+                return;
+            }
+        };
+        let backend = match semantic::EmbedProviderBackend::load(&home, &config).await {
+            Ok(backend) => backend,
+            Err(error) => {
+                tracing::warn!(%error, note = %note.id, "embedding backend unavailable after note publish");
+                return;
+            }
+        };
+        match semantic::sync_note_vector_with_backend(&root, &note, backend).await {
+            semantic::SyncOutcome::Pending => {
+                tracing::debug!(note = %note.id, "embedding sync pending after note publish");
+            }
+            semantic::SyncOutcome::Embedded | semantic::SyncOutcome::Skipped => {}
+        }
+    });
+}
+
+async fn refiner_config_get(
+    State(state): State<Arc<MemoryState>>,
+) -> Result<Json<refiner::RefinerConfigView>> {
+    refiner_for(&state)
+        .load_config()
+        .await
+        .map(Json)
+        .map_err(|err| MemoryError::bad(err.to_string()))
+}
+
+async fn refiner_config_put(
+    State(state): State<Arc<MemoryState>>,
+    payload: Payload<RefinerUpdateRequest>,
+) -> Result<Json<refiner::RefinerConfigView>> {
+    let Json(request) = payload.map_err(invalid_json)?;
+    let refiner = refiner_for(&state);
+    let current = refiner
+        .load_config()
+        .await
+        .map_err(|err| MemoryError::bad(err.to_string()))?;
+    let local_update = request.local_model.unwrap_or_default();
+    let local = LocalModelConfig {
+        endpoint: local_update
+            .endpoint
+            .unwrap_or(current.local_model.endpoint),
+        model: local_update.model.unwrap_or(current.local_model.model),
+        timeout_secs: local_update.timeout_secs.unwrap_or(current.local_model.timeout_secs),
+    };
+    let agent = request.flock_agent.unwrap_or(current.flock_agent);
+    let update = RefinerConfigUpdate {
+        mode: request.mode,
+        features: request.features,
+        local_model: local,
+        flock_agent: agent,
+        api_key: local_update.api_key,
+        clear_api_key: local_update.clear_api_key,
+    };
+    refiner
+        .save_config(update)
+        .await
+        .map(Json)
+        .map_err(|err| MemoryError::bad(err.to_string()))
+}
+
+async fn refiner_test(
+    State(state): State<Arc<MemoryState>>,
+) -> Result<Json<refiner::TestConnectionResult>> {
+    Ok(Json(refiner_for(&state).test_connection().await))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -624,6 +878,44 @@ fn read_vault_file(root: &FsPath, path: &FsPath) -> Result<Vec<u8>> {
 
 type Notes = BTreeMap<String, VaultNote>;
 
+fn normalize_context_query(q: &ContextQuery) -> Result<ContextQuery> {
+    let mut normalized = q.clone();
+    normalized.query = q.query.as_deref().map(|s| s.trim().to_owned());
+    if let Some(key) = q.workspace.as_deref().and_then(vault::project_id) {
+        normalized.workspace = Some(key);
+    }
+    validate(None, None, normalized.workspace.as_deref(), normalized.agent.as_deref())?;
+    Ok(normalized)
+}
+
+fn search_params(q: &ContextQuery, history: bool) -> Result<(ContextQuery, usize, Option<&str>)> {
+    if q.query.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(MemoryError::bad("query is required for Vault search"));
+    }
+    let normalized = normalize_context_query(q)?;
+    let limit = checked_limit(q.limit)?;
+    let workspace = if history {
+        Some(q.workspace.as_deref()
+            .filter(|ws| vault::project_id(ws).is_some() && !ws.ends_with(['/', '\\']))
+            .ok_or_else(|| MemoryError::bad(
+                "history requires an exact absolute workspace without a trailing separator",
+            ))?)
+    } else {
+        None
+    };
+    Ok((normalized, limit, workspace))
+}
+
+impl ContextQuery {
+    // Use the same normalized partitions as visible_in_context and VaultNote::key.
+    pub(crate) fn vector_prefixes(&self) -> impl Iterator<Item = String> + '_ {
+        [note_key("global", None, ""), note_key("shared", None, "")]
+            .into_iter()
+            .chain(self.workspace.iter().map(|ws| note_key("workspace", Some(ws), "")))
+            .chain(self.agent.iter().map(|id| note_key("agent", Some(id), "")))
+    }
+}
+
 fn visible_in_context(n: &VaultNote, q: &ContextQuery) -> bool {
     !n.draft
         && (n.workspace.is_none() || n.workspace == q.workspace)
@@ -795,7 +1087,10 @@ impl Image {
         }
         Ok(())
     }
-    fn read_scope(&mut self, root: &FsPath, dir: &FsPath, depth: u8, now: i64) -> Result<()> {
+    fn read_scope(
+        &mut self, root: &FsPath, dir: &FsPath, depth: u8, now: i64,
+        partition: Option<&str>,
+    ) -> Result<()> {
         check_path(root, dir)?;
         if !directory_exists(dir)? {
             return Ok(());
@@ -834,6 +1129,11 @@ impl Image {
                             .to_string_lossy()
                             .replace('\\', "/"),
                     );
+                    // Keep the directory names for alias checks, but do not
+                    // open indexes or note files belonging to other scopes.
+                    if partition.is_some_and(|wanted| name != wanted) {
+                        continue;
+                    }
                 }
                 if depth == 1 && !KINDS.contains(&name) {
                     if KINDS.iter().any(|kind| name.eq_ignore_ascii_case(kind)) {
@@ -843,7 +1143,7 @@ impl Image {
                     }
                     continue;
                 }
-                self.read_scope(root, &path, depth - 1, now)?;
+                self.read_scope(root, &path, depth - 1, now, None)?;
             } else if meta.is_file() && path.extension().is_some_and(|x| x == "md") {
                 if depth != 0 {
                     self.warnings.push(format!(
@@ -1193,8 +1493,8 @@ impl VaultStore {
     pub fn from_state(state: &MemoryState) -> Self {
         Self {
             root: state.memory_dir.clone(),
-            index_path: Some(state.sessiongraph_db.clone()),
-            room_db: Some(state.home.join("flock.db")),
+            index_path: state.sessiongraph_db.clone(),
+            room_db: (state.memory_dir == state.home.join("memory")).then(|| state.home.join("flock.db")),
         }
     }
 
@@ -1206,6 +1506,14 @@ impl VaultStore {
         {
             tracing::warn!(%error, "Markdown published, SQLite memory sync pending until next index");
             warnings.push(SYNC_PENDING.into());
+        }
+    }
+    fn delete_note_vectors(&self, keys: impl IntoIterator<Item = String>) {
+        // The vector cache belongs to the Vault, even without a SessionGraph DB.
+        for key in keys {
+            if let Err(error) = semantic::delete_note_vector(&self.root, &key) {
+                tracing::warn!(%error, note_key = %key, "embedding vector cleanup deferred");
+            }
         }
     }
     pub(crate) fn index_path(&self) -> Option<&FsPath> {
@@ -1236,6 +1544,17 @@ impl VaultStore {
         Ok(rolled_back)
     }
     fn with_image<T>(&self, write: bool, f: impl FnOnce(Image) -> Result<T>) -> Result<T> {
+        self.with_locked_image(write, None, f)
+    }
+
+    fn with_query_notes<T>(&self, q: &ContextQuery, f: impl FnOnce(&Notes) -> Result<T>) -> Result<T> {
+        self.with_locked_image(false, Some(q), |image| f(&image.notes))
+    }
+
+    fn with_locked_image<T>(
+        &self, write: bool, query: Option<&ContextQuery>, f: impl FnOnce(Image) -> Result<T>,
+    ) -> Result<T> {
+        debug_assert!(!write || query.is_none());
         let _lock = VAULT_LOCK
             .lock()
             .map_err(|_| MemoryError::internal("vault lock unavailable"))?;
@@ -1275,15 +1594,21 @@ impl VaultStore {
         if directory_exists(&self.root)? {
             image.read_index(&self.root, &self.root)?;
             for scope in SCOPES {
+                let partition = match (scope, query) {
+                    ("workspace", Some(q)) => q.workspace.as_deref(),
+                    ("agent", Some(q)) => q.agent.as_deref(),
+                    _ => None,
+                };
+                let named = matches!(scope, "workspace" | "agent");
+                if named && query.is_some() && partition.is_none() {
+                    continue;
+                }
                 image.read_scope(
                     &self.root,
                     &self.root.join(scope_dir(scope)),
-                    if matches!(scope, "workspace" | "agent") {
-                        2
-                    } else {
-                        1
-                    },
+                    if named { 2 } else { 1 },
                     now,
+                    partition,
                 )?;
             }
         }
@@ -1543,6 +1868,7 @@ impl VaultStore {
             &req.id,
         );
         let condition = condition.map(IfMatch::parse).transpose()?;
+        let mut vector_delete_keys = Vec::new();
         let mut saved = self.with_image(true, |old| {
             let mut before = old.notes.get(&key);
             // A conditional scope move requires an unambiguous source.
@@ -1590,12 +1916,16 @@ impl VaultStore {
             n.refresh()?;
             let mut next = old.notes.clone();
             if let Some(prior) = before {
+                if prior.key() != key || n.draft {
+                    vector_delete_keys.push(prior.key());
+                }
                 next.remove(&prior.key());
             }
             next.insert(key, n.clone());
             old.check_aliases(&next)?;
             self.commit_note(&old, next, n, &[])
         })?;
+        self.delete_note_vectors(vector_delete_keys);
         self.sync_after_publish(&mut saved.warnings);
         Ok(saved)
     }
@@ -1700,6 +2030,7 @@ impl VaultStore {
             next.remove(&note.key());
             self.commit_note(&old, next, note.clone(), &[])
         })?;
+        self.delete_note_vectors([saved.note.key()]);
         self.sync_after_publish(&mut saved.warnings);
         Ok(saved)
     }
@@ -1736,6 +2067,7 @@ impl VaultStore {
             self.consolidate_image(old, req, condition)
         })?;
         if !req.dry_run {
+            self.delete_note_vectors(std::mem::take(&mut report.vector_delete_keys));
             self.sync_after_publish(&mut report.warnings);
         }
         Ok(report)
@@ -1772,6 +2104,9 @@ impl VaultStore {
                 continue;
             }
             report.scanned += 1;
+            if req.dry_run && !n.draft {
+                report.refinement_notes.include(n);
+            }
             if req.prune_stale && stale && n.draft {
                 report.stale_removed += 1;
                 continue;
@@ -1886,6 +2221,15 @@ impl VaultStore {
             });
         }
         report.memory_md = index.clone();
+        report.vector_delete_keys = old
+            .notes
+            .iter()
+            .filter(|(key, note)| {
+                next.get(*key)
+                    .is_none_or(|replacement| replacement.draft || replacement.etag != note.etag)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         if !req.dry_run {
             let image = Image {
                 notes: next,
@@ -1914,42 +2258,147 @@ impl VaultStore {
     pub fn search(&self, q: &ContextQuery) -> Result<serde_json::Value> {
         self.search_ranked(q, None, false)
     }
+
+    pub(crate) fn has_visible_vector(
+        &self, db: &rusqlite::Connection, generation: &str, query: &ContextQuery, context: bool,
+        dimensions: usize,
+    ) -> std::result::Result<bool, String> {
+        let mut cached = semantic::usable_vectors(db,
+            "SELECT 1 FROM usable WHERE generation=?2 AND note_key=?3 AND etag=?4",
+        ).map_err(|e| e.to_string())?;
+        self.with_query_notes(query, |notes| {
+            for (key, note) in notes {
+                if visible_in_context(note, query) && !note.stale
+                    && (!context || matches!(note.kind.as_str(), "user" | "feedback" | "project"))
+                    && cached.exists(rusqlite::params![dimensions, generation, key, note.etag])
+                        .map_err(|e| MemoryError::internal(e.to_string()))?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }).map_err(|e| e.to_string())
+    }
+
+    /// Validate the full request before any inference, including an HTTP query.
+    pub async fn search_vector(
+        &self, home: &FsPath, q: &ContextQuery, history: bool,
+    ) -> Result<(Option<semantic::QueryVector>, semantic::RetrievalMeta)> {
+        let (normalized, _, workspace) = search_params(q, history)?;
+        let history_workspace = workspace.filter(|_| self.index_path().is_some_and(FsPath::is_file));
+        Ok(semantic::scoped_query(home, self, &normalized, history_workspace, false).await)
+    }
+
+    pub async fn context_vector(
+        &self, home: &FsPath, q: &ContextQuery,
+    ) -> Result<Option<semantic::QueryVector>> {
+        let normalized = normalize_context_query(q)?;
+        checked_limit(q.limit)?;
+        Ok(semantic::scoped_query(home, self, &normalized, None, true).await.0)
+    }
+
     pub fn search_ranked(
         &self,
         q: &ContextQuery,
         semantic: Option<&crate::semantic::QueryVector>,
         history: bool,
     ) -> Result<serde_json::Value> {
-        if q.query.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            return Err(MemoryError::bad("query is required for Vault search"));
-        }
-        let mut response = self.with_context_notes(q, true, ContextBudget::Search, semantic, |notes, truncated| {
-            let notes = notes.iter().map(|n| json!({
-                "id": n.id, "scope": n.scope, "type": n.kind, "workspace": n.workspace,
-                "agent": n.agent, "title": n.title, "updated_at": n.updated_at, "stale": n.stale
-            })).collect::<Vec<_>>();
+        // Keep the CLI's original string tag while returning the same scores as REST.
+        let meta = semantic.map_or_else(
+            || crate::semantic::RetrievalMeta::fallback("none", "", None),
+            |vector| vector.retrieval.clone(),
+        );
+        self.search_cli(q, semantic, &meta, history)
+    }
+
+    pub fn search_cli(
+        &self,
+        q: &ContextQuery,
+        semantic: Option<&crate::semantic::QueryVector>,
+        retrieval: &crate::semantic::RetrievalMeta,
+        history: bool,
+    ) -> Result<serde_json::Value> {
+        let mut result = self.search_ranked_with_retrieval(q, semantic, retrieval, history)?;
+        result["retrieval_meta"] = result["retrieval"].take();
+        result["retrieval"] = json!(if result["retrieval_meta"]["mode"] == "hybrid" {
+            "hybrid"
+        } else {
+            "lexical"
+        });
+        Ok(result)
+    }
+
+    pub fn search_ranked_with_retrieval(
+        &self,
+        q: &ContextQuery,
+        semantic: Option<&crate::semantic::QueryVector>,
+        retrieval: &crate::semantic::RetrievalMeta,
+        history: bool,
+    ) -> Result<serde_json::Value> {
+        let (normalized, limit, history_workspace) = search_params(q, history)?;
+        let mut response = self.with_query_notes(&normalized, |notes| {
+            let q = &normalized;
+            let mut lexical = context_notes_for(notes, q, true);
+            let mut breakdowns = BTreeMap::new();
+            let mut retrieval = retrieval.clone();
+            if let Some(vector) = semantic {
+                let visible = notes.values().filter(|n| {
+                    visible_in_context(n, q) && !n.stale
+                });
+                let fused = vector.fuse_with_explain(&self.root, lexical, visible);
+                retrieval = fused.retrieval;
+                lexical = fused.notes.iter().map(|hit| hit.note).collect();
+                for hit in fused.notes {
+                    breakdowns.insert(hit.note.key(), hit.score_breakdown);
+                }
+            } else {
+                for (index, note) in lexical.iter().enumerate() {
+                    breakdowns.insert(
+                        note.key(),
+                        crate::semantic::ScoreBreakdown {
+                            lexical_rank: Some(index + 1),
+                            semantic_score: None,
+                            rrf_score: 1.0 / (61 + index) as f64,
+                        },
+                    );
+                }
+            }
+            let total = lexical.len();
+            let truncated = select_context(&mut lexical, limit, ContextBudget::Search, true);
+            let notes = lexical
+                .iter()
+                .map(|n| {
+                    json!({
+                        "id": n.id,
+                        "scope": n.scope,
+                        "type": n.kind,
+                        "workspace": n.workspace,
+                        "agent": n.agent,
+                        "title": n.title,
+                        "updated_at": n.updated_at,
+                        "stale": n.stale,
+                        "score_breakdown": breakdowns.get(&n.key()),
+                    })
+                })
+                .collect::<Vec<_>>();
             Ok(json!({
-                "kind": "vault", "retrieval": if semantic.is_some() { "hybrid" } else { "lexical" },
-                "notes": notes, "truncated": truncated
+                "kind": "vault",
+                "retrieval": retrieval,
+                "total": total,
+                "notes": notes,
+                "truncated": truncated,
             }))
         })?;
-        if history {
-            let workspace = q
-                .workspace
-                .as_deref()
-                .filter(|ws| vault::project_id(ws).is_some() && !ws.ends_with(['/', '\\']))
-                .ok_or_else(|| {
-                    MemoryError::bad(
-                        "history requires an exact absolute workspace without a trailing separator",
-                    )
-                })?;
+        if let Some(workspace) = history_workspace {
             let evidence = self
                 .index_path
                 .as_ref()
                 .and_then(|p| flock_sessiongraph::query::open_index(p).ok())
                 .and_then(|db| {
                     let tx = db.unchecked_transaction().ok()?;
-                    let scores = semantic.and_then(|vector| vector.history_scores(&tx, workspace));
+                    let scores = semantic
+                        .filter(|vector| vector.belongs_to(self.root()))
+                        .and_then(|vector| vector.history_scores(&tx, workspace));
                     let mut result = flock_sessiongraph::query::recall_workspace(
                         &tx,
                         workspace,
@@ -1979,20 +2428,15 @@ impl VaultStore {
         semantic: Option<&crate::semantic::QueryVector>,
         render: impl FnOnce(Vec<&VaultNote>, bool) -> Result<T>,
     ) -> Result<T> {
-        let mut normalized = q.clone();
-        normalized.query = q.query.as_deref().map(|s| s.trim().to_owned());
-        if let Some(key) = q.workspace.as_deref().and_then(vault::project_id) {
-            normalized.workspace = Some(key);
-        }
+        let normalized = normalize_context_query(q)?;
         let q = &normalized;
-        validate(None, None, q.workspace.as_deref(), q.agent.as_deref())?;
         let limit = checked_limit(q.limit)?;
-        self.with_image(false, |image| {
-            let mut notes = context_notes_for(&image.notes, q, adaptive);
+        self.with_query_notes(q, |published| {
+            let mut notes = context_notes_for(published, q, adaptive);
             if let Some(semantic) = semantic
                 && adaptive
             {
-                let visible = image.notes.values().filter(|n| {
+                let visible = published.values().filter(|n| {
                     visible_in_context(n, q)
                         && !n.stale
                         && (matches!(budget, ContextBudget::Search)
@@ -2190,6 +2634,14 @@ fn run_maintenance_at(
 pub fn run_maintenance_for_paths(
     memory_dir: &FsPath,
     db: &FsPath,
+    req: MaintenanceRequest,
+) -> Result<MaintenanceReport> {
+    maintain_vault(memory_dir, Some(db), req)
+}
+
+fn maintain_vault(
+    memory_dir: &FsPath,
+    db: Option<&FsPath>,
     mut req: MaintenanceRequest,
 ) -> Result<MaintenanceReport> {
     req.action = req.action.replace('-', "_");
@@ -2202,12 +2654,13 @@ pub fn run_maintenance_for_paths(
     };
     match report.request.action.as_str() {
         "quick_check" | "vacuum" | "prune" => {
+            let db = db.ok_or_else(|| MemoryError::bad("No associated SessionGraph index"))?;
             if let Err(err) = report.database(db) {
                 report.fail("failed", err.message);
             }
         }
         "prune_drafts" => {
-            let store = VaultStore::with_root_and_index(memory_dir, Some(db.to_owned()));
+            let store = VaultStore::with_root_and_index(memory_dir, db.map(FsPath::to_owned));
             match metadata(store.root()) {
                 Ok(None) => report.fail("missing", "memory directory is missing"),
                 Err(err) => report.fail("failed", err.message),
@@ -2257,6 +2710,10 @@ pub fn memory_v2_read_router() -> Router<Arc<MemoryState>> {
         .route("/api/v1/sessiongraph/vault-search", get(vault_search))
         .route("/api/v1/sessiongraph/context", get(context_get))
         .route("/internal/context/notes", get(context_notes))
+        .route("/api/v1/memory/embedding/status", get(embedding_status))
+        .route("/api/v1/memory/embedding/catalog", get(embedding_catalog))
+        .route("/api/v1/memory/refiner/config", get(refiner_config_get))
+        .route("/api/v1/memory/refiner/peers", get(refinement::peers))
 }
 
 /// Merge before applying require_admin_middleware, including for dry runs.
@@ -2271,6 +2728,16 @@ pub fn memory_v2_write_router() -> Router<Arc<MemoryState>> {
             post(vault_consolidate),
         )
         .route("/api/v1/sessiongraph/maintenance", post(maintenance))
+        .route("/api/v1/memory/embedding/config", put(embedding_config))
+        .route("/api/v1/memory/embedding/download", post(embedding_download))
+        .route("/api/v1/memory/embedding/backfill", post(embedding_backfill))
+        .route(
+            "/api/v1/memory/embedding/models/{id}",
+            delete(embedding_model_delete),
+        )
+        .route("/api/v1/memory/refiner/config", put(refiner_config_put))
+        .route("/api/v1/memory/refiner/test", post(refiner_test))
+        .route("/api/v1/memory/refiner/summarize", post(refinement::summarize))
 }
 
 pub fn memory_v2_router() -> Router<Arc<MemoryState>> {
@@ -2335,6 +2802,7 @@ pub async fn vault_upsert(
     let cond = condition(&headers)?;
     let store = VaultStore::from_state(&state);
     let saved = blocking(move || store.upsert_with_snapshot(req, cond.as_deref())).await?;
+    schedule_note_vector_sync(&state, &saved.note);
     Ok(tagged(&saved.etag, &saved))
 }
 pub async fn vault_delete(
@@ -2382,19 +2850,6 @@ pub async fn vault_delete(
     }
     Ok(response)
 }
-pub async fn vault_consolidate(
-    State(state): State<Arc<MemoryState>>,
-    headers: HeaderMap,
-    payload: Payload<ConsolidateRequest>,
-) -> Result<Response> {
-    let Json(req) = payload.map_err(invalid_json)?;
-    let store = VaultStore::from_state(&state);
-    let cond = condition(&headers)?;
-    let report = blocking(move || store.consolidate_if_match(&req, cond.as_deref()))
-        .await?
-        .for_response();
-    Ok(tagged(&report.etag, &report))
-}
 // The Hub budgets the serialized MCP envelope including IDs and escapes.
 // Keep note boundaries until then, using the same selection as REST and CLI.
 async fn context_notes(
@@ -2406,7 +2861,7 @@ async fn context_notes(
     let Query(options) = options.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
     let semantic = if options.adaptive {
-        crate::semantic::context_query(store.root(), q.query.as_deref()).await
+        store.context_vector(&state.home, &q).await?
     } else {
         None
     };
@@ -2431,8 +2886,10 @@ async fn vault_search(
     let Query(options) = options.map_err(invalid_query)?;
     let Query(q) = query.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
-    let semantic = crate::semantic::query(store.root(), q.query.as_deref()).await;
-    blocking(move || store.search_ranked(&q, semantic.as_ref(), options.history))
+    let (semantic, retrieval) = store.search_vector(&state.home, &q, options.history).await?;
+    blocking(move || {
+        store.search_ranked_with_retrieval(&q, semantic.as_ref(), &retrieval, options.history)
+    })
         .await
         .map(Json)
 }
@@ -2446,7 +2903,7 @@ pub async fn context_get(
     let Query(options) = options.map_err(invalid_query)?;
     let store = VaultStore::from_state(&state);
     let semantic = if options.adaptive {
-        crate::semantic::context_query(store.root(), q.query.as_deref()).await
+        store.context_vector(&state.home, &q).await?
     } else {
         None
     };
@@ -2461,7 +2918,7 @@ pub async fn maintenance(
     let Json(req) = payload.map_err(invalid_json)?;
     let memory_dir = state.memory_dir.clone();
     let db = state.sessiongraph_db.clone();
-    blocking(move || run_maintenance_for_paths(&memory_dir, &db, req))
+    blocking(move || maintain_vault(&memory_dir, db.as_deref(), req))
         .await
         .map(Json)
 }
@@ -3380,6 +3837,43 @@ mod tests {
     }
 
     #[test]
+    fn scoped_reads_skip_unrelated_note_files_but_keep_selected_partition_checks() {
+        let dir = tempdir().unwrap();
+        let store = VaultStore::new(dir.path());
+        for scope in SCOPES {
+            store.upsert(request(scope, scope, "project"), None).unwrap();
+        }
+        let q = ContextQuery {
+            workspace: Some("repo".into()),
+            agent: Some("worker".into()),
+            query: Some("notes".into()),
+            ..Default::default()
+        };
+        let expected = store.context(&q).unwrap().note_ids;
+        assert_eq!(expected, SCOPES);
+        let visible = store.search(&q).unwrap();
+        for scope in ["workspaces", "agents"] {
+            let blocked = dir.path().join(scope).join("unrelated");
+            fs::create_dir_all(&blocked).unwrap();
+            fs::write(blocked.join("project"), b"blocked type directory").unwrap();
+        }
+        // Neither search nor startup should open unrelated note trees.
+        assert_eq!(store.context(&q).unwrap().note_ids, expected);
+        assert_eq!(store.search(&q).unwrap(), visible);
+        assert_eq!(store.context(&Default::default()).unwrap().note_ids, ["global", "shared"]);
+        for blocked in [
+            ContextQuery { workspace: Some("unrelated".into()), ..q.clone() },
+            ContextQuery { agent: Some("unrelated".into()), ..q.clone() },
+        ] {
+            assert_eq!(store.search(&blocked).unwrap_err().status, StatusCode::CONFLICT);
+            assert_eq!(store.context(&blocked).unwrap_err().status, StatusCode::CONFLICT);
+        }
+        // Whole-Vault reads and writes must retain full validation.
+        assert!(store.snapshot(&VaultListQuery::default()).is_err());
+        assert!(store.upsert(request("new", "global", "project"), None).is_err());
+    }
+
+    #[test]
     fn session_start_preserves_scope_order_and_utf8_budget() {
         let dir = tempdir().unwrap();
         let store = VaultStore::new(dir.path());
@@ -3639,7 +4133,9 @@ mod tests {
         let state = Arc::new(MemoryState {
             home: home.to_path_buf(),
             memory_dir: home.join("memory"),
-            sessiongraph_db: home.join("sessiongraph.db"),
+            sessiongraph_db: Some(home.join("sessiongraph.db")),
+            backfill: Default::default(),
+            model_manager: ModelManager::new(home),
         });
         assert_eq!(VaultStore::from_state(&state).root(), home.join("memory"));
         state

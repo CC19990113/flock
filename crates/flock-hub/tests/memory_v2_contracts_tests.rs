@@ -103,6 +103,10 @@ struct Hub {
 
 impl Hub {
     async fn new() -> Self {
+        Self::with_auth(None, None).await
+    }
+
+    async fn with_auth(worker: Option<String>, admin: Option<String>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let paths = AssetPaths::for_sandbox(
@@ -114,13 +118,17 @@ impl Hub {
         );
         let mut config = SessionGraphConfig::isolated(home.join("index.db"));
         config.dsh_sessions_root = Some(home.join("sessions"));
-        let state = HubState::with_all_options_and_assets(
+        let adapter = flock_hub::state::isolated_antigravity(&paths);
+        let state = HubState::with_all_options_and_tokens(
             FlockStore::open_in_memory().unwrap(),
-            None,
+            worker,
+            admin,
+            0,
             Arc::new(SessionGraphEngine::new(config)),
             home.join("sessiongraph.json"),
             Arc::new(LiveHarnessManager),
             paths,
+            adapter,
         );
         assert_eq!(state.asset_paths.flock_home(), home);
         module_fixture::enable(&state, flock_core::ModuleId::Memory).await;
@@ -199,6 +207,28 @@ impl Hub {
 
     async fn post(&self, path: &str, data: Value) -> Value {
         self.http("POST", path, data, None, 200).await
+    }
+
+    async fn model(&self, method: &str, path: &str, input: Value) -> Value {
+        let mut req = request(method, &format!("/api/v1/memory/{path}"))
+            .header("x-flock-refiner-callback", "invalid-external-header");
+        if let Some(token) = &self.state.admin_token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let response = oneshot(
+            self.router.clone(),
+            req.body(Body::from(input.to_string())).unwrap(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        assert_eq!(
+            status.as_u16(),
+            200,
+            "{method} {path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     async fn memory(&self, input: Value) -> Value {
@@ -2728,4 +2758,338 @@ async fn scoped_vault_search_and_combined_history_match_rest_and_mcp() {
         .await;
     assert_eq!(startup["noteIds"], json!(["live"]));
     assert!(!startup["context"].as_str().unwrap().contains("migration"));
+}
+
+#[tokio::test]
+async fn memory_models_hash_and_preview_cross_the_live_sidecar() {
+    let hub = Hub::new().await;
+    let before = hub
+        .post(
+            "vault",
+            json!({
+                "id":"important","scope":"global","type":"user","title":"migration",
+                "content":"migration backup procedure"
+            }),
+        )
+        .await;
+    let catalog = hub.model("GET", "embedding/catalog", Value::Null).await;
+    assert!(catalog["models"].as_array().unwrap().len() >= 2);
+    let cfg = hub
+        .model(
+            "PUT",
+            "embedding/config",
+            json!({
+                "provider":"hash", "minimum_cosine":0.05,
+                "context_minimum_cosine":null,"background":false
+            }),
+        )
+        .await;
+    assert_eq!(cfg["effective_provider"], "hash");
+    assert!(cfg["context_minimum_cosine"].is_null());
+    backfill_one_note(&hub).await;
+    let page = hub.get("vault-search?query=migration").await;
+    assert_eq!(page["retrieval"]["mode"], "hybrid", "{page}");
+    assert_eq!(page["retrieval"]["provider"], "hash");
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["notes"][0]["id"], "important");
+    assert!(page["notes"][0]["score_breakdown"]["semantic_score"].is_number());
+    let mcp = hub
+        .memory(json!({"action":"index","mode":"vault","query":"migration"}))
+        .await;
+    assert_eq!(page, mcp);
+    let off = hub
+        .model(
+            "POST",
+            "refiner/summarize",
+            json!({"text":"Headline\npoint"}),
+        )
+        .await;
+    assert_eq!(off["refiner"]["source"], "deterministic");
+    assert_eq!(off["refiner"]["value"]["summary"], "Headline");
+    assert_eq!(off["refiner"]["advisory_only"], true);
+    assert_eq!(hub.get("vault").await["etag"], before["etag"]);
+}
+
+async fn backfill_one_note(hub: &Hub) {
+    let job = hub
+        .model("POST", "embedding/backfill", json!({"target":"vault"}))
+        .await;
+    assert_eq!(job["accepted"], true);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let status = hub.model("GET", "embedding/status", Value::Null).await;
+            assert!(status["backfill_error"].is_null(), "{status}");
+            if status["vault"]["running"] == false {
+                assert_eq!(status["vault"]["embedded"], 1, "{status}");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an installed multilingual-e5-small in FLOCK_MEMORY_TEST_E5_DIR"]
+async fn native_e5_cold_start_keeps_the_managed_sidecar_responsive() {
+    use std::time::{Duration, Instant};
+    let dir = std::env::var("FLOCK_MEMORY_TEST_E5_DIR").unwrap();
+    let hub = Hub::new().await;
+    hub.post(
+        "vault",
+        json!({"id":"rule","scope":"global","type":"user",
+               "content":"迁移数据库前必须先制作完整备份。"}),
+    )
+    .await;
+    let endpoint = hub.state.modules.memory_endpoint().await.unwrap();
+    let cold = Instant::now();
+    let config = hub.model(
+        "PUT",
+        "embedding/config",
+        json!({"provider":"onnx","model":"multilingual-e5-small","local_model_dir":dir,
+               "dimensions":384,"minimum_cosine":0.1,"background":false}),
+    );
+    tokio::pin!(config);
+    let mut probes = 0;
+    let status = loop {
+        tokio::select! {
+            status = &mut config => break status,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                assert_eq!(hub.get("vault").await["total"], 1);
+                probes += 1;
+            }
+        }
+    };
+    eprintln!(
+        "E5 cold load {:?}, {probes} concurrent vault reads",
+        cold.elapsed()
+    );
+    assert_eq!(status["ready"], true, "{status}");
+    assert_eq!(status["effective_provider"], "onnx");
+    assert_eq!(status["effective_model"], "multilingual-e5-small");
+    assert_eq!(
+        hub.state.modules.memory_endpoint().await.unwrap().port,
+        endpoint.port
+    );
+    let warm = Instant::now();
+    let status = hub.model("GET", "embedding/status", Value::Null).await;
+    eprintln!("E5 warm status {:?}", warm.elapsed());
+    assert_eq!(status["ready"], true, "{status}");
+    backfill_one_note(&hub).await;
+    let page = hub.get("vault-search?query=database%20backup").await;
+    assert_eq!(page["retrieval"]["provider"], "onnx", "{page}");
+    assert_eq!(page["notes"][0]["id"], "rule", "{page}");
+    assert!(page["notes"][0]["score_breakdown"]["semantic_score"].is_number());
+}
+
+#[tokio::test]
+async fn memory_models_tagged_logs_keep_metadata_without_request_or_response_text() {
+    use flock_core::WsUiEvent;
+    let hub = Hub::new().await;
+    let mut events = hub.state.ui_tx.subscribe();
+    for (method, path, body, status) in [
+        (
+            "PUT",
+            "memory/refiner/config",
+            json!({
+                "mode":"local_model",
+                "local_model":{"endpoint":"http://127.0.0.1:8081/v1/chat/completions",
+                    "model":"private-model", "api_key":"private-fixture-key"}
+            }),
+            200,
+        ),
+        (
+            "GET",
+            "sessiongraph/vault-search?query=private-term",
+            Value::Null,
+            200,
+        ),
+        (
+            "POST",
+            "sessiongraph/vault",
+            json!({
+                "id":"private-note","scope":"global","type":"user","content":"private-text"
+            }),
+            200,
+        ),
+        (
+            "PUT",
+            "memory/embedding/config",
+            json!({"unknown-private-key":true}),
+            400,
+        ),
+    ] {
+        let req = request(method, &format!("/api/v1/{path}"))
+            .header("x-flock-tool", "fixture_tool")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let result = oneshot(hub.router.clone(), req).await;
+        assert_eq!(result.status().as_u16(), status, "{path}");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let WsUiEvent::CommandLogged(entry) = events.recv().await.unwrap() {
+                    break entry;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(event.command_line, "mcp fixture_tool");
+        assert_eq!(event.ok, status == 200);
+        assert!(event.output.is_empty());
+    }
+    let rows = hub
+        .state
+        .command_log_store
+        .list(&Default::default())
+        .unwrap();
+    assert_eq!(rows.entries.len(), 4);
+    assert!(
+        !serde_json::to_string(&rows.entries)
+            .unwrap()
+            .contains("private-")
+    );
+}
+
+#[tokio::test]
+async fn memory_models_managed_peer_round_trip_is_authorized_and_isolated() {
+    use flock_core::{PeerProfile, WsAdapterTransport};
+    use std::time::Duration;
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+    let hub = Hub::with_auth(Some("worker-fixture".into()), Some("admin-fixture".into())).await;
+    let reviewer: PeerProfile = serde_json::from_value(json!({
+        "id":"reviewer", "display_name":"Local reviewer", "harness_kind":"dsh"
+    }))
+    .unwrap();
+    hub.state.store.upsert_peer(&reviewer).unwrap();
+    let mut external = reviewer.clone();
+    external.id = "cloud-reviewer".into();
+    external.endpoint = flock_core::PeerEndpoint::CloudPull {
+        node_id: None,
+        token_id: None,
+    };
+    hub.state.store.upsert_peer(&external).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = hub
+        .router
+        .clone()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut ws = format!("ws://{addr}/ws/adapter/reviewer")
+        .into_client_request()
+        .unwrap();
+    ws.headers_mut()
+        .insert("authorization", "Bearer worker-fixture".parse().unwrap());
+    let (_socket, _) = connect_async(ws).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hub.state.ws_bus.is_connected("reviewer").await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let list = hub.model("GET", "refiner/peers", Value::Null).await;
+    let entries = list.as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|p| p["id"] == "reviewer" && p["online"] == true),
+        "{list}"
+    );
+    assert!(!entries.iter().any(|p| p["id"] == "cloud-reviewer"));
+    let saved = hub
+        .model(
+            "PUT",
+            "refiner/config",
+            json!({
+                "mode":"flock_agent","features":{"summarize":true},
+                "flock_agent":{"peer_id":"reviewer","timeout_secs":10}
+            }),
+        )
+        .await;
+    assert_eq!(saved["mode"], "flock_agent");
+    assert_eq!(saved["available_peers"], list);
+    let probe = hub.model("POST", "refiner/test", json!({})).await;
+    assert_eq!(probe["ok"], true, "{probe}");
+    assert!(hub.state.store.list_rooms().unwrap().is_empty());
+
+    let mut other = reviewer.clone();
+    other.id = "other".into();
+    other.display_name = "Other participant".into();
+    hub.state.store.upsert_peer(&other).unwrap();
+
+    // No queue worker runs in this sandbox. Reply as the synthetic reviewer
+    // to each actual request, deliberately placing an unrelated message first.
+    let respond = async {
+        let requests = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let messages = hub
+                    .state
+                    .store
+                    .list_rooms()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|room| hub.state.store.list_room_messages(&room.id, 10).unwrap())
+                    .collect::<Vec<_>>();
+                if messages.len() >= 2 {
+                    break messages;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0].room_id, requests[1].room_id);
+        for message in requests {
+            let summary = if message.content.contains("first input") {
+                "first"
+            } else {
+                "second"
+            };
+            for (sender, reply, answer) in [
+                ("other", Some(message.id.as_str()), "wrong peer"),
+                ("reviewer", None, "no anchor"),
+                ("reviewer", Some(message.id.as_str()), summary),
+            ] {
+                let req: flock_core::SendMessageRequest = serde_json::from_value(json!({
+                    "from_peer":sender, "room_id":message.room_id,
+                    "targets":[{"peer_id":"human"}], "reply_to":reply,
+                    "content":json!({"summary":answer,"key_points":[]}).to_string(),
+                }))
+                .unwrap();
+                if sender == "other" {
+                    // Local peers cannot add themselves to a private refiner room.
+                    // Admit the distractor explicitly so the wrong-author response
+                    // still exercises the refiner's own reply selection.
+                    assert!(matches!(
+                        flock_hub::queue::validate_and_enqueue(&hub.state, req.clone()).await,
+                        Err(flock_core::FlockError::PermissionDenied(_))
+                    ));
+                    hub.state
+                        .store
+                        .add_room_members(&message.room_id, &[sender.to_owned()])
+                        .unwrap();
+                }
+                flock_hub::queue::validate_and_enqueue(&hub.state, req)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let (_, first, second) = tokio::join!(
+        respond,
+        hub.model("POST", "refiner/summarize", json!({"text":"first input"})),
+        hub.model("POST", "refiner/summarize", json!({"text":"second input"})),
+    );
+    for (result, expected) in [(first, "first"), (second, "second")] {
+        assert_eq!(result["refiner"]["source"], "flock_agent", "{result}");
+        assert_eq!(result["refiner"]["value"]["summary"], expected);
+        assert_eq!(result["refiner"]["advisory_only"], true);
+    }
+    assert!(!hub.dir.path().join("memory/MEMORY.md").exists());
+    serving.abort();
 }

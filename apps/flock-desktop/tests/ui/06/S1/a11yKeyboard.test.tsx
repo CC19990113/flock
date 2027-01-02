@@ -1,3 +1,4 @@
+import "../../shared/reactInputHost";
 import { type ReactNode } from "react";
 import { expect, it, vi } from "vitest";
 import { PreferencesProvider } from "../../../../src/PreferencesContext";
@@ -9,6 +10,11 @@ import { peer, room } from "../../shared/data";
 import { keyboardHost } from "../../shared/keyboardHost";
 import { recall, timeline, windowPage } from "./cases";
 
+// The settings shell imports react-dom/client via MigrationSection. Let
+// keyboardHost install its document before React detects input support.
+vi.mock("../../../../src/app/SettingsCenter", () => ({
+  useSettingsCenter: () => ({ openSettings: vi.fn() }),
+}));
 vi.mock("../../../../src/components/ui/Tooltip", () => ({
   UiTooltip: ({ children }: { children: ReactNode }) => children,
   UiTooltipProvider: ({ children }: { children: ReactNode }) => children,

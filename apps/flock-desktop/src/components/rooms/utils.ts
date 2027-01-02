@@ -5,11 +5,10 @@ import type {
 } from "../../features/rooms/composer";
 import { getHarnessMeta, resolvePeerHarnessKind } from "../../harnesses";
 import type { Messages } from "../../i18n";
-import type { ChatMessage, PeerStatusSummary } from "../../types";
+import type { ChatMessage, PeerStatusSummary, SendMessageRequest } from "../../types";
 import type {
   ChatCreateWorktreeRequest,
   ChatRoom,
-  ChatSendRoomMessageRequest,
   ReplyQuote,
   RoomFilterMode,
   RoomSortMode,
@@ -63,8 +62,10 @@ export function findReplyQuote(
 export function mapComposerSendPayload(
   roomId: string,
   payload: ComposerSendPayload,
-): ChatSendRoomMessageRequest {
+  channel: Pick<SendMessageRequest, "channel_id" | "channel_peers"> = {},
+): SendMessageRequest {
   return {
+    ...channel,
     from_peer: "human",
     room_id: roomId,
     targets: payload.targets.map((target) => {

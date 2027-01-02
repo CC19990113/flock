@@ -98,6 +98,7 @@ function roomProps(model: Controller): RoomRouteProps {
       ...(payload.title?.trim() ? { title: payload.title.trim() } : {}),
       members: payload.members,
       ...(!wt && cwd ? { default_cwd: cwd } : {}),
+      ...(!wt && payload.worktree_id ? { worktree_id: payload.worktree_id } : {}),
       ...(wt
         ? {
             create_worktree: {
@@ -177,6 +178,7 @@ function Schedules({ model }: ShellProps) {
   );
 }
 function LegacyGoals({ model }: ShellProps) {
+  const target = model.desktop.route;
   const {
     goals, selectedGoalId, navigate, handleControlGoal, handleDeleteGoal,
     peers, peerAvatars,
@@ -185,6 +187,8 @@ function LegacyGoals({ model }: ShellProps) {
     <GoalsView
       goals={goals}
       selectedGoalId={selectedGoalId}
+      requestedTaskId={target.tab === "goals" && target.goalId === selectedGoalId ? target.taskId : undefined}
+      newGoalWorkspace={target.tab === "goals" ? target.newGoalWorkspace : undefined}
       onSelectGoal={(goalId) => navigate({ tab: "goals", goalId })}
       onControlGoal={handleControlGoal}
       onDeleteGoal={handleDeleteGoal}
@@ -203,6 +207,7 @@ function SessionGraph({ model }: ShellProps) {
     <SessionGraphView
       online={online}
       syncing={sgSyncing}
+      completedSyncId={model.sgProgress?.phase === "done" ? model.sgProgress.run_id : undefined}
       onOpenWizard={handleOpenWizard}
       remoteHubs={federationStatus?.hubs}
       rooms={model.rooms}

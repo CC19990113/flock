@@ -71,6 +71,7 @@ export interface CreateRoomPayload {
   members: string[];
   first_message?: string;
   cwd?: string;
+  worktree_id?: string;
   worktree?: CreateWorktreePayload;
 }
 

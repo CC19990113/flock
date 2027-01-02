@@ -218,8 +218,38 @@ export interface AssistantStreamPayload {
   readonly frame?: unknown
 }
 
+/** Normalized counts only. Do not forward arbitrary provider metadata. */
+export interface TurnUsage {
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  total_tokens: number
+}
+
+function usageFromFrame(value: unknown): TurnUsage | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const raw = value as Record<string, unknown>
+  const count = (...names: string[]) => {
+    for (const name of names) {
+      const n = raw[name]
+      if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0) return n
+    }
+    return 0
+  }
+  const input_tokens = count('inputTokens', 'input_tokens', 'prompt_tokens', 'input')
+  const output_tokens = count('outputTokens', 'output_tokens', 'completion_tokens', 'output')
+  const cache_read_tokens = count('cacheReadTokens', 'cache_read_tokens', 'cacheRead')
+  const cache_write_tokens = count('cacheWriteTokens', 'cache_write_tokens', 'cacheWrite')
+  const total_tokens = count('totalTokens', 'total_tokens', 'total') ||
+    (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens)
+  if (!total_tokens) return undefined
+  return { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens }
+}
+
 /** Interpreted meaning of a stream frame for Flock. */
 export interface StreamFrame {
+  usage?: TurnUsage
   /** Session the frame belongs to, when the payload names one. */
   sessionId?: string
   /** User-visible `text-delta` output (reasoning deltas are excluded from `text`). */
@@ -329,6 +359,8 @@ export function readStreamFrame(payload: AssistantStreamPayload): StreamFrame {
   if (typeof frame !== 'object' || frame === null) return withId
   const record = frame as Record<string, unknown>
 
+  const usage = usageFromFrame(record.usage ?? (record.type === 'usage' ? record : undefined))
+  if (usage) withId.usage = usage
   if (record.type === 'end') return { ...withId, completed: true }
   if (record.type === 'start') {
     return {
@@ -358,6 +390,8 @@ export function readStreamFrame(payload: AssistantStreamPayload): StreamFrame {
   const item = chunk as Record<string, unknown>
   const chunkType = String(item.type)
   const observed: StreamFrame = { ...withId, chunkType }
+  const chunkUsage = usageFromFrame(item.usage ?? (chunkType === 'usage' ? item : undefined))
+  if (chunkUsage) observed.usage = chunkUsage
 
   switch (chunkType) {
     case 'text-delta': {

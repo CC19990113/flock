@@ -34,12 +34,19 @@ pub struct ServeConfig {
     pub token: String,
     pub flock_home: PathBuf,
     pub memory_dir: PathBuf,
-    pub sessiongraph_db: PathBuf,
+    pub sessiongraph_db: Option<PathBuf>,
 }
 
 #[derive(Clone)]
 struct AuthState {
     expected_token: Arc<str>,
+    managed: bool,
+}
+
+tokio::task_local! {
+    // Only a bearer-authenticated Hub request can supply a short-lived
+    // callback. It must never be shared with another request or a worker.
+    pub(crate) static REFINER_CALLBACK: Option<axum::http::HeaderValue>;
 }
 
 /// Constant-time byte-slice comparison using BLAKE3 digests plus length check.
@@ -79,6 +86,10 @@ async fn require_bearer_auth(
     {
         return unauthorized();
     }
+    if auth.managed {
+        let callback = req.headers().get("x-flock-refiner-callback").cloned();
+        return REFINER_CALLBACK.scope(callback, next.run(req)).await;
+    }
     next.run(req).await
 }
 
@@ -94,6 +105,7 @@ async fn health() -> impl IntoResponse {
 pub fn build_app(state: Arc<MemoryState>, token: impl Into<String>) -> Router {
     let auth = AuthState {
         expected_token: Arc::<str>::from(token.into()),
+        managed: std::env::var("FLOCK_MEMORY_MANAGED").as_deref() == Ok("1"),
     };
     let v2 = memory_v2_router().with_state(state);
     Router::new()
@@ -164,12 +176,14 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
         .port();
 
     let state = Arc::new(MemoryState {
+        backfill: Default::default(),
+        model_manager: crate::embed::ModelManager::new(&cfg.flock_home),
         home: cfg.flock_home,
         memory_dir: cfg.memory_dir,
         sessiongraph_db: cfg.sessiongraph_db,
     });
     let store = crate::vault::VaultStore::from_state(&state);
-    let app = build_app(state, cfg.token);
+    let app = build_app(state.clone(), cfg.token);
 
     let signal = shutdown_signal().map_err(|err| format!("failed to watch signals: {err}"))?;
     let eof = watch_stdin()?;
@@ -182,7 +196,7 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
     drop(stdout);
 
     let capture = tokio::spawn(auto_capture_worker(store.clone()));
-    let worker = tokio::spawn(crate::semantic::worker(store));
+    let worker = tokio::spawn(crate::semantic::worker(state));
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::select! {
@@ -240,7 +254,9 @@ mod tests {
         let state = Arc::new(MemoryState {
             home: dir.path().to_path_buf(),
             memory_dir: dir.path().join("memory"),
-            sessiongraph_db: dir.path().join("sessiongraph.db"),
+            sessiongraph_db: Some(dir.path().join("sessiongraph.db")),
+            backfill: Default::default(),
+            model_manager: crate::embed::ModelManager::new(dir.path()),
         });
         let app = build_app(state, "loopback-test-bearer");
 
@@ -310,7 +326,7 @@ mod tests {
             token: "   ".to_owned(),
             flock_home: dir.path().to_path_buf(),
             memory_dir: dir.path().join("memory"),
-            sessiongraph_db: dir.path().join("sessiongraph.db"),
+            sessiongraph_db: Some(dir.path().join("sessiongraph.db")),
         })
         .await
         .unwrap_err();

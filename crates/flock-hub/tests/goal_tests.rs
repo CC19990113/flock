@@ -522,6 +522,8 @@ async fn forget_to_report_fallback_and_authorization_guards() {
 #[tokio::test]
 async fn mcp_tools_list_exposes_flock_goal() {
     let (state, _dir) = make_state();
+    let memory = state.modules.status(&state, flock_core::ModuleId::Memory).await;
+    let worktree = state.modules.status(&state, flock_core::ModuleId::Worktree).await;
     let addr = start_http_hub(state).await;
     let http = reqwest::Client::new();
     let mcp_url = format!("http://{addr}/mcp?peer=antigravity");
@@ -582,8 +584,12 @@ async fn mcp_tools_list_exposes_flock_goal() {
         .unwrap();
     let list_resp = parse_mcp_json_or_sse(list_http_resp).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
-    assert!(tools.iter().any(|t| t["name"] == "flock_memory"));
+    let has_memory = tools.iter().any(|t| t["name"] == "flock_memory");
+    let has_worktree = tools.iter().any(|t| t["name"] == "flock_worktree");
+    assert_eq!(tools.len(), 15 + usize::from(has_memory) + usize::from(has_worktree));
+    assert_eq!(has_memory, memory.installed && memory.enabled);
+    assert_eq!(has_worktree, worktree.installed && worktree.enabled);
+    assert!(tools.iter().any(|t| t["name"] == "flock_room_summary"));
     assert!(
         tools.iter().any(|t| t["name"] == "flock_request_approval"),
         "flock_request_approval must be exposed in MCP tools/list"
@@ -2617,7 +2623,9 @@ async fn retry_validates_before_aborting_live_dispatch_and_cross_goal_task() {
                 aborted: Arc::clone(&self.aborted),
                 finished: false,
             };
-            self.started.notify_waiters();
+            // The test may still be creating the second goal. Retain a
+            // permit until its single observer is ready.
+            self.started.notify_one();
             self.release.notified().await;
             watch.finished = true;
             let st_opt = self.state_slot.lock().unwrap().clone();
@@ -2776,7 +2784,7 @@ async fn retry_validates_before_aborting_live_dispatch_and_cross_goal_task() {
     );
 
     // Release live dispatch and verify it completes normally without being aborted
-    release.notify_waiters();
+    release.notify_one();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Some(d) = state.store.get_goal_detail(&g1.goal.id).unwrap()

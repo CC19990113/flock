@@ -219,6 +219,15 @@ async fn reuse_adds_members_and_delivers_to_each_peer_and_distinct_session() {
         ("dsh", "plan", false),
         ("chatgpt", "build", false),
     ];
+    for (peer, session, _) in routes {
+        let native = serde_json::from_value(json!({
+            "peer_id": peer,
+            "session_id": session,
+            "run_state": "idle"
+        }))
+        .unwrap();
+        hub.state.store.upsert_session(&native).unwrap();
+    }
     let targets: Vec<_> = routes
         .iter()
         .map(|(peer, session, fallback_to_new)| {
@@ -252,6 +261,37 @@ async fn reuse_adds_members_and_delivers_to_each_peer_and_distinct_session() {
         .filter(|d| d.message_id == message)
         .collect();
     assert_eq!(deliveries.len(), edited.targets.len());
+    assert!(
+        deliveries
+            .iter()
+            .all(|d| d.status == DeliveryStatus::Queued)
+    );
+    let wait = |peer: &str, session: &str| {
+        hub.peer(Method::GET, &format!("/api/v1/rooms/{room}/wait"))
+            .query(&[
+                ("exclude_peer", peer),
+                ("session_id", session),
+                ("after_message_id", cursor.as_str()),
+                ("timeout_secs", "1"),
+            ])
+    };
+    // The peer token alone cannot claim a member's deliveries or name a different member.
+    for request in [
+        wait("chatgpt", "review"),
+        wait("chatgpt", "review").header("x-flock-peer", "dsh"),
+    ] {
+        assert_eq!(
+            request.send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        for d in &deliveries {
+            assert_eq!(
+                hub.state.store.get_delivery(&d.id).unwrap().as_ref(),
+                Some(d)
+            );
+        }
+    }
+    let mut claimed = HashSet::new();
     for ((peer, session, fallback_to_new), id) in routes.into_iter().zip(&second.run.delivery_ids) {
         let d = deliveries.iter().find(|d| &d.id == id).unwrap();
         assert_eq!(d.room_id, room);
@@ -264,19 +304,26 @@ async fn reuse_adds_members_and_delivers_to_each_peer_and_distinct_session() {
                 fallback_to_new
             }
         );
-        let inbox: Value = ok(hub
-            .peer(Method::GET, &format!("/api/v1/rooms/{room}/wait"))
-            .query(&[
-                ("exclude_peer", peer),
-                ("session_id", session),
-                ("after_message_id", cursor.as_str()),
-                ("timeout_secs", "1"),
-            ]))
-        .await;
+        let inbox: Value = ok(wait(peer, session).header("x-flock-peer", peer)).await;
         assert_eq!(inbox["timed_out"], false, "{peer}/{session}");
+        assert_eq!(inbox["channel_id"], "main");
         assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
         assert_eq!(inbox["messages"][0]["message_id"], message);
         assert_eq!(inbox["messages"][0]["content"], edited.prompt);
+        assert!(claimed.insert(id.as_str()));
+        for original in &deliveries {
+            let current = hub.state.store.get_delivery(&original.id).unwrap().unwrap();
+            if claimed.contains(original.id.as_str()) {
+                assert_eq!(current.status, DeliveryStatus::Delivered);
+                assert_eq!(current.target_session, original.target_session);
+                assert!(current.delivered_at.is_some());
+            } else {
+                assert_eq!(
+                    current, *original,
+                    "wrong recipient acknowledged by {peer}/{session}"
+                );
+            }
+        }
     }
     let all = hub.deliveries().await;
     assert_eq!(all.len(), 1 + routes.len());
@@ -994,7 +1041,10 @@ async fn mcp_schedule_lifecycle_for_peer_and_admin_rejects_federation() {
         .call(json!({"operation":"runs","id":id,"limit":1}))
         .await;
     assert_eq!(runs, json!({"runs":[run]}));
-    assert_eq!(peer.call(list.clone()).await, json!({"schedules":[result["schedule"]]}));
+    assert_eq!(
+        peer.call(list.clone()).await,
+        json!({"schedules":[result["schedule"]]})
+    );
     assert_eq!(peer.call(json!({"operation":"get","id":id})).await, detail);
     assert_eq!(peer.call(json!({"operation":"runs","id":id})).await, runs);
     let rest = hub.detail(id).await;

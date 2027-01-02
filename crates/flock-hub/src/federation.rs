@@ -494,6 +494,9 @@ fn merge_ws_and_http_fallback_error(ws_err: FlockError, http_err: FlockError) ->
         FlockError::NotFound(msg) => {
             FlockError::NotFound(format!("{msg} (WS RPC failed: {ws_err})"))
         }
+        FlockError::Conflict(msg) => {
+            FlockError::Conflict(format!("{msg} (WS RPC failed: {ws_err})"))
+        }
         FlockError::InvalidRequest(msg) => {
             FlockError::InvalidRequest(format!("{msg} (WS RPC failed: {ws_err})"))
         }
@@ -669,6 +672,8 @@ const INBOUND_BUSY_RETRY_ATTEMPTS: usize = 5;
 
 #[derive(Clone)]
 struct ActiveInboundGoalEntry {
+    origin_node_id: String,
+    origin_goal_id: String,
     turn_id: u64,
     abort_handle: tokio::task::AbortHandle,
     done_rx: watch::Receiver<bool>,
@@ -877,23 +882,49 @@ impl FederationManager {
             .unwrap_or(0)
     }
 
-    async fn abort_and_await_inbound_turns(&self, task_id: &str) {
-        let entries = self
-            .active_inbound_tasks
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(task_id))
-            .unwrap_or_default();
+    async fn abort_and_await_inbound_turns(
+        &self,
+        task_id: &str,
+        origin_node_id: &str,
+        origin_goal_id: Option<&str>,
+    ) -> Result<()> {
+        // A failed report can delete the inbound row before the CLI exits.
+        // Only a new dispatch may supersede earlier attempts of the same Goal.
+        let entries = {
+            let map = self.active_inbound_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = Vec::new();
+            for (id, active) in map.iter() {
+                if id != task_id && (origin_goal_id.is_none()
+                    || goal::local_task_id(id) != goal::local_task_id(task_id)) {
+                    continue;
+                }
+                for entry in active {
+                    if entry.origin_node_id != origin_node_id
+                        || origin_goal_id.is_some_and(|owner| owner != entry.origin_goal_id)
+                    {
+                        return Err(FlockError::PermissionDenied("inbound Goal belongs to another caller".into()));
+                    }
+                    if id != task_id && inbound_goal_attempt(id) >= inbound_goal_attempt(task_id) {
+                        return Err(FlockError::InvalidRequest("stale inbound Goal attempt".into()));
+                    }
+                    entries.push(entry.clone());
+                }
+            }
+            entries
+        };
         for entry in &entries {
             entry.abort_handle.abort();
         }
         for mut entry in entries {
-            let _ = tokio::time::timeout(
+            tokio::time::timeout(
                 Duration::from_secs(5),
                 entry.done_rx.wait_for(|done| *done),
             )
-            .await;
+            .await
+            .map_err(|_| FlockError::Internal("previous Goal worker has not exited".into()))?
+            .map_err(|_| FlockError::Internal("previous Goal worker exit unconfirmed".into()))?;
         }
+        Ok(())
     }
 
     pub async fn config_snapshot(&self) -> FederationConfig {
@@ -1852,9 +1883,9 @@ impl FederationManager {
                     let stale_ms =
                         now_unix_ms().saturating_sub(conn.last_inbound_ms.load(Ordering::Relaxed));
                     let suspected_half_open = stale_ms >= HALF_OPEN_INBOUND_STALE_MS;
-                    if suspected_half_open {
-                        // Trigger immediate teardown & reconnect so subsequent RPCs do not pile up
-                        // on a half-open socket waiting for the next keepalive watchdog cycle.
+                    if suspected_half_open || conn.disconnected.load(Ordering::Acquire) {
+                        // A link can disconnect while the timeout is being observed.
+                        // Retire that connection only; never replay an ambiguous write.
                         tracing::warn!(
                             hub = %hub.display_name,
                             method = %method,
@@ -1865,15 +1896,12 @@ impl FederationManager {
                         conn.close_notify.notify_one();
                         self.evict_dead_conn(hub, &conn).await;
                         self.notify_supervisor();
-                        if read {
-                            ws_transport_err = Some(err);
-                        } else {
+                        if !read {
                             return Err(err);
                         }
-                    } else if !conn.disconnected.load(Ordering::Acquire) {
-                        return Err(err);
-                    } else {
                         ws_transport_err = Some(err);
+                    } else {
+                        return Err(err);
                     }
                 }
                 Err(WsRpcError::Transport(err)) => {
@@ -3799,6 +3827,7 @@ impl FederationManager {
         first_delivery: &DeliveryRecord,
         prompt_text: &str,
     ) -> Result<RemoteDispatchOutcome> {
+        crate::federation_room_sync::require_main(&state.store, &first_msg.room_id, &first_msg.id)?;
         let PeerEndpoint::Remote {
             ref url,
             ref auth_ref,
@@ -3852,14 +3881,25 @@ impl FederationManager {
         {
             let existing_link = state
                 .store
-                .find_room_links_by_local(&first_msg.room_id)
-                .unwrap_or_default()
+                .find_room_links_by_local(&first_msg.room_id)?
                 .into_iter()
                 .find(|l| l.remote_hub_id == hub.id || Some(l.remote_hub_id.as_str()) == hub.remote_node_id.as_deref());
 
             let (attachments, _snapshots) =
                 attachments::prepare(state, first_msg, hub.remote_node_id.as_deref()).await?;
             let req = FederationDispatchRequest {
+                initial_history: if existing_link.is_none() {
+                    state.store.federation_history_before(
+                        &first_msg.room_id,
+                        &first_msg.id,
+                        &hub.id,
+                    )?
+                } else {
+                    None
+                },
+                capabilities: Vec::new(),
+                channel_id: None,
+                boundary: None,
                 attachments,
                 origin_node_id: cfg.node_id.clone(),
                 origin_room_id: first_msg.room_id.clone(),
@@ -3937,6 +3977,11 @@ impl FederationManager {
         let endpoint = format!("{}/api/v1/federation/dispatch", url.trim_end_matches('/'));
         let (attachments, _snapshots) = attachments::prepare(state, first_msg, None).await?;
         let req = FederationDispatchRequest {
+            // A standalone URL has no stable hub identity or first-link marker.
+            initial_history: None,
+            capabilities: Vec::new(),
+            channel_id: None,
+            boundary: None,
             attachments,
             origin_node_id: cfg.node_id,
             origin_room_id: first_msg.room_id.clone(),
@@ -4184,10 +4229,10 @@ impl FederationManager {
             ..
         } = peer.endpoint
         else {
-            return Ok(());
+            return Err(FlockError::InvalidRequest("remote Goal has no bound Hub".into()));
         };
-        let Ok(Some(hub)) = state.store.get_remote_hub(hid) else {
-            return Ok(());
+        let Some(hub) = state.store.get_remote_hub(hid)? else {
+            return Err(FlockError::NotFound(format!("unknown remote hub '{hid}'")));
         };
         let target_rpid = remote_peer_id
             .as_deref()
@@ -4199,16 +4244,15 @@ impl FederationManager {
             worker_session_id: worker_session_id.map(str::to_string),
             reason: reason.map(str::to_string),
         };
-        let _ = self
-            .rpc_to_hub(
-                state,
-                &hub,
-                "goal_cancel",
-                "/api/v1/federation/goals/cancel",
-                &serde_json::to_value(&req)?,
-                Duration::from_secs(5),
-            )
-            .await;
+        self.rpc_to_hub(
+            state,
+            &hub,
+            "goal_cancel",
+            "/api/v1/federation/goals/cancel",
+            &serde_json::to_value(&req)?,
+            Duration::from_secs(5),
+        )
+        .await?;
         Ok(())
     }
 
@@ -4218,6 +4262,9 @@ impl FederationManager {
         msg: &ChatMessage,
         directly_dispatched_hubs: &HashSet<String>,
     ) {
+        if crate::federation_room_sync::require_main(&state.store, &msg.room_id, &msg.id).is_err() {
+            return;
+        }
         // Don't re-mirror messages that originated from a remote/cloud peer via federation
         if let Ok(Some(sender)) = state.store.get_peer(&msg.from_peer)
             && matches!(
@@ -4243,35 +4290,15 @@ impl FederationManager {
         if links.is_empty() {
             return;
         }
-        let effective_session = msg.from_session.clone().or_else(|| {
-            if msg.from_peer.eq_ignore_ascii_case("human") || msg.from_peer == "goal-system" {
-                return None;
+        // The publisher already resolved and persisted sender identity. A
+        // second lookup by recency can substitute another channel's session.
+        let progress = match state.store.room_request(&msg.room_id, &msg.id) {
+            Ok(request) => request.and_then(|r| r.purpose).as_deref() == Some("progress"),
+            Err(error) => {
+                tracing::warn!(%error, "cannot resolve mirrored message purpose");
+                return;
             }
-            state
-                .store
-                .list_deliveries(None, 200)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|d| {
-                    d.room_id == msg.room_id
-                        && d.target_peer == msg.from_peer
-                        && matches!(
-                            d.status,
-                            flock_core::DeliveryStatus::Dispatched
-                                | flock_core::DeliveryStatus::Delivered
-                        )
-                        && d.target_session
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty() && !s.starts_with("__new__:"))
-                })
-                .and_then(|d| d.target_session)
-                .or_else(|| state.latest_active_room_peer_session(&msg.room_id, &msg.from_peer))
-        });
-        let mut effective_msg = msg.clone();
-        if effective_msg.from_session.is_none() {
-            effective_msg.from_session = effective_session.clone();
-        }
+        };
         let mut pushed_targets: HashSet<String> = HashSet::new();
         for link in links {
             if !pushed_targets.insert(format!("{}:{}", link.remote_hub_id, link.remote_room_id)) {
@@ -4280,7 +4307,7 @@ impl FederationManager {
             if directly_dispatched_hubs.contains(&link.remote_hub_id) {
                 continue;
             }
-            let mut mirrored = effective_msg.clone();
+            let mut mirrored = msg.clone();
             mirrored.reply_to = match outbound_parent(state, &link.remote_hub_id, msg) {
                 Ok(parent) => parent,
                 Err(error) => {
@@ -4297,15 +4324,28 @@ impl FederationManager {
                     }
                 };
             mirrored.attachments.clear();
-            let event = FederationPushEvent::PeerReply {
-                attachments,
-                origin_room_id: link.remote_room_id.clone(),
-                remote_room_id: msg.room_id.clone(),
-                remote_peer_id: msg.from_peer.clone(),
-                content: msg.content.clone(),
-                from_session: effective_session.clone(),
-                reply_to: mirrored.reply_to.clone(),
-                message: Some(mirrored),
+            let event = if progress {
+                FederationPushEvent::PeerProgress {
+                    attachments,
+                    origin_room_id: link.remote_room_id.clone(),
+                    remote_room_id: msg.room_id.clone(),
+                    remote_peer_id: msg.from_peer.clone(),
+                    content: msg.content.clone(),
+                    from_session: msg.from_session.clone(),
+                    reply_to: mirrored.reply_to.clone(),
+                    message: Some(mirrored),
+                }
+            } else {
+                FederationPushEvent::PeerReply {
+                    attachments,
+                    origin_room_id: link.remote_room_id.clone(),
+                    remote_room_id: msg.room_id.clone(),
+                    remote_peer_id: msg.from_peer.clone(),
+                    content: msg.content.clone(),
+                    from_session: msg.from_session.clone(),
+                    reply_to: mirrored.reply_to.clone(),
+                    message: Some(mirrored),
+                }
             };
             if let Err(error) = self
                 .push_event_to_node(state, &link.remote_hub_id, None, None, event)
@@ -4339,12 +4379,22 @@ impl FederationManager {
         if links.is_empty() {
             return;
         }
+        let Ok(delta) = crate::federation_room_sync::outbound_delta(&state.store, room_id, delta)
+        else {
+            return;
+        };
         let mut seen = HashSet::new();
         for link in links {
-            if !seen.insert(format!("{}:{}", link.remote_hub_id, link.remote_room_id)) {
+            if !seen.insert((link.remote_hub_id.clone(), link.remote_room_id.clone())) {
                 continue;
             }
+            let origin_delivery_id = delta.message_id.as_deref().and_then(|message| {
+                state.store.stream_origin_delivery(
+                    message, &delta.peer_id, &link.remote_hub_id, &link.remote_room_id,
+                ).ok().flatten()
+            });
             let ev = FederationPushEvent::StreamDelta {
+                origin_delivery_id,
                 origin_room_id: link.remote_room_id.clone(),
                 remote_peer_id: delta.peer_id.clone(),
                 delta: delta.clone(),
@@ -4371,6 +4421,8 @@ impl FederationManager {
         };
         let acknowledge = |response: &Value| {
             if let FederationPushEvent::PeerReply {
+                message: Some(msg), ..
+            } | FederationPushEvent::PeerProgress {
                 message: Some(msg), ..
             } = &event
             {
@@ -6641,12 +6693,15 @@ fn inbound_parent(
     let Some(id) = parent.map(str::trim).filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
-    if let Some(msg) = state.store.get_message(id)?
-        && msg.room_id == room
-    {
-        return Ok(Some(msg.id));
+    let local = if state.store.federation_message_in_room(id, room)? {
+        Some(id.to_owned())
+    } else {
+        state.store.federation_local_message_id(hub, id, room)?
+    };
+    if let Some(parent) = &local {
+        crate::federation_room_sync::require_main(&state.store, room, parent)?;
     }
-    state.store.federation_local_message_id(hub, id, room)
+    Ok(local)
 }
 
 fn outbound_parent(state: &HubState, hub: &str, msg: &ChatMessage) -> Result<Option<String>> {
@@ -6672,6 +6727,8 @@ async fn handle_inbound_dispatch(
         cfg.allow_unbound_node_identity,
         "dispatch",
     )?;
+    let mut req = req;
+    crate::federation_room_sync::prepare_dispatch(&mut req)?;
 
     let target_peer = state
         .store
@@ -6738,6 +6795,29 @@ async fn handle_inbound_dispatch(
         )));
     }
 
+    let from_peer_label = resolve_sender_display_for_remote_origin(
+        state,
+        &origin_node_id,
+        &req.origin_peer_id,
+        caller.verified_node_id,
+        caller.token_id,
+    )
+    .await;
+    let sender = state.store.resolve_peer(&from_peer_label)?;
+    // Keep the checked room as a snapshot. The queue reloads it under the
+    // membership gate after workspace, attachment and session resolution.
+    let existing_room = if let Some(id) = existing_room_id.as_deref() {
+        let room = state.store.get_room(id)?.ok_or_else(|| {
+            FlockError::PermissionDenied(ROOM_NOT_ACCESSIBLE_MSG.into())
+        })?;
+        let sender_id = sender.as_ref().map_or(from_peer_label.as_str(), |p| &p.id);
+        crate::queue::require_room_member(&room, sender_id)?;
+        crate::queue::require_room_member(&room, &target_peer.id)?;
+        Some(room)
+    } else {
+        None
+    };
+
     let title_hint = req
         .origin_room_title
         .as_deref()
@@ -6746,10 +6826,11 @@ async fn handle_inbound_dispatch(
         .map(|t| format!("[Remote] {t}"))
         .unwrap_or_else(|| format!("[Remote] {}", req.origin_room_id));
 
-    let mut room = state
-        .store
-        .ensure_room(existing_room_id.as_deref(), Some(&title_hint))?;
-    if existing_room_id.is_none() {
+    let room = if let Some(room) = existing_room {
+        room
+    } else {
+        // A failed first dispatch must not leave a titled room or announce it.
+        let mut room = flock_store::FlockStore::draft_room(None, Some(&title_hint));
         // Security invariant: only auto-opt-in registered CloudPull peer(s) on a brand-new room
         // created by an authenticated inbound dispatch — never on pre-existing rooms.
         if let Some(ref cloud_peer) = caller_cloud_peer {
@@ -6759,17 +6840,12 @@ async fn handle_inbound_dispatch(
             {
                 opt_in_peers.push(target_peer.id.clone());
             }
-            if let Some(updated_room) = state
-                .store
-                .set_room_cloud_opt_in_peers(&room.id, &opt_in_peers)?
-            {
-                room = updated_room;
-            }
+            room.cloud_opt_in_peers = opt_in_peers;
         }
-        state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
-    }
+        room
+    };
 
-    state.store.upsert_federation_room_link(&FederationRoomLink {
+    let room_link = FederationRoomLink {
         local_room_id: room.id.clone(),
         remote_hub_id: hub_key.clone(),
         remote_room_id: req.origin_room_id.clone(),
@@ -6778,7 +6854,7 @@ async fn handle_inbound_dispatch(
         origin_token_id: caller.token_id.map(str::to_string),
         verified_node_id: caller.verified_node_id.map(str::to_string),
         updated_at: now_unix_ms(),
-    })?;
+    };
 
     let origin_message_id = req
         .origin_message_id
@@ -6796,16 +6872,16 @@ async fn handle_inbound_dispatch(
         format!("token:{}:{hub_key}", caller.token_id.unwrap_or(""))
     });
     let message_hub_key = unbound_key.as_deref().unwrap_or(&hub_key);
-    if let (Some(mid), Some(did)) = (origin_message_id, origin_delivery_id)
-        && let Some(local_id) =
-            state
-                .store
-                .federation_local_message_id(message_hub_key, mid, &room.id)?
-        && let Some(delivery) =
-            state
-                .store
-                .find_federated_delivery(&local_id, &target_peer.id, did)?
-    {
+    if let Some(delivery) = crate::federation_room_sync::replay(
+        &state.store,
+        &hub_key,
+        message_hub_key,
+        &room.id,
+        &target_peer.id,
+        origin_message_id,
+        origin_delivery_id,
+    )? {
+        let local_id = delivery.message_id.clone();
         return Ok(dispatch_response(
             &room.id,
             &local_id,
@@ -6813,17 +6889,14 @@ async fn handle_inbound_dispatch(
             Vec::new(),
         ));
     }
-
-    let from_peer_label = resolve_sender_display_for_remote_origin(
-        state,
-        &origin_node_id,
-        &req.origin_peer_id,
-        caller.verified_node_id,
-        caller.token_id,
-    )
-    .await;
+    // Reserve the live parent ID now, but publish history and all links only
+    // with a successful first dispatch. History is never a routing source.
+    let history = req.initial_history.as_deref()
+        .filter(|_| existing_room_id.is_none())
+        .map(|rows| flock_store::StagedHistory::new(message_hub_key, rows, req.reply_to.as_deref()));
 
     let mut strategy = req.session_strategy;
+    let mut mapped_cwd = None;
     if matches!(target_peer.endpoint, PeerEndpoint::Local) {
         let explicit_cwd = match &strategy {
             SessionStrategy::New { cwd, .. } => cwd.as_deref().filter(|p| !p.trim().is_empty()),
@@ -6848,18 +6921,19 @@ async fn handle_inbound_dispatch(
         } else {
             None
         };
+        // An explicit checkout is a dispatch constraint. Erasing it here could
+        // resume an unrelated parent session or start work in a scratch folder.
+        if explicit_cwd.is_some() && mapped.is_none() {
+            return Err(FlockError::InvalidRequest(format!(
+                "no unambiguous local workspace for explicit New on '{}'",
+                target_peer.id
+            )));
+        }
         if let SessionStrategy::New { cwd, .. } = &mut strategy {
             *cwd = mapped.clone();
         }
-        if needs_room_cwd
-            && mapped.is_some()
-            && let Some(updated) =
-                state
-                    .store
-                    .set_room_workspace(&room.id, mapped.as_deref(), None)?
-        {
-            room = updated;
-            state.broadcast_ui(WsUiEvent::RoomUpdated(room.clone()));
+        if needs_room_cwd {
+            mapped_cwd = mapped;
         }
     }
 
@@ -6891,17 +6965,23 @@ async fn handle_inbound_dispatch(
             ),
         },
         crate::queue::FederatedDispatchOrigin {
-            hub: &hub_key,
-            origin_room_id: &req.origin_room_id,
+            room_link: &room_link,
+            sender: sender.as_ref(),
+            target: &target_peer,
+            history: history.as_ref(),
+            original_cwd: room.default_cwd.as_deref(),
+            mapped_cwd: mapped_cwd.as_deref(),
             message_link: origin_message_id.map(|id| (message_hub_key, id)),
             delivery_id: origin_delivery_id,
             is_human: req.origin_peer_id.eq_ignore_ascii_case("human"),
+            new_room: existing_room_id.is_none().then_some(&room),
         },
     )
     .await?;
 
     if let Some(first) = resp.deliveries.first_mut() {
-        if !first.status.is_terminal()
+        if first.status == DeliveryStatus::Queued
+            && first.wait_reason.is_none()
             && !matches!(target_peer.endpoint, PeerEndpoint::CloudPull { .. })
         {
             let sk = first
@@ -6911,7 +6991,7 @@ async fn handle_inbound_dispatch(
             let mut can_dispatch_now =
                 crate::queue::is_target_idle(state, &target_peer, &sk).await.unwrap_or(false);
             if !can_dispatch_now
-                && !sk.starts_with("__new__:")
+                && !flock_core::is_new_session_key(&sk)
                 && target_peer.permissions.allow_new_session
                 && matches!(
                     first.session_strategy,
@@ -6929,23 +7009,18 @@ async fn handle_inbound_dispatch(
             }
             if !can_dispatch_now {
                 let reason = crate::queue::describe_wait_reason(state, &target_peer, &sk).await;
-                if let Ok(Some(updated)) = state.store.update_delivery(
-                    &first.id,
-                    DeliveryStatus::WaitingIdle,
-                    None,
-                    None,
-                    None,
-                    Some(None),
-                    None,
-                ) {
-                    let updated = state
-                        .store
-                        .set_delivery_wait_reason(&updated.id, Some(&reason))
-                        .ok()
-                        .flatten()
-                        .unwrap_or(updated);
+                let waiting = DeliveryRecord {
+                    status: DeliveryStatus::WaitingIdle,
+                    wait_reason: Some(reason),
+                    debounce_until: None,
+                    ..first.clone()
+                };
+                if let Some(updated) = state.store.update_delivery_if_current(first, &waiting, true)? {
                     *first = updated.clone();
                     state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                } else if let Some(current) = state.store.get_delivery(&first.id)? {
+                    // A claim, pause or stop may have won during the idle check.
+                    *first = current;
                 }
             }
         }
@@ -7039,6 +7114,59 @@ fn inbound_goal_model(peer: &PeerProfile, value: Option<&str>) -> Result<Option<
     Ok(model)
 }
 
+fn inbound_goal_attempt(id: &str) -> u64 {
+    id.split_once("-attempt-")
+        .and_then(|(_, attempt)| attempt.trim_end_matches("-loop").parse().ok())
+        .unwrap_or(1)
+}
+
+fn concrete_goal_session(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s))
+}
+
+fn check_inbound_goal_target(
+    inbound: &FederationInboundTask,
+    target_peer_id: &str,
+    worker_session_id: Option<&str>,
+) -> Result<()> {
+    if inbound.remote_peer_id != target_peer_id
+        || concrete_goal_session(worker_session_id).is_some_and(|sid| {
+            concrete_goal_session(inbound.worker_session_id.as_deref()) != Some(sid)
+        })
+    {
+        return Err(FlockError::PermissionDenied(
+            "worker does not own this inbound Goal task".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct InboundGoalStream {
+    task_id: String,
+    message_id: String,
+    seen: std::cell::Cell<bool>,
+}
+
+tokio::task_local! {
+    static INBOUND_GOAL_STREAM: InboundGoalStream;
+}
+
+/// Only an adapter running in this specific dispatch may supply an early CLI
+/// session. Unscoped broadcasts and another task's frames are never evidence.
+pub(crate) fn bind_inbound_goal_session(state: &HubState, delta: &flock_core::StreamDeltaPayload) {
+    let _ = INBOUND_GOAL_STREAM.try_with(|source| {
+        if source.seen.get() || delta.message_id.as_ref().is_some_and(|id| id != &source.message_id) {
+            return;
+        }
+        if let Some(room) = delta.room_id.as_deref()
+            && let Some(sid) = concrete_goal_session(Some(&delta.session_id))
+            && state.store.bind_inbound_goal_session(&source.task_id, room, &delta.peer_id, sid).is_ok()
+        {
+            source.seen.set(true);
+        }
+    });
+}
+
 async fn handle_inbound_goal_dispatch(
     state: &Arc<HubState>,
     caller: FederationCallerContext<'_>,
@@ -7082,6 +7210,13 @@ async fn handle_inbound_goal_dispatch(
     }
 
     let model = inbound_goal_model(&peer, req.model.as_deref())?;
+    let operation = format!("inbound-goal-{}", goal::local_task_id(&req.task_id));
+    let _guard = state.hub_inbox.goal_operations.enter(&operation).await;
+    if let Some(existing) = state.store.get_federation_inbound_task(&req.task_id)?
+        && (existing.origin_node_id != origin_node_id || existing.origin_goal_id != req.origin_goal_id)
+    {
+        return Err(FlockError::PermissionDenied("caller does not own inbound Goal".into()));
+    }
     let canonical_ws_str = if let Some(ref proj_ref) = req.projection {
         if !cfg.workspace_projection_enabled {
             return Err(FlockError::PermissionDenied(
@@ -7185,22 +7320,12 @@ async fn handle_inbound_goal_dispatch(
         updated_at: now_unix_ms(),
     });
 
-    // Verify existing inbound task ownership BEFORE aborting turns or overwriting the row.
-    if let Ok(Some(existing_inbound)) = state.store.get_federation_inbound_task(&req.task_id)
-        && existing_inbound.origin_node_id != origin_node_id
-    {
-        return Err(FlockError::PermissionDenied(format!(
-            "caller '{origin_node_id}' does not own inbound task '{}'",
-            req.task_id
-        )));
-    }
-
     // Abort and await any existing worker turns for this task_id BEFORE upserting the
     // new inbound task row so an exiting prior attempt cannot finalize/delete the new row.
     state
         .federation
-        .abort_and_await_inbound_turns(&req.task_id)
-        .await;
+        .abort_and_await_inbound_turns(&req.task_id, &origin_node_id, Some(&req.origin_goal_id))
+        .await?;
     state
         .federation
         .clear_claimed_inbound_answer(&req.task_id);
@@ -7242,7 +7367,7 @@ async fn handle_inbound_goal_dispatch(
         token_usage: None,
     };
     state.store.insert_message(&msg)?;
-    state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
+    state.broadcast_message_created(msg.clone());
     state.hub_inbox.notify_room(&room.id).await;
 
     let _ = state
@@ -7252,7 +7377,7 @@ async fn handle_inbound_goal_dispatch(
     spawn_inbound_goal_worker(
         Arc::clone(state),
         peer,
-        req.task_id.clone(),
+        &inbound_task,
         msg,
         InboundTurnKind::Dispatch {
             task_key: req.task_key,
@@ -7288,6 +7413,8 @@ async fn handle_inbound_goal_answer(
         }
     }
 
+    let operation = format!("inbound-goal-{}", goal::local_task_id(&req.task_id));
+    let _guard = state.hub_inbox.goal_operations.enter(&operation).await;
     let Some(inbound_task) = state.store.get_federation_inbound_task(&req.task_id)? else {
         return Err(FlockError::NotFound(format!(
             "unknown inbound goal task '{}'",
@@ -7304,9 +7431,6 @@ async fn handle_inbound_goal_answer(
         .federation
         .get_inbound_lease_timeout(&req.task_id)
         .unwrap_or(flock_core::DEFAULT_GOAL_LEASE_SECS);
-    let _ = state
-        .store
-        .renew_projection_locks_by_holder(&req.task_id, (answer_lease_secs as i64) * 1000);
     if !inbound_task.awaiting_input || !state.federation.try_claim_inbound_answer(&req.task_id) {
         return Err(FlockError::InvalidRequest(
             "task is not awaiting input".to_string(),
@@ -7317,6 +7441,10 @@ async fn handle_inbound_goal_answer(
         task_id: &req.task_id,
         armed: true,
     };
+    check_inbound_goal_target(&inbound_task, &req.target_peer_id, req.worker_session_id.as_deref())?;
+    let _ = state
+        .store
+        .renew_projection_locks_by_holder(&req.task_id, (answer_lease_secs as i64) * 1000);
 
     let peer = state
         .store
@@ -7339,7 +7467,7 @@ async fn handle_inbound_goal_answer(
         token_usage: None,
     };
     state.store.insert_message(&msg)?;
-    state.broadcast_ui(WsUiEvent::MessageCreated(msg.clone()));
+    state.broadcast_message_created(msg.clone());
     state.hub_inbox.notify_room(&inbound_task.local_room_id).await;
 
     let lease_timeout_secs = state
@@ -7351,11 +7479,9 @@ async fn handle_inbound_goal_answer(
     spawn_inbound_goal_worker(
         Arc::clone(state),
         peer,
-        req.task_id.clone(),
+        &inbound_task,
         msg,
-        InboundTurnKind::Answer {
-            req_worker_session_id: req.worker_session_id,
-        },
+        InboundTurnKind::Answer,
         lease_timeout_secs,
         model,
     );
@@ -7368,18 +7494,21 @@ async fn handle_inbound_goal_cancel(
     caller: FederationCallerContext<'_>,
     req: FederationGoalCancelRequest,
 ) -> Result<Value> {
-    if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id)
-        && caller.verified_node_id != Some(inbound.origin_node_id.as_str())
-    {
-        return Err(FlockError::PermissionDenied(format!(
-            "caller '{:?}' does not own inbound task '{}'",
-            caller.verified_node_id, req.task_id
-        )));
+    let operation = format!("inbound-goal-{}", goal::local_task_id(&req.task_id));
+    let _guard = state.hub_inbox.goal_operations.enter(&operation).await;
+    if let Some(inbound) = state.store.get_federation_inbound_task(&req.task_id)? {
+        if caller.verified_node_id != Some(inbound.origin_node_id.as_str()) {
+            return Err(FlockError::PermissionDenied(format!(
+                "caller '{:?}' does not own inbound task '{}'",
+                caller.verified_node_id, req.task_id
+            )));
+        }
+        check_inbound_goal_target(&inbound, &req.target_peer_id, req.worker_session_id.as_deref())?;
     }
     state
         .federation
-        .abort_and_await_inbound_turns(&req.task_id)
-        .await;
+        .abort_and_await_inbound_turns(&req.task_id, caller.verified_node_id.unwrap_or_default(), None)
+        .await?;
     state
         .federation
         .clear_claimed_inbound_answer(&req.task_id);
@@ -7389,33 +7518,14 @@ async fn handle_inbound_goal_cancel(
     state.federation.clear_inbound_lease_timeout(&req.task_id);
 
     if let Ok(Some(inbound)) = state.store.get_federation_inbound_task(&req.task_id) {
-        let sid_opt = req
-            .worker_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
-            .map(str::to_string)
-            .or_else(|| {
-                inbound
-                    .worker_session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                state.latest_active_room_peer_session(
-                    &inbound.local_room_id,
-                    &inbound.remote_peer_id,
-                )
-            });
+        let sid_opt = concrete_goal_session(inbound.worker_session_id.as_deref());
         if let Some(sid) = sid_opt
             && let Ok(Some(peer)) = state.store.resolve_peer(&inbound.remote_peer_id)
         {
             if let Some(adapter) = state.runtime_adapter(peer.harness_kind) {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(5),
-                    adapter.cancel_session(&peer, &sid),
+                    adapter.cancel_session(&peer, sid),
                 )
                 .await;
             } else if state.ws_bus.is_connected(&peer.id).await {
@@ -7442,20 +7552,19 @@ enum InboundTurnKind {
         task_title: String,
         workspace_path: String,
     },
-    Answer {
-        req_worker_session_id: Option<String>,
-    },
+    Answer,
 }
 
 fn spawn_inbound_goal_worker(
     state: Arc<HubState>,
     peer: PeerProfile,
-    task_id: String,
+    inbound: &FederationInboundTask,
     msg: ChatMessage,
     turn_kind: InboundTurnKind,
     lease_timeout_secs: u64,
     model: Option<String>,
 ) {
+    let task_id = inbound.task_id.clone();
     let mgr = Arc::clone(&state.federation);
     let mut map = mgr
         .active_inbound_tasks
@@ -7469,25 +7578,26 @@ fn spawn_inbound_goal_worker(
                 .collect()
         })
         .unwrap_or_default();
-    let is_answer_turn = matches!(turn_kind, InboundTurnKind::Answer { .. });
+    let is_answer_turn = matches!(turn_kind, InboundTurnKind::Answer);
     let turn_id = mgr.next_inbound_turn_id.fetch_add(1, Ordering::Relaxed) + 1;
     let (done_tx, done_rx) = watch::channel(false);
     let worker_state = Arc::clone(&state);
     let worker_mgr = Arc::clone(&mgr);
     let worker_task_id = task_id.clone();
 
+    let guard = ActiveInboundGoalGuard {
+        manager: worker_mgr,
+        task_id: worker_task_id.clone(),
+        turn_id,
+        done_tx,
+    };
     let handle = tokio::spawn(async move {
         let state = worker_state;
-        let _guard = ActiveInboundGoalGuard {
-            manager: worker_mgr,
-            task_id: worker_task_id.clone(),
-            turn_id,
-            done_tx,
-        };
+        let _guard = guard;
 
         if !prev_entries.is_empty() {
             match &turn_kind {
-                InboundTurnKind::Answer { .. } => {
+                InboundTurnKind::Answer => {
                     let grace_ms = state
                         .federation
                         .inbound_prev_turn_grace_ms
@@ -7504,20 +7614,6 @@ fn spawn_inbound_goal_worker(
                         }
                     }
                     if !timed_out.is_empty() {
-                        if let Ok(Some(cur)) = state.store.get_federation_inbound_task(&worker_task_id)
-                            && cur
-                                .worker_session_id
-                                .as_deref()
-                                .is_none_or(|s| s.trim().is_empty() || s.starts_with("__new__:"))
-                            && let Some(discovered) = state.latest_active_room_peer_session(
-                                &cur.local_room_id,
-                                &peer.id,
-                            )
-                        {
-                            let _ = state
-                                .store
-                                .update_federation_inbound_task_session(&worker_task_id, &discovered);
-                        }
                         for (prev_abort, _) in &timed_out {
                             prev_abort.abort();
                         }
@@ -7567,32 +7663,8 @@ fn spawn_inbound_goal_worker(
                     latest.local_room_id, worker_task_id, turn_id
                 ),
             ),
-            InboundTurnKind::Answer {
-                req_worker_session_id,
-            } => {
-                let sid_opt = req_worker_session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
-                    .map(str::to_string)
-                    .or_else(|| {
-                        latest
-                            .worker_session_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
-                            .map(str::to_string)
-                    })
-                    .or_else(|| {
-                        state.latest_active_room_peer_session(&latest.local_room_id, &peer.id)
-                    });
-
-                if let Some(sid) = sid_opt {
-                    if latest.worker_session_id.as_deref() != Some(sid.as_str()) {
-                        let _ = state
-                            .store
-                            .update_federation_inbound_task_session(&worker_task_id, &sid);
-                    }
+            InboundTurnKind::Answer => {
+                if let Some(sid) = concrete_goal_session(latest.worker_session_id.as_deref()).map(str::to_string) {
                     (
                         SessionStrategy::Existing {
                             session_id: sid.clone(),
@@ -7717,7 +7789,12 @@ fn spawn_inbound_goal_worker(
                         }
                         return;
                     }
-                    match dispatch_runtime_adapter_with_timeout_or_busy(
+                    let stream = InboundGoalStream {
+                        task_id: worker_task_id.clone(),
+                        message_id: msg.id.clone(),
+                        seen: std::cell::Cell::new(false),
+                    };
+                    match INBOUND_GOAL_STREAM.scope(stream, dispatch_runtime_adapter_with_timeout_or_busy(
                         &state,
                         &adapter,
                         &peer,
@@ -7725,7 +7802,7 @@ fn spawn_inbound_goal_worker(
                         &delivery,
                         std::slice::from_ref(&msg),
                         Some(lease_timeout_secs),
-                    )
+                    ))
                     .await
                     {
                         Ok(RuntimeDispatchResult::Delivered {
@@ -7797,14 +7874,9 @@ fn spawn_inbound_goal_worker(
                     }
                     let trailing = state
                         .store
-                        .list_room_messages(&still_active.local_room_id, 5)
+                        .inbound_goal_dispatch_output(&still_active, &msg.id)
                         .ok()
-                        .and_then(|msgs| {
-                            msgs.into_iter()
-                                .rev()
-                                .find(|m| m.from_peer == peer.id)
-                                .map(|m| m.content)
-                        })
+                        .flatten()
                         .unwrap_or_default();
                     finalize_inbound_goal_turn(
                         &state,
@@ -7854,6 +7926,8 @@ fn spawn_inbound_goal_worker(
     });
 
     map.entry(task_id).or_default().push(ActiveInboundGoalEntry {
+        origin_node_id: inbound.origin_node_id.clone(),
+        origin_goal_id: inbound.origin_goal_id.clone(),
         turn_id,
         abort_handle: handle.abort_handle(),
         done_rx,
@@ -7903,6 +7977,12 @@ pub async fn forward_inbound_goal_report(
     if !is_inbound_task_current(state, inbound, expected_gen) {
         return Ok(());
     }
+    if let (Some(bound), Some(incoming)) = (
+        inbound.worker_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s)),
+        req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s)),
+    ) && bound != incoming {
+        return Err(FlockError::PermissionDenied("report session does not own this remote Goal task".into()));
+    }
     if goal::remote_loop::is_loop(&inbound.task_id)
         && matches!(req.status, GoalTaskStatus::Continue | GoalTaskStatus::Done)
     {
@@ -7915,18 +7995,15 @@ pub async fn forward_inbound_goal_report(
         .session_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+        .filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s))
         .map(str::to_string)
         .or_else(|| {
             inbound
                 .worker_session_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("__new__:"))
+                .filter(|s| !s.is_empty() && !flock_core::is_new_session_key(s))
                 .map(str::to_string)
-        })
-        .or_else(|| {
-            state.latest_active_room_peer_session(&inbound.local_room_id, &inbound.remote_peer_id)
         });
     if let Some(ref sid) = effective_sid {
         let _ = state
@@ -8191,7 +8268,14 @@ pub async fn forward_inbound_goal_turn_finished(
         return;
     }
     if let Ok(Some(latest)) = state.store.get_federation_inbound_task(&inbound.task_id) {
-        if latest.awaiting_input {
+        if latest.awaiting_input
+            || latest.origin_node_id != inbound.origin_node_id
+            || latest.origin_goal_id != inbound.origin_goal_id
+            || latest.local_room_id != inbound.local_room_id
+            || latest.remote_peer_id != inbound.remote_peer_id
+            || concrete_goal_session(session_id).is_none()
+            || concrete_goal_session(latest.worker_session_id.as_deref()) != concrete_goal_session(session_id)
+        {
             return;
         }
         finalize_inbound_goal_turn(state, &latest, session_id, content).await;
@@ -8205,6 +8289,71 @@ pub async fn forward_inbound_goal_turn_finished(
 #[cfg(test)]
 mod push_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn same_room_goal_streams_bind_only_their_dispatch_and_reject_wrong_session() {
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let room = state.store.ensure_room(None, None).unwrap();
+        let task = |id: &str| FederationInboundTask {
+            task_id: id.to_owned(),
+            origin_node_id: "origin".into(),
+            origin_goal_id: "goal".into(),
+            origin_room_id: "source-room".into(),
+            origin_callback_url: None,
+            origin_callback_token: None,
+            remote_peer_id: "claude".into(),
+            local_room_id: room.id.clone(),
+            worker_session_id: None,
+            workspace_path: None,
+            verify_cmd: None,
+            awaiting_input: true,
+            created_at: now_unix_ms(),
+        };
+        for id in ["task-a", "task-b"] {
+            state.store.upsert_federation_inbound_task(&task(id)).unwrap();
+        }
+        let emit = |sid: &str, message: Option<&str>| {
+            state.broadcast_ui(WsUiEvent::StreamDelta(flock_core::StreamDeltaPayload {
+                peer_id: "claude".into(),
+                session_id: sid.into(),
+                room_id: Some(room.id.clone()),
+                message_id: message.map(str::to_owned),
+                delta: "progress".into(),
+                kind: flock_core::StreamDeltaKind::Text,
+                call_id: None, tool_name: None, tool_input: None, tool_output: None, is_error: None,
+            }));
+        };
+        emit("unrelated", None);
+        let stream = |id: &'static str, sid: &'static str| {
+            INBOUND_GOAL_STREAM.scope(InboundGoalStream {
+                task_id: id.to_owned(),
+                message_id: format!("dispatch-{id}"),
+                seen: std::cell::Cell::new(false),
+            }, async move {
+                emit("unrelated", Some("other-message"));
+                tokio::task::yield_now().await;
+                emit(sid, None);
+                emit("unrelated", None);
+            })
+        };
+        tokio::join!(stream("task-a", "S1"), stream("task-b", "S2"));
+        let caller = FederationCallerContext { verified_node_id: Some("origin"), ..Default::default() };
+        for (method, params) in [
+            ("goal_answer", json!({"task_id":"task-a","target_peer_id":"claude",
+                "worker_session_id":"S2","answer_text":"yes"})),
+            ("goal_cancel", json!({"task_id":"task-a","target_peer_id":"claude",
+                "worker_session_id":"S2"})),
+        ] {
+            let err = handle_federation_rpc(&state, true, caller, method, params).await.unwrap_err();
+            assert!(matches!(err, FlockError::PermissionDenied(_)), "{err}");
+        }
+        for (id, sid) in [("task-a", "S1"), ("task-b", "S2")] {
+            let current = state.store.get_federation_inbound_task(id).unwrap().unwrap();
+            assert!(current.awaiting_input);
+            assert_eq!(current.worker_session_id.as_deref(), Some(sid));
+        }
+        assert!(state.store.list_room_messages(&room.id, 20).unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn deltas_reach_only_the_linked_room() {
@@ -8224,6 +8373,7 @@ mod push_tests {
         let mut ui = state.ui_tx.subscribe();
         for (source, expected) in [("unrelated", false), ("node", true)] {
             let event = FederationPushEvent::StreamDelta {
+                origin_delivery_id: None,
                 origin_room_id: room.id.clone(),
                 remote_peer_id: "worker".into(),
                 delta: serde_json::from_value(json!({
@@ -8309,6 +8459,7 @@ async fn receive_push(
     event: FederationPushEvent,
 ) -> Result<Option<String>> {
     check_caller_scope(caller_scopes, PUSH)?;
+    let progress = matches!(event, FederationPushEvent::PeerProgress { .. });
     match event {
         FederationPushEvent::PeersSnapshot { node_id, peers } => {
             if let Some(sn) = source_node_id.map(str::trim).filter(|s| !s.is_empty())
@@ -8360,7 +8511,16 @@ async fn receive_push(
                 state.broadcast_ui(WsUiEvent::FederationUpdated);
             }
         }
-        FederationPushEvent::PeerReply {
+        FederationPushEvent::PeerProgress {
+            origin_room_id,
+            remote_room_id,
+            remote_peer_id,
+            content,
+            from_session,
+            reply_to,
+            message,
+            attachments,
+        } | FederationPushEvent::PeerReply {
             origin_room_id,
             remote_room_id,
             remote_peer_id,
@@ -8448,7 +8608,21 @@ async fn receive_push(
                 Some(&remote_peer_id),
             )
             .await;
-            let mapped_from_peer = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
+            // A push publishes directly rather than using the queue. Never
+            // interpret an unmapped remote peer ID as a local member's ID.
+            let label = if hub_opt.is_some() {
+                map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id)
+            } else if let Some(node) = source_node_id {
+                resolve_sender_display_for_remote_origin(
+                    state, node, &remote_peer_id, Some(node), None,
+                )
+                .await
+            } else {
+                return Ok(None);
+            };
+            let sender = state.store.resolve_peer(&label)?;
+            let mapped_from_peer = sender.as_ref().map_or(label, |p| p.id.clone());
+            crate::queue::require_room_member(&room, &mapped_from_peer)?;
 
             let hub_key = hub_opt
                 .as_ref()
@@ -8456,6 +8630,24 @@ async fn receive_push(
                 .or(source_hub_id)
                 .or(source_node_id)
                 .ok_or_else(|| FlockError::PermissionDenied("unknown reply source".into()))?;
+            if source_owns_room
+                && !existing_links.iter().any(|link| {
+                    link.remote_room_id == remote_room_id
+                        && (link.remote_hub_id == hub_key
+                            || source_hub_id == Some(link.remote_hub_id.as_str())
+                            || source_node_id
+                                .is_some_and(|node| link.verified_node_id.as_deref() == Some(node)))
+                })
+            {
+                tracing::warn!(
+                    room_id = %origin_room_id,
+                    remote_room_id = %remote_room_id,
+                    source_hub_id = ?source_hub_id,
+                    source_node_id = ?source_node_id,
+                    "dropping federation PeerReply for mismatched remote room"
+                );
+                return Ok(None);
+            }
             let _guard = state
                 .federation
                 .lock_inbound_room(hub_key, &remote_room_id)
@@ -8464,12 +8656,35 @@ async fn receive_push(
                 .as_ref()
                 .map(|m| m.id.trim())
                 .filter(|id| !id.is_empty());
+            // An unbound legacy token can post text to its old room, but
+            // cannot identify the worker which accepted a particular turn.
+            let authenticated_return = if source_owns_room {
+                source_hub_id.is_some_and(|id| !id.trim().is_empty())
+                    || source_node_id.is_some_and(|id| !id.trim().is_empty())
+            } else {
+                // The first dispatch may still be waiting for its room id.
+                // Require the registered outbound endpoint and a started
+                // parent. This never authorizes a room link or read access.
+                outbound_unlinked_ok
+                    && matches!(sender.as_ref().map(|p| &p.endpoint),
+                        Some(PeerEndpoint::Remote {
+                            remote_hub_id: Some(hub), remote_peer_id: Some(peer), ..
+                        }) if hub == hub_key && peer == &remote_peer_id)
+                    && reply_to.as_ref().is_some_and(|id| !id.trim().is_empty())
+            };
             if let Some(id) = remote_id
                 && let Some(existing) =
                     state
                         .store
                         .federation_local_message_id(hub_key, id, &origin_room_id)?
             {
+                if authenticated_return && !progress
+                    && let Some(updated) = state.store.reconcile_federated_reply(
+                        &origin_room_id, &existing, &mapped_from_peer,
+                    )?
+                {
+                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
+                }
                 return Ok(Some(existing));
             }
             let attachments = if attachments.is_empty() {
@@ -8503,62 +8718,38 @@ async fn receive_push(
                 hop_count: message.as_ref().map(|m| m.hop_count).unwrap_or(0),
                 attachments,
                 created_at: now_unix_ms(),
-                token_usage: None,
+                token_usage: message.as_ref().and_then(|m| m.token_usage.clone()),
             };
-            state.store.publish_federated_message(
-                Some(&chat_msg),
-                remote_id.map(|id| (hub_key, id)),
-                &[],
-                None,
-            )?;
+            // v1 PeerReply carries no actionable targets. Record the human's
+            // room receipt for a proven return. AI calls require a separate
+            // dispatch_message with the normal session and permission checks.
+            let back = if authenticated_return && !progress {
+                crate::queue::direct_return_route(state, &chat_msg)
+                    .await?
+                    .filter(|d| d.target_peer == "human")
+            } else {
+                None
+            };
+            let changed = {
+                let _room_guard = state.worktree_gate.read().await;
+                let Some(current) = state.store.get_room(&origin_room_id)? else {
+                    return Ok(None);
+                };
+                crate::queue::require_room_member(&current, &mapped_from_peer)?;
+                state.store.publish_federated_reply(
+                    &chat_msg,
+                    remote_id.map(|id| (hub_key, id)),
+                    authenticated_return,
+                    progress,
+                    back,
+                )?
+            };
             drop(_guard);
-            state.broadcast_ui(WsUiEvent::MessageCreated(chat_msg.clone()));
+            state.broadcast_message_created(chat_msg.clone());
             state.hub_inbox.notify_room(&origin_room_id).await;
 
-            // Wake Antigravity session or pull-inbox peer waiter if it sent a preceding message in this room
-            if let Ok(recent) = state.store.list_room_messages(&origin_room_id, 6) {
-                let mut woke_agy = false;
-                let mut woke_pull = false;
-                for prev in recent.iter().rev() {
-                    if prev.id == chat_msg.id {
-                        continue;
-                    }
-                    if !woke_agy
-                        && prev.from_peer == "antigravity"
-                        && let Some(ref sid) = prev.from_session
-                        && state.antigravity_adapter().inbox().has_waiter(sid).await
-                    {
-                        state
-                            .antigravity_adapter()
-                            .inbox()
-                            .push_messages(sid, vec![chat_msg.clone()])
-                            .await;
-                        woke_agy = true;
-                    } else if !woke_pull
-                        && prev.from_peer != "human"
-                        && prev.from_peer != "antigravity"
-                        && prev.from_peer != mapped_from_peer
-                        && state.hub_inbox.has_peer_waiter(&prev.from_peer)
-                    {
-                        state
-                            .hub_inbox
-                            .push_peer_messages(&prev.from_peer, vec![chat_msg.clone()])
-                            .await;
-                        woke_pull = true;
-                    }
-                    if woke_agy && woke_pull {
-                        break;
-                    }
-                }
-            }
-
-            if let Ok(resolved) = state
-                .store
-                .resolve_remote_waiting_for_room_peer(&origin_room_id, &mapped_from_peer)
-            {
-                for d in resolved {
-                    state.broadcast_ui(WsUiEvent::DeliveryUpdated(d));
-                }
+            for d in changed {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(d));
             }
             if source_owns_room && let Some(hub) = hub_opt {
                 let _ = state.store.upsert_federation_room_link(&FederationRoomLink {
@@ -8579,7 +8770,7 @@ async fn receive_push(
             origin_room_id,
             origin_delivery_id,
             remote_delivery_id,
-            remote_peer_id: _,
+            remote_peer_id,
             status,
             target_session,
             wait_reason,
@@ -8601,14 +8792,34 @@ async fn receive_push(
                 );
                 return Ok(None);
             }
-            if let Ok(Some(updated)) = state.store.apply_remote_delivery_status(
+            let Some(origin) = state.store.get_delivery(&origin_delivery_id)? else {
+                return Ok(None);
+            };
+            let Some(hub) = resolve_origin_hub_for_room(
+                state, source_hub_id, source_node_id, Some(&origin_room_id), Some(&remote_peer_id),
+            ).await else {
+                return Ok(None);
+            };
+            if origin.room_id != origin_room_id
+                || origin.target_peer != map_remote_peer_id_to_local(Some(&hub), &remote_peer_id)
+                || !matches!(origin.status, DeliveryStatus::Dispatched | DeliveryStatus::RemoteWaiting)
+                || origin.attempts == 0
+                || matches!(
+                    (&origin.session_strategy, target_session.as_deref()),
+                    (SessionStrategy::Existing { session_id, fallback_to_new: false }, Some(got))
+                        if !got.trim().is_empty() && got != session_id
+                )
+            {
+                return Ok(None);
+            }
+            if let Some(updated) = state.store.apply_remote_delivery_status(
                 &origin_delivery_id,
                 &remote_delivery_id,
                 status,
                 target_session.as_deref(),
                 wait_reason.as_deref(),
                 last_error.as_deref(),
-            ) {
+            )? {
                 let target_peer = updated.target_peer.clone();
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));
                 state.broadcast_peer_update(&target_peer).await;
@@ -8617,6 +8828,7 @@ async fn receive_push(
         FederationPushEvent::StreamDelta {
             origin_room_id,
             remote_peer_id,
+            origin_delivery_id,
             mut delta,
         } => {
             let Some(room) = state.store.get_room(&origin_room_id)? else {
@@ -8635,8 +8847,20 @@ async fn receive_push(
                 Some(&remote_peer_id),
             )
             .await;
+            let mapped_peer = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
+            let pending = origin_delivery_id.as_deref().filter(|_| {
+                delta.peer_id == remote_peer_id && room.members.iter().any(|m| m == &mapped_peer)
+            }).map(|id| (id, mapped_peer.as_str()));
+            crate::federation_room_sync::translate_delta(
+                &state.store,
+                source_hub_id,
+                source_node_id,
+                &origin_room_id,
+                pending,
+                &mut delta,
+            )?;
             delta.room_id = Some(origin_room_id);
-            delta.peer_id = map_remote_peer_id_to_local(hub_opt.as_ref(), &remote_peer_id);
+            delta.peer_id = mapped_peer;
             state.broadcast_ui(WsUiEvent::StreamDelta(delta));
         }
         FederationPushEvent::GoalTaskReport {
@@ -8646,17 +8870,9 @@ async fn receive_push(
             question,
             verify_output,
             session_id,
-            from_peer: _,
+            from_peer,
         } => {
-            if let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id)
-                && let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id)
-                && let Some(expected_node) = hub.remote_node_id.as_deref()
-                && source_node_id != Some(expected_node)
-            {
-                return Err(FlockError::PermissionDenied(format!(
-                    "GoalTaskReport for '{task_id}' rejected: sender '{source_node_id:?}' != expected '{expected_node}'"
-                )));
-            }
+            goal::check_callback_source(state, &task_id, source_hub_id, source_node_id, from_peer.as_deref())?;
             goal::handle_remote_task_report(
                 state,
                 &task_id,
@@ -8672,15 +8888,7 @@ async fn receive_push(
             task_id,
             extend_secs,
         } => {
-            if let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id)
-                && let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id)
-                && let Some(expected_node) = hub.remote_node_id.as_deref()
-                && source_node_id != Some(expected_node)
-            {
-                return Err(FlockError::PermissionDenied(format!(
-                    "GoalTaskLeaseRenew for '{task_id}' rejected: sender '{source_node_id:?}' != expected '{expected_node}'"
-                )));
-            }
+            goal::check_callback_source(state, &task_id, source_hub_id, source_node_id, None)?;
             goal::handle_remote_task_lease_renew(state, &task_id, extend_secs).await?;
         }
         FederationPushEvent::GoalTaskTurnFinished {
@@ -8689,15 +8897,7 @@ async fn receive_push(
             output_text,
             error_text,
         } => {
-            if let Ok(Some(link)) = state.store.get_federation_goal_link(&task_id)
-                && let Ok(Some(hub)) = state.store.get_remote_hub(&link.remote_hub_id)
-                && let Some(expected_node) = hub.remote_node_id.as_deref()
-                && source_node_id != Some(expected_node)
-            {
-                return Err(FlockError::PermissionDenied(format!(
-                    "GoalTaskTurnFinished for '{task_id}' rejected: sender '{source_node_id:?}' != expected '{expected_node}'"
-                )));
-            }
+            goal::check_callback_source(state, &task_id, source_hub_id, source_node_id, None)?;
             goal::handle_remote_task_turn_finished(
                 state,
                 &task_id,
@@ -10220,6 +10420,7 @@ pub async fn federation_goal_cancel_route(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederationRoomMessagesQuery {
     #[serde(default)]
     pub after_message_id: Option<String>,
@@ -10265,25 +10466,31 @@ pub async fn federation_room_messages_route(
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let wait_ms = q.wait_ms.unwrap_or(0).min(30_000);
 
-    let (messages, has_more) = if wait_ms > 0 {
+    // The v1 response carries bare ChatMessage rows. Filter before applying
+    // the cursor and page limit so a subset message is never rendered as main.
+    let page = || state.store.list_room_channel_messages_after(
+        &room_id, Some(flock_core::MAIN_CHANNEL_ID), after, limit,
+    );
+    let (rows, has_more) = if wait_ms > 0 {
         // Register for wakeups BEFORE querying so a message arriving in between is not lost.
         let notify = state.hub_inbox.room_notify(&room_id).await;
         let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let first = state.store.list_room_messages_after(&room_id, after, limit)?;
+        let first = page()?;
         if first.0.is_empty() {
             tokio::select! {
                 _ = &mut notified => {}
                 _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
             }
-            state.store.list_room_messages_after(&room_id, after, limit)?
+            page()?
         } else {
             first
         }
     } else {
-        state.store.list_room_messages_after(&room_id, after, limit)?
+        page()?
     };
+    let messages: Vec<_> = rows.into_iter().map(|row| row.message).collect();
     let next_cursor = messages
         .last()
         .map(|m| m.id.clone())
@@ -10448,6 +10655,10 @@ pub async fn federation_cloud_reply_route(
             )
             .into());
         }
+        crate::federation_room_sync::require_main(&state.store, &room.id, pid)?;
+        if pid.starts_with(flock_core::FEDERATION_HISTORY_ID_PREFIX) {
+            return Err(FlockError::InvalidRequest("initial_history is read-only".into()).into());
+        }
         Some(msg)
     } else {
         None
@@ -10590,6 +10801,7 @@ pub async fn federation_cloud_reply_route(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CloudInboxQuery {
     #[serde(default)]
     pub target_peer: String,
@@ -11379,6 +11591,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inbound_dispatch_cannot_expand_an_existing_room() {
+        let state = HubState::new(flock_store::FlockStore::open_in_memory().unwrap());
+        let caller = || FederationCallerContext {
+            verified_node_id: Some("member-origin"),
+            ..Default::default()
+        };
+        let request = |target: &str| {
+            json!({
+                "origin_node_id": "member-origin", "origin_room_id": "origin-room",
+                "origin_peer_id": "reviewer", "target_peer_id": target,
+                "content": "Discuss", "session_strategy": { "kind": "auto" },
+            })
+        };
+        let first = handle_federation_rpc(
+            &state,
+            true,
+            caller(),
+            "dispatch_message",
+            request("chatgpt"),
+        )
+        .await
+        .unwrap();
+        let room_id = first["remote_room_id"].as_str().unwrap();
+        let before = state.store.get_room(room_id).unwrap().unwrap();
+        let messages = state.store.list_room_messages(room_id, 20).unwrap();
+        let links = state.store.find_room_links_by_local(room_id).unwrap();
+        let deliveries = state.store.list_deliveries(None, 20).unwrap();
+        let mut events = state.ui_tx.subscribe();
+        let rejected = handle_federation_rpc(
+            &state,
+            true,
+            caller(),
+            "dispatch_message",
+            request("claude"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(rejected, FlockError::PermissionDenied(ref detail) if detail.contains("not a member"))
+        );
+        let mut outsider = request("chatgpt");
+        outsider["origin_peer_id"] = json!("outsider");
+        outsider["origin_room_title"] = json!("must not change");
+        let rejected = handle_federation_rpc(&state, true, caller(), "dispatch_message", outsider)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rejected, FlockError::PermissionDenied(ref detail) if detail.contains("not a member"))
+        );
+        assert_eq!(state.store.get_room(room_id).unwrap().unwrap(), before);
+        assert_eq!(
+            state.store.list_room_messages(room_id, 20).unwrap(),
+            messages
+        );
+        assert_eq!(
+            state.store.find_room_links_by_local(room_id).unwrap(),
+            links
+        );
+        assert_eq!(state.store.list_deliveries(None, 20).unwrap(), deliveries);
+        assert!(events.try_recv().is_err());
+        let mut follow_up = request("chatgpt");
+        follow_up["content"] = json!("Continue the existing discussion");
+        handle_federation_rpc(&state, true, caller(), "dispatch_message", follow_up)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn dispatch_maps_foreign_workspace_by_git_remote() {
         let checkout = tempfile::tempdir().unwrap();
         for args in [
@@ -11440,6 +11720,8 @@ mod tests {
             } else {
                 json!({"kind":"new", "cwd":foreign})
             };
+            let before = state.store.list_rooms().unwrap().len();
+            let deliveries = state.store.list_deliveries(None, 10).unwrap().len();
             let value = handle_federation_rpc(
                 &state,
                 true,
@@ -11456,8 +11738,15 @@ mod tests {
                     "origin_workspace": foreign, "session_strategy": strategy,
                 }),
             )
-            .await
-            .unwrap();
+            .await;
+            if expected.is_none() {
+                assert!(matches!(value, Err(FlockError::InvalidRequest(reason))
+                    if reason.contains("workspace")));
+                assert_eq!(state.store.list_rooms().unwrap().len(), before);
+                assert_eq!(state.store.list_deliveries(None, 10).unwrap().len(), deliveries);
+                continue;
+            }
+            let value = value.unwrap();
             let room_id = value["remote_room_id"].as_str().unwrap();
             let stored = state.store.get_room(room_id).unwrap().unwrap();
             assert_eq!(stored.default_cwd.as_deref(), expected);
@@ -11513,6 +11802,7 @@ mod tests {
                 .expect("fill outbound channel");
         }
         let delta_evt = FederationPushEvent::StreamDelta {
+            origin_delivery_id: None,
             origin_room_id: "room-1".to_string(),
             remote_peer_id: "claude".to_string(),
             delta: flock_core::StreamDeltaPayload {

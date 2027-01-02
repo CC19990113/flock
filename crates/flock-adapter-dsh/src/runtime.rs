@@ -11,19 +11,21 @@
 //! - Workspace-aware `resolve_auto_session` routing (same-workspace Idle -> same-workspace active ->
 //!   `None` for new workspace-aligned session if `allow_new_session` -> global Idle -> global active).
 //! - Echo-safe `TurnCompleted` reply fallback: marks session `Idle`, broadcasts `SessionUpdated`,
-//!   and persists `content` as a room reply ONLY when DSH has not already posted via `flock_send`.
+//!   and keeps standalone fallback replies tied to the exact parent and session.
 
 use crate::layout::DshLayout;
 use async_trait::async_trait;
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
-    ChatMessage, DispatchPreference, FlockError, HarnessKind, HarnessRuntimeAdapter, PeerProfile,
-    Result, RunState, SessionFilter, SessionRef, SessionStrategy, WsAdapterMessage,
-    WsAdapterTransport, WsUiEvent, now_unix_ms, now_unix_secs,
+    ChannelMessage, ChatMessage, DispatchPreference, FlockError, HarnessKind,
+    HarnessRuntimeAdapter, PeerProfile, Result, RunState, SessionFilter, SessionRef,
+    SessionStrategy, WsAdapterMessage, WsAdapterTransport, WsUiEvent, now_unix_ms, now_unix_secs,
 };
 use flock_store::FlockStore;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
@@ -33,6 +35,12 @@ const LIST_SESSIONS_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const CREATE_SESSION_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const INJECT_PROMPT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const LIST_CACHE_TTL: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    /// Bind a created session before the plugin can call a tool or finish.
+    pub static SESSION_DISCOVERED: Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+}
+
 /// Normalizes a DSH session timestamp into Unix seconds.
 ///
 /// DSH may report timestamps in seconds, milliseconds, microseconds, or nanoseconds.
@@ -89,12 +97,10 @@ impl Drop for InflightGuard {
 #[derive(Debug, Clone)]
 struct ActiveDispatch {
     dispatch_id: Uuid,
-    peer_id: String,
     room_id: String,
     reply_to: Option<String>,
     hop_count: u32,
-    started_at_ms: i64,
-    reply_already_posted: bool,
+    posted_replies: HashSet<String>,
     idle_received: bool,
 }
 
@@ -143,6 +149,9 @@ impl Drop for ActiveDispatchRollbackGuard<'_> {
     }
 }
 
+type ChannelNotify =
+    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
+
 /// Runtime adapter for DeepSeek Harness Desktop communicating over [`WsAdapterTransport`].
 pub struct DshRuntimeAdapter {
     layout: DshLayout,
@@ -150,6 +159,7 @@ pub struct DshRuntimeAdapter {
     store: Option<FlockStore>,
     ui_tx: Option<broadcast::Sender<WsUiEvent>>,
     queue_notify: Option<Arc<Notify>>,
+    channel_notify: Option<Box<ChannelNotify>>,
     inflight: Arc<StdMutex<HashSet<String>>>,
     list_cache: AsyncMutex<HashMap<String, (Instant, Vec<SessionRef>)>>,
     active_dispatches: StdMutex<HashMap<String, ActiveDispatch>>,
@@ -164,6 +174,7 @@ impl DshRuntimeAdapter {
             store: None,
             ui_tx: None,
             queue_notify: None,
+            channel_notify: None,
             inflight: Arc::new(StdMutex::new(HashSet::new())),
             list_cache: AsyncMutex::new(HashMap::new()),
             active_dispatches: StdMutex::new(HashMap::new()),
@@ -182,6 +193,27 @@ impl DshRuntimeAdapter {
 
     pub fn with_queue_notify(mut self, queue_notify: Arc<Notify>) -> Self {
         self.queue_notify = Some(queue_notify);
+        self
+    }
+
+    /// Wake room waiters after a fallback reply has been persisted and published.
+    pub fn with_room_notify<F, Fut>(self, notify: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.with_channel_notify(move |room, _| notify(room))
+    }
+
+    /// Wake only waiters in the channel containing the original message.
+    pub fn with_channel_notify<F, Fut>(mut self, notify: F) -> Self
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.channel_notify = Some(Box::new(move |room, channel| {
+            Box::pin(notify(room, channel))
+        }));
         self
     }
 
@@ -293,7 +325,8 @@ impl DshRuntimeAdapter {
                 "DSH is disconnected, cancellation not confirmed".into(),
             ));
         }
-        self.ws
+        let result = self
+            .ws
             .send_rpc(
                 peer_id,
                 "cancel_session",
@@ -301,6 +334,13 @@ impl DshRuntimeAdapter {
                 Duration::from_secs(5),
             )
             .await?;
+        if result.get("cancelled").and_then(Value::as_bool) != Some(true)
+            || result.get("session_id").is_some_and(|id| id != sid)
+        {
+            return Err(FlockError::Internal(
+                "DSH cancellation not confirmed".into(),
+            ));
+        }
         {
             let mut active = self
                 .active_dispatches
@@ -324,18 +364,6 @@ impl DshRuntimeAdapter {
         if let Some(ref notify) = self.queue_notify {
             notify.notify_one();
         }
-    }
-
-    fn has_peer_replied_in_store(&self, room_id: &str, peer_id: &str, since_ms: i64) -> bool {
-        let Some(ref store) = self.store else {
-            return false;
-        };
-        let Ok(messages) = store.list_room_messages(room_id, 50) else {
-            return false;
-        };
-        messages
-            .iter()
-            .any(|m| m.from_peer == peer_id && m.created_at >= since_ms)
     }
 }
 
@@ -486,7 +514,13 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
         if !self.ws.is_connected(&peer.id).await {
             return Ok(false);
         }
-        if self.is_inflight(&peer.id, session_key) {
+        if self.is_inflight(&peer.id, session_key)
+            || self
+                .active_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&inflight_key(&peer.id, session_key))
+        {
             return Ok(false);
         }
         if is_new_session_key(session_key) {
@@ -572,20 +606,22 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     CREATE_SESSION_RPC_TIMEOUT,
                 )
                 .await?;
-            let sid = extract_session_id(&created).ok_or_else(|| {
-                FlockError::Internal(
-                    "DSH create_session RPC response missing session_id".to_string(),
-                )
-            })?;
+            let sid = extract_session_id(&created)
+                .filter(|sid| !is_new_session_key(sid))
+                .ok_or_else(|| {
+                    FlockError::InvalidRequest(
+                        "DSH create_session RPC response missing a valid session_id".to_string(),
+                    )
+                })?;
+            flock_core::check_created_workspace(cwd.as_deref(), &created)?;
             let resp_title = created
                 .get("title")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or(title);
-            let resp_cwd = created
-                .get("workspace_path")
-                .or_else(|| created.get("cwd"))
-                .and_then(Value::as_str)
+            let resp_cwd = ["workspace_path", "cwd"]
+                .into_iter()
+                .find_map(|key| created[key].as_str().filter(|s| !s.trim().is_empty()))
                 .map(str::to_string)
                 .or(cwd);
             (resp_title, resp_cwd, sid)
@@ -604,11 +640,28 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
             None
         };
 
-        let prompt_text = format_dispatch_prompt(&req);
+        if is_new {
+            if let Ok(result) = SESSION_DISCOVERED.try_with(|bind| bind(&target_session)) {
+                result?;
+            } else if let Some(store) = &self.store
+                && !store
+                    .other_active_rooms_for_session(&req.room_id, &req.peer.id, &target_session)?
+                    .is_empty()
+            {
+                // A direct dispatch can run outside the Hub queue's task-local scope.
+                return Err(FlockError::InvalidRequest(
+                    "DSH create_session returned a session active in another room".into(),
+                ));
+            }
+        }
         let first_msg = req.messages.first();
+        let channel_id = match (&self.store, first_msg) {
+            (Some(store), Some(msg)) => store.message_channel_id(&req.room_id, &msg.id)?,
+            _ => None,
+        };
+        let prompt_text = format_dispatch_prompt(&req, channel_id.as_deref());
         let first_msg_id = first_msg.map(|m| m.id.as_str()).unwrap_or("");
         let first_from_peer = first_msg.map(|m| m.from_peer.as_str()).unwrap_or("human");
-        let dispatch_started_at = now_unix_ms();
 
         // Register active dispatch before `inject_prompt` so even an immediate `flock_send`
         // callback during RPC execution is tracked properly, guarded with an RAII drop-rollback
@@ -620,19 +673,17 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                 .active_dispatches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if active.get(&dispatch_key).is_some_and(|d| !d.idle_received) {
+            if active.contains_key(&dispatch_key) {
                 return Ok(dispatch_busy(target_session));
             }
             active.insert(
                 dispatch_key.clone(),
                 ActiveDispatch {
                     dispatch_id,
-                    peer_id: req.peer.id.clone(),
                     room_id: req.room_id.clone(),
                     reply_to: first_msg.map(|m| m.id.clone()),
                     hop_count: first_msg.map(|m| m.hop_count).unwrap_or(0),
-                    started_at_ms: dispatch_started_at,
-                    reply_already_posted: false,
+                    posted_replies: HashSet::new(),
                     idle_received: false,
                 },
             );
@@ -647,9 +698,11 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                 json!({
                     "session_id": target_session,
                     "text": prompt_text,
-                    "request_id": Uuid::new_v4().to_string(),
+                    "request_id": dispatch_id.to_string(),
+                    "track_completion": true,
                     "room_id": req.room_id,
                     "message_id": first_msg_id,
+                    "channel_id": channel_id,
                     "from_peer": first_from_peer,
                 }),
                 INJECT_PROMPT_RPC_TIMEOUT,
@@ -699,25 +752,22 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
     }
 
     async fn on_outbound_message(&self, peer_id: &str, message: &ChatMessage) {
+        let Some(sid) = message.from_session.as_deref() else {
+            return;
+        };
         let mut active = self
             .active_dispatches
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-
-        if let Some(ref sid) = message.from_session {
-            let key = inflight_key(peer_id, sid);
-            if let Some(entry) = active.get_mut(&key)
-                && entry.room_id == message.room_id
-            {
-                entry.reply_already_posted = true;
-                return;
-            }
-        }
-
-        for entry in active.values_mut() {
-            if entry.peer_id == peer_id && entry.room_id == message.room_id {
-                entry.reply_already_posted = true;
-            }
+        if let Some(entry) = active.get_mut(&inflight_key(peer_id, sid))
+            && peer_id == message.from_peer
+            && entry.room_id == message.room_id
+            && entry.reply_to.is_some()
+            && entry.reply_to == message.reply_to
+        {
+            entry
+                .posted_replies
+                .insert(message.content.trim().to_owned());
         }
     }
 
@@ -767,12 +817,13 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                         .active_dispatches
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if let Some(current) = active.get(&key)
-                        && reported_room.is_some_and(|room| current.room_id != room)
-                    {
+                    let Some(current) = active.get(&key) else {
+                        return Ok(());
+                    };
+                    if reported_room.is_some_and(|room| current.room_id != room) {
                         return Ok(());
                     }
-                    let dispatch = active.remove(&key);
+                    let dispatch = active.remove(&key).expect("verified under lock");
                     let existing = self
                         .store
                         .as_ref()
@@ -796,38 +847,44 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                     dispatch
                 };
                 self.invalidate_list_cache(peer_id).await;
-                let trimmed_content = content.trim();
-                if let Some(active) = active
-                    && !trimmed_content.is_empty()
+                // The Hub owns publication for WS turns. Its acknowledgement
+                // carries an empty body so this standalone path never double-writes.
+                let content = content.trim();
+                if !content.is_empty()
+                    && !active.posted_replies.contains(content)
+                    && let Some(store) = &self.store
                 {
-                    let rid = active.room_id.as_str();
-                    let already_in_store =
-                        self.has_peer_replied_in_store(rid, peer_id, active.started_at_ms);
-
-                        if !active.reply_already_posted
-                            && !already_in_store
-                            && let Some(ref store) = self.store
-                        {
-                            if store.get_room(rid)?.is_none() {
-                                let _ = store.ensure_room(Some(rid), None)?;
-                            }
-                            let reply_msg = ChatMessage {
-                                id: format!("msg-{}", Uuid::new_v4()),
-                                room_id: rid.to_string(),
-                                from_peer: peer_id.to_string(),
-                                from_session: Some(session_id.clone()),
-                                content: trimmed_content.to_string(),
-                                reply_to: active.reply_to.clone(),
-                                hop_count: active.hop_count.saturating_add(1),
-                                attachments: Vec::new(),
-                                created_at: now_unix_ms(),
-                                token_usage: None,
-                            };
-                            store.insert_message(&reply_msg)?;
-                            self.broadcast_ui(WsUiEvent::MessageCreated(reply_msg));
+                    let channel_id = match active.reply_to.as_deref() {
+                        Some(id) => {
+                            store
+                                .message_channel_id(&active.room_id, id)?
+                                .ok_or_else(|| {
+                                    FlockError::InvalidRequest("missing DSH reply parent".into())
+                                })?
                         }
+                        None => flock_core::MAIN_CHANNEL_ID.to_owned(),
+                    };
+                    let reply_msg = ChatMessage {
+                        id: format!("msg-{}", Uuid::new_v4()),
+                        room_id: active.room_id.clone(),
+                        from_peer: peer_id.to_string(),
+                        from_session: Some(session_id.clone()),
+                        content: content.to_owned(),
+                        reply_to: active.reply_to,
+                        hop_count: active.hop_count.saturating_add(1),
+                        attachments: Vec::new(),
+                        created_at: now_unix_ms(),
+                        token_usage: None,
+                    };
+                    store.insert_message_in_channel(&reply_msg, &channel_id)?;
+                    self.broadcast_ui(WsUiEvent::MessageCreated(ChannelMessage {
+                        message: reply_msg,
+                        channel_id: channel_id.clone(),
+                    }));
+                    if let Some(notify) = &self.channel_notify {
+                        notify(active.room_id, channel_id).await;
+                    }
                 }
-
                 self.notify_queue();
                 Ok(())
             }
@@ -1001,10 +1058,47 @@ fn resolve_dispatch_cwd(req: &AdapterDispatchRequest) -> Option<String> {
         .map(str::to_string)
 }
 
-fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
-    let mut lines = vec![format!("[Flock room {}]", req.room_id)];
+fn prompt_field(value: &str) -> String {
+    value.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn append_prompt_message(lines: &mut Vec<String>, msg: &ChatMessage) {
+    lines.push(format!(
+        "From {}: {}",
+        prompt_field(&msg.from_peer),
+        msg.content
+    ));
+    let mut source = format!("[Flock source msg_id={}", prompt_field(&msg.id));
+    if let Some(sid) = msg.from_session.as_deref().filter(|s| !s.trim().is_empty()) {
+        source.push_str(&format!(" from_session={}", prompt_field(sid)));
+    }
+    if let Some(parent) = msg.reply_to.as_deref().filter(|s| !s.trim().is_empty()) {
+        source.push_str(&format!(" reply_to={}", prompt_field(parent)));
+    }
+    source.push(']');
+    lines.push(source);
+    if !msg.attachments.is_empty() {
+        lines.push("Attachments:".into());
+        for att in &msg.attachments {
+            let status = if att.uri.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                "URI supplied"
+            } else if att.text.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                "text supplied"
+            } else {
+                "unavailable"
+            };
+            lines.push(format!("- {} ({status})", prompt_field(&att.name)));
+        }
+    }
+}
+
+fn format_dispatch_prompt(req: &AdapterDispatchRequest, channel_id: Option<&str>) -> String {
+    let mut lines = vec![format!("[Flock room {}]", prompt_field(&req.room_id))];
+    if let Some(id) = channel_id {
+        lines.push(format!("[Flock channel_id={}]", prompt_field(id)));
+    }
     for msg in &req.messages {
-        lines.push(format!("From {}: {}", msg.from_peer, msg.content));
+        append_prompt_message(&mut lines, msg);
     }
     lines.join("\n")
 }
@@ -1012,6 +1106,44 @@ fn format_dispatch_prompt(req: &AdapterDispatchRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_prompt_keeps_attachment_contents_and_paths_private() {
+        let message = ChatMessage {
+            id: "current".into(),
+            room_id: "room".into(),
+            from_peer: "author".into(),
+            from_session: Some("origin".into()),
+            content: "Review this".into(),
+            reply_to: Some("parent".into()),
+            hop_count: 1,
+            attachments: vec![
+                flock_core::Attachment {
+                    name: "notes.txt".into(),
+                    mime_type: None,
+                    uri: Some("file:///local/notes.txt".into()),
+                    text: Some("private contents".into()),
+                },
+                flock_core::Attachment {
+                    name: "missing\r\nfile".into(),
+                    mime_type: None,
+                    uri: Some(" ".into()),
+                    text: None,
+                },
+            ],
+            created_at: 1,
+            token_usage: None,
+        };
+        let mut lines = Vec::new();
+        append_prompt_message(&mut lines, &message);
+        let prompt = lines.join("\n");
+        assert!(prompt.contains("From author: Review this"));
+        assert!(prompt.contains("msg_id=current from_session=origin reply_to=parent"));
+        assert!(prompt.contains("notes.txt"));
+        assert!(prompt.contains(r"missing\r\nfile (unavailable)"));
+        assert!(!prompt.contains("/local/"));
+        assert!(!prompt.contains("private contents"));
+    }
 
     struct MockWs;
     #[async_trait]
@@ -1023,8 +1155,11 @@ mod tests {
             true
         }
         async fn send_rpc(&self, _: &str, method: &str, _: Value, _: Duration) -> Result<Value> {
-            assert_eq!(method, "cancel_session");
-            Err(FlockError::Internal("cancel rejected".into()))
+            match method {
+                "cancel_session" => Err(FlockError::Internal("cancel rejected".into())),
+                "create_session" => Ok(json!({"session_id": "foreign"})),
+                _ => panic!("unexpected RPC {method}"),
+            }
         }
     }
 
@@ -1034,12 +1169,10 @@ mod tests {
             inflight_key("p", "s"),
             ActiveDispatch {
                 dispatch_id: Uuid::new_v4(),
-                peer_id: "p".into(),
                 room_id: "current".into(),
                 reply_to: None,
                 hop_count: 0,
-                started_at_ms: 0,
-                reply_already_posted: false,
+                posted_replies: HashSet::new(),
                 idle_received: false,
             },
         );
@@ -1119,31 +1252,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_create_rejects_foreign_session_and_releases_both_reservations() {
+        let store = FlockStore::open_in_memory().unwrap();
+        store.ensure_room(Some("other"), None).unwrap();
+        let mut req = dispatch_request();
+        req.session_key = "__new__:room-1".into();
+        req.is_new_session = true;
+        let prior = serde_json::from_value(json!({
+            "id": "prior", "room_id": "other", "from_peer": req.peer.id,
+            "from_session": "foreign", "content": "Earlier turn", "created_at": 1
+        }))
+        .unwrap();
+        store.insert_message(&prior).unwrap();
+        let adapter = DshRuntimeAdapter::new(DshLayout::from_dsh_home("unused"), Arc::new(MockWs))
+            .with_store(store);
+        let err = adapter.dispatch(req).await.unwrap_err();
+        assert!(
+            matches!(err, FlockError::InvalidRequest(reason) if reason.contains("another room"))
+        );
+        assert!(adapter.inflight.lock().unwrap().is_empty());
+        assert!(adapter.active_dispatches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn dispatch_rejects_explicit_model_override() {
         let adapter = DshRuntimeAdapter::new(DshLayout::from_dsh_home("unused"), Arc::new(MockWs));
-        let err = adapter
-            .dispatch(AdapterDispatchRequest {
-                peer: PeerProfile {
-                    id: "dsh".to_string(),
-                    display_name: "DSH".to_string(),
-                    aliases: vec![],
-                    harness_kind: HarnessKind::DshDesktop,
-                    capabilities: vec![],
-                    description: String::new(),
-                    endpoint: flock_core::PeerEndpoint::Local,
-                    permissions: flock_core::PeerPermissions::default(),
-                },
-                room_id: "room-1".to_string(),
-                session_key: "sess-1".to_string(),
-                strategy: SessionStrategy::Auto,
-                messages: vec![],
-                caller_workspace: None,
-                is_new_session: false,
-                timeout_secs: None,
-                model: Some("my-model-1".to_string()),
-            })
-            .await
-            .unwrap_err();
+        let mut req = dispatch_request();
+        req.model = Some("my-model-1".to_string());
+        let err = adapter.dispatch(req).await.unwrap_err();
         assert!(matches!(err, FlockError::InvalidRequest(_)));
+    }
+
+    fn dispatch_request() -> AdapterDispatchRequest {
+        AdapterDispatchRequest {
+            peer: PeerProfile {
+                id: "dsh".to_string(),
+                display_name: "DSH".to_string(),
+                aliases: vec![],
+                harness_kind: HarnessKind::DshDesktop,
+                capabilities: vec![],
+                description: String::new(),
+                endpoint: flock_core::PeerEndpoint::Local,
+                permissions: flock_core::PeerPermissions::default(),
+            },
+            room_id: "room-1".to_string(),
+            session_key: "sess-1".to_string(),
+            strategy: SessionStrategy::Auto,
+            messages: vec![],
+            caller_workspace: None,
+            is_new_session: false,
+            timeout_secs: None,
+            model: None,
+        }
     }
 }

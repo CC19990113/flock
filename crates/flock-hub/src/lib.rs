@@ -4,9 +4,11 @@ pub mod error;
 pub mod federation;
 pub mod federation_iroh;
 mod federation_relay;
+pub mod federation_room_sync;
 pub(crate) mod federation_transport;
 mod github;
 pub mod goal;
+pub mod handoff;
 pub mod inbox;
 pub mod mcp;
 pub mod mcp_hub;
@@ -18,6 +20,8 @@ pub mod plugins;
 mod process_logs;
 pub mod queue;
 pub mod relay;
+pub mod room_policy;
+pub mod rounds;
 pub mod routes;
 pub mod schedules;
 pub mod state;
@@ -145,11 +149,12 @@ async fn antigravity_adapter_hook_bridge(
             .filter(|s| flock_core::antigravity::validate_session_id(s));
 
         if ((is_stop && !continuation_active) || is_pre_invocation_first)
-            && !state.store.is_paused().unwrap_or(false)
+            && matches!(state.store.is_paused(), Ok(false))
             && let Some(conv_id) = conv_id
             // Staging while a waiter is listening could reset its deliveries to WaitingIdle
             // and cause duplicate delivery.
             && !state.antigravity_adapter().inbox().has_waiter(conv_id).await
+            && state.antigravity_adapter().inbox().pending_count(conv_id).await == 0
             && let Ok(pending) = state.store.list_pending_deliveries()
         {
             let mut staged_msgs = Vec::new();
@@ -166,6 +171,11 @@ async fn antigravity_adapter_hook_bridge(
                 else {
                     continue;
                 };
+                if state.store.request_is_stopped(&d.message_id).unwrap_or(false)
+                    || state.store.is_room_paused(&d.room_id).unwrap_or(false)
+                {
+                    continue;
+                }
                 let matches_session = match d.target_session.as_deref() {
                     Some(sid) => sid == conv_id,
                     None => {
@@ -182,18 +192,38 @@ async fn antigravity_adapter_hook_bridge(
                 let Ok(Some(msg)) = state.store.get_message(&d.message_id) else {
                     continue;
                 };
-                if let Ok(Some(dispatched)) = state.store.update_delivery(
-                    &d.id,
-                    DeliveryStatus::Dispatched,
-                    Some(conv_id),
-                    Some(d.attempts + 1),
-                    None,
-                    Some(None),
-                    None,
-                ) {
+                let Ok(Some(channel_id)) = state.store.message_channel_id(&d.room_id, &msg.id) else {
+                    continue;
+                };
+                // A hook is a claimant, just like a waiting room window. It
+                // cannot steal a pending Pull or another session's receipt.
+                let _guard = state.lock_delivery_updates();
+                if d.wait_reason.as_deref() == Some(flock_store::LOCAL_PULL_PENDING)
+                    || !crate::inbox::can_claim(&state, &channel_id, &d, Some(conv_id), &msg)
+                    || state.hub_inbox.absorbs(&d, &msg, &channel_id, &state)
+                    || !matches!(state.store.session_dispatch_active(&d.target_peer, conv_id), Ok(false))
+                {
+                    continue;
+                }
+                let reserved = DeliveryRecord {
+                    status: DeliveryStatus::Dispatched,
+                    target_session: Some(conv_id.to_string()),
+                    attempts: d.attempts + 1,
+                    debounce_until: None,
+                    next_retry_at: None,
+                    wait_reason: None,
+                    ..d.clone()
+                };
+                if let Ok(Some(dispatched)) = state
+                    .store
+                    .update_delivery_if_current(&d, &reserved, true)
+                {
                     state.broadcast_ui(WsUiEvent::DeliveryUpdated(dispatched.clone()));
                     staged_deliveries.push((dispatched, conv_id.to_string()));
                     staged_msgs.push(msg);
+                    // A hook has a single transcript tail and return owner.
+                    // Keep all other requests pending for their own turn.
+                    break;
                 }
             }
             if !staged_msgs.is_empty() {
@@ -270,21 +300,15 @@ async fn antigravity_adapter_hook_bridge(
     if accepted {
         let now = now_unix_ms();
         for (d, conv_id) in &staged_deliveries {
-            if let Ok(Some(updated)) = state.store.update_delivery(
-                &d.id,
-                DeliveryStatus::Delivered,
-                Some(conv_id),
-                None,
-                Some(None),
-                Some(None),
-                Some(Some(now)),
-            ) {
-                let updated = state
-                    .store
-                    .set_delivery_wait_reason(&updated.id, None)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(updated);
+            let received = DeliveryRecord {
+                status: DeliveryStatus::Delivered,
+                target_session: Some(conv_id.clone()),
+                wait_reason: None,
+                last_error: None,
+                delivered_at: Some(now),
+                ..d.clone()
+            };
+            if let Ok(Some(updated)) = state.store.update_delivery_if_current(d, &received, false) {
                 state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
                 crate::queue::notify_origin_delivery_status(&state, &updated);
             }
@@ -312,27 +336,28 @@ async fn antigravity_adapter_hook_bridge(
         } else {
             "app_hook_rejected: Stop hook did not continue turn"
         };
-        for (d, _) in &staged_deliveries {
-            if let Ok(Some(updated)) = state.store.update_delivery(
-                &d.id,
-                DeliveryStatus::WaitingIdle,
-                None,
-                None,
-                None,
-                Some(None),
-                None,
-            ) {
-                let _ = state
-                    .store
-                    .set_delivery_wait_reason(&updated.id, Some(rejected_reason));
-                let refreshed = state
-                    .store
-                    .get_delivery(&updated.id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(updated);
-                state.broadcast_ui(WsUiEvent::DeliveryUpdated(refreshed.clone()));
-                crate::queue::notify_origin_delivery_status(&state, &refreshed);
+        for (d, conv_id) in &staged_deliveries {
+            state.antigravity_adapter().inbox()
+                .remove_messages_by_id(Some(conv_id), std::slice::from_ref(&d.message_id)).await;
+            let unknown = !resp_parts.status.is_success() || parsed_hook_resp.is_none();
+            let rejected = DeliveryRecord {
+                status: if unknown {
+                    DeliveryStatus::Dispatched
+                } else if state.store.request_is_stopped(&d.message_id).unwrap_or(true) {
+                    DeliveryStatus::Cancelled
+                } else {
+                    DeliveryStatus::WaitingIdle
+                },
+                wait_reason: Some(if unknown {
+                    flock_store::DISPATCH_RESULT_UNKNOWN
+                } else {
+                    rejected_reason
+                }.into()),
+                ..d.clone()
+            };
+            if let Ok(Some(updated)) = state.store.update_delivery_if_current(d, &rejected, false) {
+                state.broadcast_ui(WsUiEvent::DeliveryUpdated(updated.clone()));
+                crate::queue::notify_origin_delivery_status(&state, &updated);
             }
         }
     }
@@ -358,6 +383,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
     let cors = auth::build_cors_layer();
 
     let peer_router = Router::new()
+        .route(
+            "/api/v1/rooms/{id}/summary",
+            put(routes::put_room_summary).delete(routes::clear_room_summary),
+        )
         .route("/api/v1/schedules", get(schedules::list_schedules))
         .route("/api/v1/schedules/{id}", get(schedules::get_schedule))
         .route(
@@ -400,6 +429,26 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms/{id}",
             patch(routes::update_room).delete(routes::delete_room),
         )
+        .route(
+            "/api/v1/rooms/{id}/human-message/preview",
+            post(routes::preview_human_channel_message),
+        )
+        .route(
+            "/api/v1/rooms/{id}/human-message",
+            post(routes::post_human_channel_message),
+        )
+        .route(
+            "/api/v1/rooms/{id}/ai-handoff",
+            get(routes::get_room_ai_handoff).put(routes::put_room_ai_handoff),
+        )
+        .route(
+            "/api/v1/rooms/{id}/pause",
+            post(routes::pause_room),
+        )
+        .route(
+            "/api/v1/rooms/{id}/resume",
+            post(routes::resume_room),
+        )
         .route("/api/v1/rooms/{id}/goals", post(routes::create_room_goal))
         .route(
             "/api/v1/approvals/{id}/resolve",
@@ -408,6 +457,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/api/v1/deliveries/{id}/cancel",
             post(routes::cancel_delivery),
+        )
+        .route(
+            "/api/v1/requests/{request_id}/stop",
+            post(routes::stop_request),
         )
         .route(
             "/api/v1/deliveries/{id}/retry",
@@ -661,19 +714,26 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/rooms",
             get(routes::list_rooms).post(routes::create_room),
         )
+        .route("/api/v1/rooms/{id}", get(routes::get_room))
         .route("/api/v1/worktrees", get(worktrees::list_worktrees_route))
         .route("/api/v1/worktrees/{id}", get(worktrees::get_worktree_route))
         .route(
             "/api/v1/rooms/{id}/messages",
-            get(routes::get_room_messages).post(routes::post_room_message),
+            get(routes::get_room_messages).post(routes::post_room_channel_message),
         )
+        .route("/api/v1/rooms/{id}/channels", get(routes::get_room_channels))
+        .merge(rounds::router())
         .route("/api/v1/rooms/{id}/usage", get(routes::get_room_usage))
-        .route("/api/v1/rooms/{id}/wait", get(routes::wait_room_messages))
+        .route("/api/v1/rooms/{id}/wait", get(routes::wait_channel_messages))
+        .route(
+            "/api/v1/rooms/{id}/messages/{message_id}",
+            get(routes::get_room_message),
+        )
         .route(
             "/api/v1/rooms/{id}/messages/{message_id}/work-record",
             get(routes::get_message_work_record),
         )
-        .route("/api/v1/messages", post(routes::post_message))
+        .route("/api/v1/messages", post(routes::post_channel_message))
         .route("/api/v1/messages/search", get(routes::search_messages))
         .route("/api/v1/approvals", get(routes::list_approvals))
         .route(
@@ -981,30 +1041,46 @@ async fn log_tagged_tool_requests(
 
     let started = Instant::now();
     let timestamp_ms = now_unix_ms();
-    let peer_raw = req
-        .headers()
-        .get("x-flock-peer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("dsh")
-        .to_string();
+    // A malformed caller must not be attributed to the default peer or trigger a
+    // command-log write and broadcast, even when the downstream route rejects it.
+    let peer_raw = match routes::peer_from_headers(req.headers()) {
+        Ok(peer) => peer.unwrap_or("dsh").to_owned(),
+        Err(err) => return error::HubHttpError(err).into_response(),
+    };
 
     const MAX_LOG_REQ_BYTES: usize = 8 * 1024 * 1024;
     const MAX_LOG_RESP_BYTES: usize = 16 * 1024 * 1024;
 
-    let (parts, body) = req.into_parts();
-    let query_str = parts.uri.query().unwrap_or("").to_string();
-    let req_bytes = to_bytes(body, MAX_LOG_REQ_BYTES).await.unwrap_or_default();
-    let args_summary = if !req_bytes.is_empty() {
-        String::from_utf8_lossy(&req_bytes).to_string()
-    } else if !query_str.is_empty() {
-        format!("?{query_str}")
+    // Match the MCP Memory policy: keep the audit event, but never persist
+    // credentials, note text, search queries or generated previews in logs.
+    let path = req.uri().path();
+    let private = tool_name == "flock_memory"
+        || path.starts_with("/api/v1/memory/")
+        || path.starts_with("/api/v1/sessiongraph/vault")
+        || matches!(
+            path,
+            "/api/v1/sessiongraph/context"
+                | "/api/v1/sessiongraph/conflicts"
+                | "/api/v1/sessiongraph/learning"
+        );
+    let (args_summary, rebuilt) = if private {
+        (String::new(), req)
     } else {
-        String::new()
+        let (parts, body) = req.into_parts();
+        let query_str = parts.uri.query().unwrap_or("").to_string();
+        let req_bytes = to_bytes(body, MAX_LOG_REQ_BYTES).await.unwrap_or_default();
+        let args_summary = if !req_bytes.is_empty() {
+            String::from_utf8_lossy(&req_bytes).to_string()
+        } else if !query_str.is_empty() {
+            format!("?{query_str}")
+        } else {
+            String::new()
+        };
+        (
+            args_summary,
+            Request::from_parts(parts, Body::from(req_bytes)),
+        )
     };
-
-    let rebuilt = Request::from_parts(parts, Body::from(req_bytes));
     let resp = next.run(rebuilt).await;
     let status = resp.status();
     let ok = status.is_success();
@@ -1015,7 +1091,9 @@ async fn log_tagged_tool_requests(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok());
 
-    let (resp_out, resp_rebuilt) = if content_len.is_some_and(|n| n > MAX_LOG_RESP_BYTES) {
+    let (resp_out, resp_rebuilt) = if private {
+        (String::new(), resp)
+    } else if content_len.is_some_and(|n| n > MAX_LOG_RESP_BYTES) {
         ("[response > 16 MiB omitted]".to_string(), resp)
     } else {
         let (resp_parts, resp_body) = resp.into_parts();

@@ -1,5 +1,5 @@
 import { type MouseEvent, type ReactNode } from "react";
-import { Command, Moon, PauseCircle, PlayCircle, Sun } from "lucide-react";
+import { Command, FolderGit2, Moon, PauseCircle, PlayCircle, Sun } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/Tooltip";
 import { cn } from "@/lib/utils";
 import { formatUptime } from "../api";
@@ -23,12 +23,14 @@ export type TitleBarProps = ShellProps & {
   titleSlot?: ReactNode;
   /** Optional handler to open the global Command palette (⌘K). */
   onOpenCommand?: () => void;
+  onOpenProjects?: () => void;
 };
 
 export function TitleBar({
   model,
   titleSlot,
   onOpenCommand,
+  onOpenProjects,
 }: TitleBarProps) {
   const {
     t,
@@ -202,6 +204,15 @@ export function TitleBar({
           </Tooltip>
         )}
 
+        {onOpenProjects && (
+          <button type="button" onClick={onOpenProjects}
+            aria-label={resolvedLocale === "zh-CN" ? "打开项目中心" : "Open projects"}
+            title={resolvedLocale === "zh-CN" ? "项目中心" : "Projects"}
+            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-secondary hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
+            <FolderGit2 className="size-4" aria-hidden />
+            <span className="hidden sm:inline">{resolvedLocale === "zh-CN" ? "项目" : "Projects"}</span>
+          </button>
+        )}
         <Queue model={model} />
 
         {onOpenCommand && (

@@ -9,10 +9,10 @@ test("Files is lazy, removes device paths, and reuses the session result", async
   const files = inspector.getByRole("tab", { name: sg.inspectorTabFiles });
   expect(scenario.requests("touched")).toEqual([]);
   await files.click();
-  const paths = inspector.locator(".gm-session-file-path");
+  const paths = inspector.getByTitle("/demo/Local-shared.ts");
   await expect(paths).toHaveText(["/demo/Local-shared.ts"]);
   await expect(inspector).not.toContainText("/dev/null");
-  await expect(files.locator(".gm-tab-count")).toHaveText("1");
+  await expect(files.getByText("1", { exact: true })).toHaveText("1");
   await inspector.getByRole("tab", { name: sg.inspectorTabContext }).click();
   await expect(paths).toHaveCount(0);
   await files.click();
@@ -26,13 +26,13 @@ test("Lineage reads depth three on demand, caches the tree and follows a descend
   const lineage = inspector.getByRole("tab", { name: sg.inspectorTabLineage });
   expect(scenario.requests("trace")).toEqual([]);
   await lineage.click();
-  await expect(inspector.locator(".gm-lineage-card .gm-card-title")).toHaveText(["Local parent shared", "Local child shared"]);
+  await expect(inspector.locator(".gm-lineage-card").getByText(/^Local (parent|child) shared$/)).toHaveText(["Local parent shared", "Local child shared"]);
   await inspector.getByRole("tab", { name: sg.inspectorTabContext }).click();
   await lineage.click();
-  await expect(lineage.locator(".gm-tab-count")).toHaveText("2");
+  await expect(lineage.getByText("2", { exact: true })).toHaveText("2");
   expect(scenario.requests("trace")).toEqual([{ operation: "trace", session_id: "shared", depth: 3 }]);
-  await inspector.locator(".gm-lineage-branch button").click();
-  await expect(inspector.locator(".gm-transcript")).toContainText("Local anchor child-shared");
+  await inspector.getByRole("button", { name: /Local child shared/ }).click();
+  await expect(inspector.getByRole("tabpanel")).toContainText("Local anchor child-shared");
   expect(scenario.requests("session").at(-1)).toMatchObject({ session_id: "child-shared", start_seq: 0 });
 });
 
@@ -67,7 +67,7 @@ test("clipboard receives the full session ID, message, raw JSON and exported Mar
   });
   await inspect(desktop);
   const inspector = pane(page);
-  await inspector.locator(".gm-inspector-meta").getByTitle(sg.copySessionTooltip).click();
+  await button(inspector, sg.copySessionTooltip).click();
   await inspector.locator(".gm-msg").filter({ hasText: "Local anchor" }).getByTitle(sg.copyMsgTooltip).click();
   await button(inspector, sg.expandToolBtn).click();
   await button(inspector, sg.copyRawBtn).click();
@@ -84,18 +84,18 @@ for (const room of [true, false]) {
   test("explicit auto strategy for both selected peers in " + (room ? "room" : "new discussion"), async ({ desktop, page }) => {
     const scenario = await inspect(desktop);
     await pane(page).locator(".gm-send-header-btn").click();
-    const dialog = page.getByRole("dialog");
+    const dialog = page.getByRole("dialog", { name: sg.sendDialogTitle });
     if (room) await choose(page, sg.sendSelectRoomLabel, roomB.title);
     else await button(dialog, sg.sendModePeer).click();
-    await dialog.locator(".gm-send-peer-chip:not(.active)").click();
-    await expect(dialog.locator(".gm-send-peer-chip.active")).toHaveCount(2);
+    await dialog.getByRole("group", { name: sg.sendSelectPeersLabel }).getByRole("button", { pressed: false }).click();
+    await expect(dialog.getByRole("group", { name: sg.sendSelectPeersLabel }).getByRole("button", { pressed: true })).toHaveCount(2);
     await dialog.locator("textarea").fill("Review these findings");
-    const preview = await dialog.locator(".gm-send-preview").innerText();
+    const preview = await dialog.getByRole("region", { name: sg.sendPreviewLabel }).innerText();
     expect(preview).toContain("Review these findings");
     expect(preview).toContain("Local anchor");
     await button(dialog, sg.sendSubmitBtn).click();
     await expect(dialog).toHaveCount(0);
-    await expect(page.locator(".gm-toast")).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: sg.sendToastOpenRoom })).toBeVisible();
     expect(scenario.sent).toHaveLength(1);
     const sent = scenario.sent[0];
     expect(sent.roomId).toBe(room ? roomB.id : undefined);
@@ -108,8 +108,8 @@ for (const room of [true, false]) {
 test("Cancel discards the draft without a send request", async ({ desktop, page }) => {
   const scenario = await inspect(desktop);
   await button(rows(page), sg.sendToCollabBtn).click();
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.locator(".gm-send-preview")).toContainText("Local build digest");
+  const dialog = page.getByRole("dialog", { name: sg.sendDialogTitle });
+  await expect(dialog.getByRole("region", { name: sg.sendPreviewLabel })).toContainText("Local build digest");
   await dialog.locator("textarea").fill("Not for delivery");
   await button(dialog, sg.cancelBtn).click();
   await expect(dialog).toHaveCount(0);
@@ -123,7 +123,7 @@ for (const kind of ["new", "existing"] as const) {
   test("send uses the explicitly selected " + kind + " session strategy", async ({ desktop, page }) => {
     const scenario = await inspect(desktop);
     await button(rows(page), sg.sendToCollabBtn).click();
-    const dialog = page.getByRole("dialog");
+    const dialog = page.getByRole("dialog", { name: sg.sendDialogTitle });
     const choice = button(dialog, kind === "new" ? "New session" : "Existing session");
     await choice.click();
     await expect(choice).toHaveAttribute("aria-pressed", "true");
