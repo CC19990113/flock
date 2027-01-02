@@ -409,10 +409,17 @@ pub async fn resolve_human_channel(
             target.session_strategy = route.session_strategy.clone();
             target.model = route.model.clone();
         }
+        let mut original_workspace = None;
         if input.supplement_request_id.is_some() {
             let prior = recipients
                 .get(id)
                 .ok_or_else(|| invalid("supplement target was not in original request"))?;
+            if matches!(peer.endpoint, PeerEndpoint::Local) {
+                original_workspace = match &prior.session_strategy {
+                    SessionStrategy::New { cwd, .. } => cwd.clone(),
+                    _ => store.delivery_workspace(prior)?,
+                };
+            }
             if let Some(sid) = prior
                 .target_session
                 .as_deref()
@@ -426,10 +433,15 @@ pub async fn resolve_human_channel(
                 target.session_strategy = prior.session_strategy.clone();
             }
             target.model = prior.model.clone();
+        } else {
+            target.model = flock_core::validate_model_override(
+                target
+                    .model
+                    .as_ref()
+                    .or_else(|| room.peer_models.get(id))
+                    .map(String::as_str),
+            )?;
         }
-        target.model = flock_core::validate_model_override(
-            target.model.as_ref().or_else(|| room.peer_models.get(id)).map(String::as_str)
-        )?;
         let member_tree = store.peer_worktree_id(room_id, id)?;
         let tree = member_tree.as_ref().or(room.worktree_id.as_ref());
         if tree.is_none()
@@ -467,12 +479,11 @@ pub async fn resolve_human_channel(
             };
         }
         if let Some(tree) = tree {
-            // Queue publication treats an inherited room cwd as a default,
-            // not as an override of the member's linked worktree.
+            // An explicit checkout stays explicit even when its path happens
+            // to equal the room default. Only fill an omitted path.
             match &mut target.session_strategy {
                 SessionStrategy::New { cwd, .. }
-                    if cwd.as_deref().is_none_or(|path| path.trim().is_empty())
-                        || cwd.as_deref() == room.default_cwd.as_deref() =>
+                    if cwd.as_deref().is_none_or(|path| path.trim().is_empty()) =>
                 {
                     *cwd = Some(crate::worktrees::linked_record(state, tree).await?.path);
                 }
@@ -542,6 +553,15 @@ pub async fn resolve_human_channel(
                 }
             }
         };
+        if let Some(original) = original_workspace.filter(|p| !flock_core::is_scratch_workspace(p))
+            && !workspace
+                .as_deref()
+                .is_some_and(|p| flock_core::workspace_paths_match(p, &original))
+        {
+            return Err(FlockError::Conflict(format!(
+                "the original workspace for '{id}' is unavailable, restore it before supplementing"
+            )));
+        }
         if matches!(target.session_strategy, SessionStrategy::New { .. })
             && !peer.permissions.allow_new_session
         {

@@ -24,6 +24,23 @@ pub fn workspace_paths_match(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// A legacy create_session ACK may omit the path. If the adapter reports a
+/// directory, it must agree with the requested one before sending any input.
+pub fn check_created_workspace(requested: Option<&str>, created: &serde_json::Value) -> Result<()> {
+    if let Some(expected) = requested.filter(|s| !s.trim().is_empty()) {
+        for key in ["workspace_path", "cwd"] {
+            if let Some(actual) = created[key].as_str().filter(|p| !p.trim().is_empty())
+                && !workspace_paths_match(actual, expected)
+            {
+                return Err(crate::FlockError::InvalidRequest(
+                    "create_session returned a different workspace".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Accepts only an existing absolute workspace on this host.
 /// Windows drive paths with a spurious leading slash are never local.
 pub fn local_workspace_dir(raw: &str) -> Option<&str> {

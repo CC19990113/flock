@@ -480,7 +480,9 @@ async fn validate_and_enqueue_inner(
         }
     }
     let mut targets = req.targets;
-    if targets.is_empty() {
+    let broadcast = targets.is_empty();
+    let broadcast_room = existing_room_before.as_ref().filter(|_| broadcast).cloned();
+    if broadcast {
         if let Some(ref room) = existing_room_before {
             for member in &room.members {
                 if matches!(
@@ -492,28 +494,39 @@ async fn validate_and_enqueue_inner(
                 if !channel.includes_member(state, member)? {
                     continue;
                 }
-                let canonical_id = state
-                    .store
-                    .resolve_peer(member)?
-                    .map(|peer| peer.id)
-                    .unwrap_or_else(|| member.clone());
+                let peer = state.store.resolve_peer(member)?.ok_or_else(|| {
+                    FlockError::NotFound(format!("unknown target peer '{member}'"))
+                })?;
+                let canonical_id = peer.id.clone();
                 if !is_human && canonical_id == from_peer {
                     continue;
                 }
+                // Room history alone cannot authorize a different checkout.
+                // When a member has a linked worktree, use its project for
+                // the comparison even if the room also has a default.
+                let member_tree = state.store.peer_worktree_id(&room.id, &canonical_id)?;
+                let member_path = match member_tree {
+                    Some(id) => Some(crate::worktrees::linked_record(state, &id).await?.path),
+                    None => None,
+                };
+                let cwd = member_path.as_deref().or(room.default_cwd.as_deref());
                 let session_strategy = if let Some(sid) = room
                     .peer_sessions
                     .get(&canonical_id)
                     .or_else(|| room.peer_sessions.get(member))
                     .filter(|sid| auto_candidate_is_available(state, &room.id, &canonical_id, sid))
-                {
+                    .filter(|sid| {
+                        peer.permissions.allow_reuse_session
+                            && history_matches_project(state, &peer, sid, cwd)
+                    }) {
                     SessionStrategy::Existing {
                         session_id: sid.clone(),
                         fallback_to_new: true,
                     }
-                } else if room.default_cwd.is_some() {
+                } else if let Some(cwd) = cwd {
                     SessionStrategy::New {
                         title: None,
-                        cwd: room.default_cwd.clone(),
+                        cwd: Some(cwd.to_owned()),
                     }
                 } else {
                     SessionStrategy::Auto
@@ -790,9 +803,7 @@ async fn validate_and_enqueue_inner(
                 let wt = crate::worktrees::linked_record(state, id).await?;
                 match &mut strategy {
                     SessionStrategy::New { cwd, .. } => {
-                        if cwd.as_deref().is_none_or(|p| p.trim().is_empty())
-                            || cwd.as_deref() == routing_cwd
-                        {
+                        if broadcast || cwd.as_deref().is_none_or(|p| p.trim().is_empty()) {
                             *cwd = Some(wt.path);
                         }
                     }
@@ -1061,6 +1072,7 @@ async fn validate_and_enqueue_inner(
             round_topic: channel_req.round_topic.as_deref(),
             purpose: channel_req.purpose.as_deref(),
             confirmation: idempotency.as_ref().and_then(|op| op.confirmation.as_ref()),
+            broadcast_room: broadcast_room.as_ref(),
         };
         if guard_hops {
             let recent = if let Some(channel_id) = channel_id.as_deref() {
@@ -1823,6 +1835,23 @@ pub(crate) async fn cross_room_reply_session(
     Ok(resumable.then(|| sid.to_owned()))
 }
 
+fn history_matches_project(
+    state: &HubState,
+    peer: &PeerProfile,
+    sid: &str,
+    project: Option<&str>,
+) -> bool {
+    !matches!(peer.endpoint, PeerEndpoint::Local)
+        || project.is_none_or(|cwd| {
+            is_scratch_or_sentinel_workspace(cwd)
+                || state.store.get_session(&peer.id, sid).is_ok_and(|session| {
+                    session
+                        .and_then(|s| s.workspace_path)
+                        .is_some_and(|path| flock_core::workspace_paths_match(&path, cwd))
+                })
+        })
+}
+
 pub(crate) async fn resolve_initial_session(
     state: &Arc<HubState>,
     peer: &PeerProfile,
@@ -1900,15 +1929,7 @@ pub(crate) async fn resolve_initial_session(
             // A direct return has its own routing evidence. Ordinary history
             // must still refer to the project this operation was published for.
             let history_candidate = |sid: &str| {
-                room_candidate(sid)
-                    && (!matches!(peer.endpoint, PeerEndpoint::Local)
-                        || project.is_none_or(|cwd| {
-                            is_scratch_or_sentinel_workspace(cwd)
-                                || state.store.get_session(&peer.id, sid).is_ok_and(|session| {
-                                    session.and_then(|s| s.workspace_path)
-                                        .is_some_and(|path| flock_core::workspace_paths_match(&path, cwd))
-                                })
-                        }))
+                room_candidate(sid) && history_matches_project(state, peer, sid, project)
             };
 
             // 2. Room history affinity: newest resumable message in this room originating from `peer`
@@ -3421,6 +3442,7 @@ pub(crate) async fn dispatch_ws_adapter(
             .ok_or_else(|| {
                 FlockError::Internal("create_session RPC response missing session_id".to_string())
             })?;
+        flock_core::check_created_workspace(cwd.as_deref(), &created)?;
         // Completion may precede the injection ACK. Give its reply a real
         // parent session before the adapter can emit the first frame.
         state.bind_created_session(first_delivery, &sid)?;
@@ -3512,7 +3534,7 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
     messages: &[ChatMessage],
     timeout_secs: Option<u64>,
 ) -> Result<RuntimeDispatchResult> {
-    let request = prepare_runtime_request(
+    let mut request = prepare_runtime_request(
         state,
         peer,
         session_key,
@@ -3521,6 +3543,19 @@ pub(crate) async fn dispatch_runtime_adapter_with_timeout_or_busy(
         timeout_secs,
     )
     .await?;
+    // Goal dispatch bypasses the room queue and has no publication snapshot.
+    if request.model.is_none()
+        && (!matches!(peer.endpoint, PeerEndpoint::Local)
+            || peer.harness_kind.supports_cli_model_override())
+        && let Some(room) = state.store.get_room(&request.room_id)?
+    {
+        request.model = flock_core::validate_model_override(
+            room.peer_models
+                .get(&first_delivery.target_peer)
+                .or_else(|| room.peer_models.get(&peer.id))
+                .map(String::as_str),
+        )?;
+    }
     send_runtime_request(state, adapter, peer, first_delivery, messages, request).await
 }
 
@@ -3590,30 +3625,9 @@ async fn prepare_runtime_request(
     };
     let is_new_session = is_new_session_key(session_key);
 
-    let effective_model = if first_delivery
-        .model
-        .as_deref()
-        .is_some_and(|m| !m.trim().is_empty())
-    {
-        flock_core::validate_model_override(first_delivery.model.as_deref())?
-    } else if let Some(room) = room {
-        let candidate = room
-            .peer_models
-            .get(&first_delivery.target_peer)
-            .or_else(|| room.peer_models.get(&peer.id))
-            .map(String::as_str);
-        match flock_core::validate_model_override(candidate)? {
-            Some(m)
-                if !matches!(peer.endpoint, PeerEndpoint::Local)
-                    || peer.harness_kind.supports_cli_model_override() =>
-            {
-                Some(m)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
+    // A queued request owns its publication-time model. None intentionally
+    // leaves the native default in force across later room edits and retries.
+    let effective_model = flock_core::validate_model_override(first_delivery.model.as_deref())?;
 
     Ok(AdapterDispatchRequest {
         peer: peer.clone(),
@@ -4839,6 +4853,58 @@ mod tests {
             endpoint: PeerEndpoint::Local,
             permissions: flock_core::PeerPermissions::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn t05_legacy_broadcast_rechecks_the_session_before_commit() {
+        let store = FlockStore::open_in_memory().unwrap();
+        let peer = test_peer("broadcast-peer", flock_core::HarnessKind::DshDesktop);
+        store.upsert_peer(&peer).unwrap();
+        let room = store
+            .create_room(None, &[peer.id.clone()], Some("/first"), None)
+            .unwrap();
+        let state = HubState::new(store);
+        let bind =
+            |workspace: &str| {
+                state.store.upsert_session(&serde_json::from_value(json!({
+                "peer_id":peer.id, "session_id":"broadcast-sid", "workspace_path":workspace,
+                "run_state":"idle", "updated_at": 1,
+            })).unwrap()).unwrap();
+            };
+        bind("/first");
+        state
+            .store
+            .insert_message(
+                &serde_json::from_value(json!({
+                    "room_id": room.id, "id":"earlier", "from_peer":peer.id,
+                    "from_session":"broadcast-sid", "content":"ready", "created_at":10,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let gate = state.worktree_gate.write().await;
+        let mut sent = std::pin::pin!(validate_and_enqueue(
+            &state,
+            SendMessageRequest {
+                room_id: Some(room.id.clone()),
+                room_title: None,
+                from_peer: None,
+                from_session: None,
+                content: "same project only".into(),
+                targets: vec![],
+                reply_to: None,
+                attachments: None,
+            }
+        ));
+        assert!(futures_util::poll!(&mut sent).is_pending());
+        bind("/other");
+        drop(gate);
+        assert!(matches!(sent.await, Err(FlockError::Conflict(_))));
+        assert_eq!(
+            state.store.list_room_messages(&room.id, 5).unwrap().len(),
+            1
+        );
+        assert!(state.store.list_deliveries(None, 5).unwrap().is_empty());
     }
 
     #[tokio::test]

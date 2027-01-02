@@ -613,15 +613,15 @@ impl HarnessRuntimeAdapter for DshRuntimeAdapter {
                         "DSH create_session RPC response missing a valid session_id".to_string(),
                     )
                 })?;
+            flock_core::check_created_workspace(cwd.as_deref(), &created)?;
             let resp_title = created
                 .get("title")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or(title);
-            let resp_cwd = created
-                .get("workspace_path")
-                .or_else(|| created.get("cwd"))
-                .and_then(Value::as_str)
+            let resp_cwd = ["workspace_path", "cwd"]
+                .into_iter()
+                .find_map(|key| created[key].as_str().filter(|s| !s.trim().is_empty()))
                 .map(str::to_string)
                 .or(cwd);
             (resp_title, resp_cwd, sid)

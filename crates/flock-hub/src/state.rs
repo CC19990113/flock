@@ -1447,6 +1447,28 @@ impl HubState {
         let Some(updated) = self.store.update_delivery_if_current(&row, &next, false)? else {
             return Ok(false);
         };
+        // A newly launched CLI may report its native ID long before the
+        // session list refreshes. Associate only this successful binding
+        // with the published checkout. A concurrent registration wins.
+        let project = match &row.session_strategy {
+            SessionStrategy::New { cwd, .. } => cwd.clone(),
+            SessionStrategy::Auto => self.store.delivery_workspace(&row)?,
+            SessionStrategy::Existing { .. } => None,
+        };
+        if let Some(path) = project.filter(|p| !flock_core::is_scratch_workspace(p)) {
+            let now = now_unix_secs();
+            self.store.remember_session_workspace(&SessionRef {
+                peer_id: row.target_peer.clone(),
+                session_id: sid.to_owned(),
+                workspace_path: Some(path),
+                title: None,
+                run_state: RunState::Busy,
+                busy_since: Some(now),
+                updated_at: now,
+                summary: None,
+                stalled: false,
+            })?;
+        }
         self.record_active_room_peer_session(&row.room_id, &row.target_peer, sid);
         drop(guard);
         self.broadcast_ui(WsUiEvent::DeliveryUpdated(updated));

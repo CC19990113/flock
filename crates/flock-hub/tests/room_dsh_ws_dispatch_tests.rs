@@ -114,7 +114,7 @@ async fn test_dsh_new_session_completion_before_ack_preserves_session_and_origin
                         let result = match method.as_str() {
                             "create_session" => {
                                 assert_eq!(params["cwd"], "/work/explicit");
-                                json!({"session_id":"native","workspace_path":"/work/actual"})
+                                json!({"session_id":"native","workspace_path":"/work/explicit/"})
                             }
                             "inject_prompt" => {
                                 assert_eq!(params["session_id"], "native");
@@ -177,7 +177,7 @@ async fn test_dsh_new_session_completion_before_ack_preserves_session_and_origin
     .unwrap();
     let session = state.store.get_session("dsh", "native").unwrap().unwrap();
     assert_eq!(session.run_state, RunState::Idle);
-    assert_eq!(session.workspace_path.as_deref(), Some("/work/actual"));
+    assert_eq!(session.workspace_path.as_deref(), Some("/work/explicit/"));
     let messages = state.store.list_room_messages("room", 5).unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1].reply_to.as_deref(), Some("ask"));
@@ -197,7 +197,14 @@ async fn test_dsh_new_session_completion_before_ack_preserves_session_and_origin
     server.abort();
 }
 
-async fn reject_foreign_session(state: Arc<HubState>, streaming: bool) {
+#[derive(Clone, Copy)]
+enum CreationConflict {
+    History,
+    Stream,
+    Workspace,
+}
+
+async fn reject_foreign_session(state: Arc<HubState>, conflict: CreationConflict) {
     let (mut socket, server) = connect_dsh(&state).await;
     state.store.ensure_room(Some("other"), None).unwrap();
     let original: SessionRef = serde_json::from_value(json!({
@@ -205,10 +212,12 @@ async fn reject_foreign_session(state: Arc<HubState>, streaming: bool) {
         "run_state":"busy", "busy_since":10, "updated_at":10
     }))
     .unwrap();
-    state.store.upsert_session(&original).unwrap();
-    if streaming {
+    if !matches!(conflict, CreationConflict::Workspace) {
+        state.store.upsert_session(&original).unwrap();
+    }
+    if matches!(conflict, CreationConflict::Stream) {
         state.record_active_room_peer_session("other", "dsh", "native");
-    } else {
+    } else if matches!(conflict, CreationConflict::History) {
         let previous: ChatMessage = serde_json::from_value(json!({
             "room_id":"other", "id":"prior", "from_peer":"dsh", "from_session":"native",
             "content":"Previous reply", "created_at":10
@@ -225,11 +234,15 @@ async fn reject_foreign_session(state: Arc<HubState>, streaming: bool) {
                 assert!(created, "{delivery:?}");
                 assert_eq!(delivery.status, DeliveryStatus::Failed, "{delivery:?}");
                 assert_ne!(delivery.target_session.as_deref(), Some("native"));
+                let expected = match conflict {
+                    CreationConflict::Workspace => "different workspace",
+                    _ => "unavailable",
+                };
                 assert!(
                     delivery
                         .last_error
                         .as_deref()
-                        .is_some_and(|e| e.contains("create_session") && e.contains("unavailable")),
+                        .is_some_and(|e| e.contains("create_session") && e.contains(expected)),
                     "{delivery:?}"
                 );
                 break;
@@ -246,9 +259,12 @@ async fn reject_foreign_session(state: Arc<HubState>, streaming: bool) {
                         "create_session" => {
                             assert!(!created);
                             created = true;
-                            json!({"session_id":"native", "workspace_path":"/work/wrong"})
+                            match conflict {
+                                CreationConflict::Workspace => json!({"session_id":"native", "workspace_path":"/work/wrong"}),
+                                _ => json!({"session_id":"native", "workspace_path":"/work/explicit"}),
+                            }
                         }
-                        "inject_prompt" => panic!("injected into another room's session"),
+                        "inject_prompt" => panic!("injected into an invalid session or workspace"),
                         _ => panic!("unexpected RPC {method}"),
                     };
                     WsAdapterMessage::RpcResponse {
@@ -271,8 +287,8 @@ async fn reject_foreign_session(state: Arc<HubState>, streaming: bool) {
     .await
     .unwrap();
     assert_eq!(
-        state.store.get_session("dsh", "native").unwrap().unwrap(),
-        original
+        state.store.get_session("dsh", "native").unwrap(),
+        (!matches!(conflict, CreationConflict::Workspace)).then_some(original)
     );
     assert_eq!(state.latest_active_room_peer_session("room", "dsh"), None);
     socket.close(None).await.unwrap();
@@ -281,17 +297,28 @@ async fn reject_foreign_session(state: Arc<HubState>, streaming: bool) {
 
 #[tokio::test]
 async fn test_dsh_ws_create_session_rejects_another_rooms_session() {
-    reject_foreign_session(ws_hub(), false).await;
-    reject_foreign_session(ws_hub(), true).await;
+    reject_foreign_session(ws_hub(), CreationConflict::History).await;
+    reject_foreign_session(ws_hub(), CreationConflict::Stream).await;
+}
+
+#[tokio::test]
+async fn t05_dsh_never_injects_into_an_unexpected_workspace() {
+    reject_foreign_session(ws_hub(), CreationConflict::Workspace).await;
+    #[cfg(feature = "bundled-adapters")]
+    reject_foreign_session(
+        HubState::new(FlockStore::open_in_memory().unwrap()),
+        CreationConflict::Workspace,
+    )
+    .await;
 }
 
 #[cfg(feature = "bundled-adapters")]
 #[tokio::test]
 async fn test_dsh_bundled_create_session_rejects_another_rooms_session() {
-    for streaming in [false, true] {
+    for conflict in [CreationConflict::History, CreationConflict::Stream] {
         let state = HubState::new(FlockStore::open_in_memory().unwrap());
         assert!(state.runtime_adapter(HarnessKind::DshDesktop).is_some());
-        reject_foreign_session(state, streaming).await;
+        reject_foreign_session(state, conflict).await;
     }
 }
 
@@ -299,6 +326,13 @@ async fn test_dsh_bundled_create_session_rejects_another_rooms_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a local flock-adapter-dsh build in FLOCK_TEST_DSH_WORKER"]
 async fn test_dsh_plugin_create_session_rejects_streaming_session_in_another_room() {
+    for conflict in [CreationConflict::Stream, CreationConflict::Workspace] {
+        reject_in_worker(conflict).await;
+    }
+}
+
+#[cfg(not(feature = "bundled-adapters"))]
+async fn reject_in_worker(conflict: CreationConflict) {
     use flock_assets::AssetPaths;
     use flock_sessiongraph::{SessionGraphConfig, SessionGraphEngine};
     use std::{env, fs};
@@ -344,5 +378,5 @@ async fn test_dsh_plugin_create_session_rejects_streaming_session_in_another_roo
         paths,
     );
     assert!(state.runtime_adapter(HarnessKind::DshDesktop).is_some());
-    reject_foreign_session(state, true).await;
+    reject_foreign_session(state, conflict).await;
 }

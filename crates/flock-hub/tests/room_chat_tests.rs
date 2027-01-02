@@ -292,6 +292,32 @@ async fn create_validates_first_then_links_a_real_worktree_and_defaults_the_cwd(
         state.store.get_room(&room.id).unwrap().unwrap().default_cwd,
         room.default_cwd
     );
+
+    let explicit = TargetRoute {
+        peer_id: "alpha".into(),
+        session_strategy: SessionStrategy::New {
+            title: Some("explicit".into()),
+            cwd: other.default_cwd.clone(),
+        },
+        model: None,
+    };
+    let mut req = message(&other.id);
+    req.targets = vec![explicit.clone()];
+    let sent = validate_and_enqueue(&state, req).await.unwrap();
+    let draft = serde_json::from_value(serde_json::json!({
+        "op_id":"explicit-checkout", "content":"inspect", "targets":["alpha"], "routes":[explicit]
+    }))
+    .unwrap();
+    let preview = flock_hub::room_policy::resolve_human_channel(&state, &other.id, &draft)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            &preview.plan.targets[0].session_strategy,
+            &sent.deliveries[0].session_strategy
+        ),
+        (&explicit.session_strategy, &explicit.session_strategy)
+    );
 }
 
 #[tokio::test]
@@ -342,6 +368,16 @@ async fn update_room_updates_members_clears_cwd_preserves_worktree_and_hydrates(
 #[tokio::test]
 async fn broadcast_reuses_room_sessions_before_starting_sessions_in_the_room_workspace() {
     let state = hub();
+    state
+        .store
+        .upsert_session(
+            &serde_json::from_value(serde_json::json!({
+                "peer_id": "alpha", "session_id": "planning", "workspace_path": "/project",
+                "updated_at": 10,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
     let room = state
         .store
         .create_room(

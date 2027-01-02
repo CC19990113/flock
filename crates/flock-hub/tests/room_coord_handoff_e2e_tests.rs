@@ -532,6 +532,92 @@ impl RoomTest {
 }
 
 #[tokio::test]
+async fn t17_new_coordinator_can_resume_before_the_first_session_list_refresh() {
+    let mut hub = RoomTest::new().await;
+    let first = tempfile::tempdir().unwrap();
+    hub.state
+        .store
+        .set_room_workspace(&hub.room, first.path().to_str(), None)
+        .unwrap();
+    let (root, ask, tx) = hub.review_turn(false).await;
+    hub.finish(&ask, tx, "reviewed").await;
+    let pending = hub.state.store.list_pending_deliveries().unwrap();
+    assert_eq!(pending.len(), 1);
+    let resumed = &pending[0];
+    assert_eq!(
+        hub.state
+            .store
+            .delivery_workspace(resumed)
+            .unwrap()
+            .as_deref(),
+        first.path().to_str()
+    );
+    assert!(
+        hub.state
+            .store
+            .delivery_session_matches(resumed, Some("session-alpha"))
+            .unwrap()
+    );
+    hub.complete_review(&root, resumed).await;
+}
+
+#[tokio::test]
+async fn t17_review_return_waits_for_the_coordinators_original_project_and_model() {
+    for explicit in [false, true] {
+        let mut hub = RoomTest::new().await;
+        let first = tempfile::tempdir().unwrap();
+        let later = tempfile::tempdir().unwrap();
+        let models = |name: &str| [("alpha".to_owned(), name.to_owned())].into();
+        hub.state
+            .store
+            .set_room_workspace(&hub.room, first.path().to_str(), None)
+            .unwrap();
+        hub.state
+            .store
+            .set_room_peer_models(&hub.room, &models("original"))
+            .unwrap();
+        let (root, ask, tx) = hub.review_turn(false).await;
+        let mut session = hub
+            .state
+            .store
+            .get_session("alpha", "session-alpha")
+            .unwrap()
+            .unwrap();
+        session.workspace_path = Some(later.path().display().to_string());
+        hub.state.store.upsert_session(&session).unwrap();
+        hub.state
+            .store
+            .set_room_peer_models(&hub.room, &models("later"))
+            .unwrap();
+        if explicit {
+            hub.review_tool("beta", "alpha", &ask.message_id, "reviewed", "final")
+                .await;
+        }
+        hub.finish(&ask, tx, "reviewed").await;
+        let pending = hub.state.store.list_pending_deliveries().unwrap();
+        assert_eq!(pending.len(), 1);
+        let resumed = &pending[0];
+        assert_eq!(
+            hub.state
+                .store
+                .delivery_workspace(resumed)
+                .unwrap()
+                .as_deref(),
+            first.path().to_str()
+        );
+        assert_eq!(resumed.model.as_deref(), Some("original"));
+        run_queue_tick(&hub.state).await.unwrap();
+        let waiting = hub.state.store.get_delivery(&resumed.id).unwrap().unwrap();
+        assert_eq!(waiting.status, DeliveryStatus::WaitingIdle);
+        assert_eq!(waiting.attempts, 0);
+        assert!(hub.turns.try_recv().is_err());
+        session.workspace_path = Some(first.path().display().to_string());
+        hub.state.store.upsert_session(&session).unwrap();
+        hub.complete_review(&root, &waiting).await;
+    }
+}
+
+#[tokio::test]
 async fn t17_review_return_with_explicit_tool_and_native_mention_in_both_orders() {
     for native_first in [true, false] {
         let mut hub = RoomTest::new().await;

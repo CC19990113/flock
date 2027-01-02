@@ -348,6 +348,9 @@ impl FlockStore {
         if let Some(confirmation) = provenance.confirmation {
             confirmation.verify_on(&tx, msg, deliveries)?;
         }
+        if let Some(room) = provenance.broadcast_room {
+            super::room_requests::verify_broadcast_on(&tx, room, deliveries)?;
+        }
         let source = super::room_handoffs::HandoffSource::resolve(&tx, msg, provenance)?;
         if source.is_some() && channel_id.is_none() {
             tx.execute_batch("SAVEPOINT handoff_channel").map_err(storage)?;
@@ -455,7 +458,7 @@ impl FlockStore {
                     "delivery does not belong to the published message".into(),
                 ));
             }
-            Self::insert_delivery_on(&tx, delivery, None)?;
+            Self::insert_routed_delivery_on(&tx, delivery, None, provenance.confirmation)?;
         }
         if let Some((sender, op_id, fingerprint)) = op {
             Self::record_op_on(&tx, sender, op_id, fingerprint, msg)?;

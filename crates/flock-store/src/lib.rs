@@ -2534,9 +2534,22 @@ impl FlockStore {
         delivery: &DeliveryRecord,
         origin: Option<(&str, &str, &str)>,
     ) -> Result<()> {
-        let is_pull = matches!(delivery.wait_reason.as_deref(), Some(LOCAL_PULL_PENDING | LOCAL_PULL_TAKEN));
-        let adjusted = Self::apply_pause_on_insert(conn, delivery)?;
-        let delivery = adjusted.as_ref().unwrap_or(delivery);
+        Self::insert_routed_delivery_on(conn, delivery, origin, None)
+    }
+
+    fn insert_routed_delivery_on(
+        conn: &Connection,
+        delivery: &DeliveryRecord,
+        origin: Option<(&str, &str, &str)>,
+        confirmation: Option<&room_requests::HumanConfirmation>,
+    ) -> Result<()> {
+        let is_pull = matches!(
+            delivery.wait_reason.as_deref(),
+            Some(LOCAL_PULL_PENDING | LOCAL_PULL_TAKEN)
+        );
+        let mut delivery =
+            Self::apply_pause_on_insert(conn, delivery)?.unwrap_or_else(|| delivery.clone());
+        let workspace = Self::pin_delivery_route_on_insert(conn, &mut delivery, confirmation)?;
         let strategy_json = serde_json::to_string(&delivery.session_strategy)?;
         let status_json = serde_json::to_string(&delivery.status)?;
         let remote_status_json = delivery
@@ -2579,7 +2592,7 @@ impl FlockStore {
                 origin_delivery_id,
                 origin_room_id,
                 is_pull,
-                Self::delivery_workspace_on_insert(conn, delivery)?,
+                workspace,
             ],
         )
         .map_err(|e| FlockError::Storage(e.to_string()))?;

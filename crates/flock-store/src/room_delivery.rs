@@ -3,8 +3,10 @@ use super::{
     AWAITING_DISPATCH_START, DELIVERY_COLUMNS, FlockStore, GLOBAL_PAUSED_REASON,
     LOCAL_PULL_PENDING, LOCAL_PULL_TAKEN, ROOM_PAUSED_REASON, room_pause_key, row_to_delivery,
 };
-use flock_core::{DeliveryRecord, DeliveryStatus, FlockError, Result, now_unix_ms};
-use rusqlite::{Connection, TransactionBehavior, params};
+use flock_core::{
+    DeliveryRecord, DeliveryStatus, FlockError, Result, SessionStrategy, now_unix_ms,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 fn storage(error: rusqlite::Error) -> FlockError {
     FlockError::Storage(error.to_string())
@@ -54,17 +56,69 @@ pub(super) fn init_room_delivery_schema(conn: &Connection) -> Result<()> {
 }
 
 impl FlockStore {
-    /// Freeze the resolved local workspace. A validated direct reply goes
-    /// back to the author's checkout even after the room switched projects.
-    pub(super) fn delivery_workspace_on_insert(
+    /// Resolve defaults once, in the same transaction as publication. A review
+    /// must return to the original coordinator's execution, even if the room
+    /// or that session was reconfigured while the reviewer was working.
+    pub(super) fn pin_delivery_route_on_insert(
         conn: &Connection,
-        d: &DeliveryRecord,
+        d: &mut DeliveryRecord,
+        confirmation: Option<&super::room_requests::HumanConfirmation>,
     ) -> Result<Option<String>> {
-        if matches!(d.session_strategy, flock_core::SessionStrategy::New { .. })
-            || d.target_peer == "human"
-            || !Self::get_peer_on(conn, &d.target_peer)?
-                .is_some_and(|peer| matches!(peer.endpoint, flock_core::PeerEndpoint::Local))
+        if d.target_peer == "human" {
+            return Ok(None);
+        }
+        let Some(peer) = Self::get_peer_on(conn, &d.target_peer)?
+            .filter(|peer| matches!(peer.endpoint, flock_core::PeerEndpoint::Local))
+        else {
+            return Ok(None);
+        };
+        if d.from_peer != "human"
+            && !matches!(d.session_strategy, SessionStrategy::New { .. })
+            && let Some(sid) = d.target_session.as_deref()
+            && let Some((project, model)) = conn
+                .query_row(
+                    "SELECT COALESCE(src.delivery_workspace,
+                                 json_extract(src.session_strategy_json, '$.cwd')), src.model
+                 FROM messages m
+                 JOIN room_message_requests q ON q.message_id=m.reply_to AND q.room_id=m.room_id
+                 JOIN deliveries src ON src.id=q.parent_turn_id AND src.room_id=m.room_id
+                 WHERE m.id=?1 AND m.room_id=?2 AND q.return_peer=?3 AND q.return_session=?4
+                   AND src.target_peer=?3 AND src.target_session=?4",
+                    params![d.message_id, d.room_id, d.target_peer, sid],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(storage)?
         {
+            d.session_strategy = SessionStrategy::Existing {
+                session_id: sid.to_owned(),
+                fallback_to_new: false,
+            };
+            d.model = d.model.take().or(model);
+            if let Some(path) = project.filter(|p| !flock_core::is_scratch_workspace(p)) {
+                return Ok(Some(path));
+            }
+        } else if confirmation.is_none()
+            && d.model.is_none()
+            && peer.harness_kind.supports_cli_model_override()
+        {
+            let model: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM rooms r, json_each(r.peer_models_json) models
+                 WHERE r.id=?1 AND models.key=?2",
+                    params![d.room_id, d.target_peer],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(storage)?;
+            d.model = flock_core::validate_model_override(model.as_deref())?;
+        }
+        if matches!(d.session_strategy, SessionStrategy::New { .. }) {
             return Ok(None);
         }
         let path: Option<String> = conn

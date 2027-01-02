@@ -20,6 +20,60 @@ pub struct RequestOrigin<'a> {
     pub purpose: Option<&'a str>,
     /// Only populated by the Hub after resolving a Human confirmation.
     pub confirmation: Option<&'a HumanConfirmation>,
+    /// Legacy sends with omitted targets expand the room before async routing.
+    pub broadcast_room: Option<&'a flock_core::Room>,
+}
+
+pub(super) fn verify_broadcast_on(
+    conn: &Connection,
+    expected: &flock_core::Room,
+    deliveries: &[DeliveryRecord],
+) -> Result<()> {
+    let changed = || FlockError::Conflict("broadcast membership or workspace changed".into());
+    let room = FlockStore::get_room_on(conn, &expected.id)?.ok_or_else(changed)?;
+    if room.archived
+        || room.members != expected.members
+        || room.default_cwd != expected.default_cwd
+        || room.worktree_id != expected.worktree_id
+        || room.peer_sessions != expected.peer_sessions
+    {
+        return Err(changed());
+    }
+    for d in deliveries {
+        let peer = FlockStore::get_peer_on(conn, &d.target_peer)?.ok_or_else(changed)?;
+        if !matches!(peer.endpoint, flock_core::PeerEndpoint::Local) {
+            continue;
+        }
+        let member_path = match FlockStore::peer_worktree_id_on(conn, &room.id, &d.target_peer)? {
+            Some(id) => Some(
+                conn.query_row("SELECT path FROM worktrees WHERE id=?1", [id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(storage)?
+                .ok_or_else(changed)?,
+            ),
+            None => None,
+        };
+        let project = member_path.as_deref().or(room.default_cwd.as_deref());
+        if let Some(expected) = project.filter(|p| !flock_core::is_scratch_workspace(p)) {
+            let actual = match &d.session_strategy {
+                flock_core::SessionStrategy::Existing { session_id, .. } => {
+                    FlockStore::get_session_on(conn, &d.target_peer, session_id)?
+                        .and_then(|s| s.workspace_path)
+                }
+                flock_core::SessionStrategy::New { cwd, .. } => cwd.clone(),
+                flock_core::SessionStrategy::Auto => None,
+            };
+            if !actual
+                .as_deref()
+                .is_some_and(|p| flock_core::workspace_paths_match(p, expected))
+            {
+                return Err(changed());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

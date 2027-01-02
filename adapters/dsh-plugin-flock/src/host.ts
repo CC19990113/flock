@@ -650,7 +650,8 @@ export class FlockRuntime {
       }
     }
     const header = this.#ctx.sessions.get(created.sessionId)?.header
-    const finalWorkspacePath = resolvedWorkspacePath ?? optionalString(header?.cwd)
+    // Let the Hub check the native checkout before it sends the first prompt.
+    const finalWorkspacePath = optionalString(header?.cwd) ?? resolvedWorkspacePath
     const finalTitle = title ?? optionalString(header?.title)
 
     this.#sessionMeta.set(created.sessionId, {
@@ -743,7 +744,7 @@ export class FlockRuntime {
       this.#turns.get(sessionId)?.requestId === requestId
     if (pendingOrActive && prev?.runState !== 'waiting_approval') {
       const title = prev?.title ?? optionalString(header?.title)
-      const workspacePath = prev?.workspacePath ?? optionalString(header?.cwd)
+      const workspacePath = optionalString(header?.cwd) ?? prev?.workspacePath
       const summary = prev?.summary
       this.#sessionMeta.set(sessionId, {
         runState: 'busy',
@@ -1095,7 +1096,7 @@ export class FlockRuntime {
     const header = this.#ctx.sessions.get(sessionId)?.header
     const prev = this.#sessionMeta.get(sessionId)
     const title = prev?.title ?? optionalString(header?.title)
-    const workspacePath = prev?.workspacePath ?? optionalString(header?.cwd)
+    const workspacePath = optionalString(header?.cwd) ?? prev?.workspacePath
     const summary = prev?.summary
 
     this.#sessionMeta.set(sessionId, {

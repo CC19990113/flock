@@ -1,4 +1,4 @@
-//! T05/T10 use the real queue and store. Only the native CLI is replaced.
+//! These tests use the real queue and store. Only the native CLI is replaced.
 //! The one-shot reply lets the test choose which publication wins the race.
 use flock_core::{
     AdapterCapabilities, AdapterDispatchOutcome, AdapterDispatchRequest, AdapterRoutingContext,
@@ -563,6 +563,136 @@ async fn t05_auto_push_retains_the_published_project_when_the_room_moves() {
         first.path().to_str()
     );
     turn.finish.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn t05_legacy_broadcast_checks_the_project_before_reusing_a_session() {
+    for move_session in [false, true] {
+        let mut h = Hub::new();
+        let first = tempfile::tempdir().unwrap();
+        let later = tempfile::tempdir().unwrap();
+        h.state
+            .store
+            .set_room_members(ROOM, &[AUTHOR.into()])
+            .unwrap();
+        let mut session = h.state.store.get_session(AUTHOR, SID).unwrap().unwrap();
+        session.workspace_path = Some(first.path().display().to_string());
+        h.state.store.upsert_session(&session).unwrap();
+        h.state
+            .store
+            .set_room_workspace(ROOM, first.path().to_str(), None)
+            .unwrap();
+        h.send(HUMAN, SessionStrategy::Auto, "earlier work", None)
+            .await;
+        let broadcast = |content: &str| SendMessageRequest {
+            room_id: Some(ROOM.into()),
+            room_title: None,
+            from_peer: None,
+            from_session: None,
+            targets: vec![],
+            content: content.into(),
+            reply_to: None,
+            attachments: None,
+        };
+        let before = validate_and_enqueue(&h.state, broadcast("same project"))
+            .await
+            .unwrap();
+        assert_eq!(before.deliveries[0].target_session.as_deref(), Some(SID));
+        let turn = h.start(&before.deliveries[0]).await;
+        h.finish(&before.deliveries[0], turn, SID).await;
+        let expected = if move_session {
+            session.workspace_path = Some(later.path().display().to_string());
+            h.state.store.upsert_session(&session).unwrap();
+            first.path()
+        } else {
+            h.state
+                .store
+                .set_room_workspace(ROOM, later.path().to_str(), None)
+                .unwrap();
+            later.path()
+        };
+        let after = validate_and_enqueue(&h.state, broadcast("review only this checkout"))
+            .await
+            .unwrap();
+        assert_eq!(after.deliveries.len(), 1);
+        let turn = h.start(&after.deliveries[0]).await;
+        assert_eq!(turn.input.caller_workspace.as_deref(), expected.to_str());
+        assert!(turn.input.is_new_session);
+        h.finish(&after.deliveries[0], turn, "fresh").await;
+    }
+}
+
+#[tokio::test]
+async fn t04_queued_model_does_not_follow_later_room_changes() {
+    for original in [None, Some("selected")] {
+        let mut h = Hub::new();
+        if let Some(model) = original {
+            h.state
+                .store
+                .set_room_peer_models(ROOM, &[(AUTHOR.to_owned(), model.to_owned())].into())
+                .unwrap();
+        }
+        let d = h
+            .send(AUTHOR, existing(SID), "use the current model", None)
+            .await;
+        h.state
+            .store
+            .set_room_peer_models(ROOM, &[(AUTHOR.to_owned(), "later".to_owned())].into())
+            .unwrap();
+        let turn = h.start(&d).await;
+        assert_eq!(turn.input.model.as_deref(), original);
+        h.finish(&d, turn, SID).await;
+    }
+}
+
+#[tokio::test]
+async fn t13_supplement_rechecks_the_original_session_project_and_model() {
+    use flock_hub::room_policy::resolve_human_channel;
+
+    let h = Hub::new();
+    let first = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut session = h.state.store.get_session(AUTHOR, SID).unwrap().unwrap();
+    session.workspace_path = Some(first.path().display().to_string());
+    h.state.store.upsert_session(&session).unwrap();
+    let d = h.send(AUTHOR, existing(SID), "inspect here", None).await;
+    let draft = serde_json::from_value(serde_json::json!({
+        "op_id":"supplement-project", "content":"include tests", "supplement_request_id":d.message_id,
+    })).unwrap();
+    session.workspace_path = Some(other.path().display().to_string());
+    h.state.store.upsert_session(&session).unwrap();
+    assert!(matches!(
+        resolve_human_channel(&h.state, ROOM, &draft).await,
+        Err(flock_core::FlockError::Conflict(_))
+    ));
+    session.workspace_path = Some(first.path().display().to_string());
+    h.state.store.upsert_session(&session).unwrap();
+    h.state
+        .store
+        .set_room_peer_models(ROOM, &[(AUTHOR.to_owned(), "later".to_owned())].into())
+        .unwrap();
+    let preview = resolve_human_channel(&h.state, ROOM, &draft).await.unwrap();
+    assert_eq!(preview.workspaces[AUTHOR], session.workspace_path);
+    assert_eq!(preview.plan.targets[0].model, d.model);
+    let mut draft = draft;
+    draft.preview_fingerprint = Some(preview.plan.fingerprint);
+    let axum::Json(response) = flock_hub::routes::post_human_channel_message(
+        axum::extract::Path(ROOM.into()),
+        axum::extract::State(h.state.clone()),
+        axum::Extension(flock_hub::auth::AuthRole::Admin),
+        Default::default(),
+        axum::Json(draft),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.0));
+    let id = response["deliveries"][0]["id"].as_str().unwrap();
+    let stored = h.state.store.get_delivery(id).unwrap().unwrap();
+    assert_eq!(stored.target_session, d.target_session);
+    assert_eq!(stored.model, d.model);
+    assert_eq!(
+        h.state.store.delivery_workspace(&stored).unwrap(),
+        session.workspace_path
+    );
 }
 
 #[tokio::test]

@@ -1100,6 +1100,25 @@ test('connects with exponential backoff when flockd starts later, handles RPCs, 
   }
 })
 
+test('create_session reports the native workspace even when it differs from the requested path', async () => {
+  const server = await startMockFlockServer()
+  const host = createMockHost({ sessionHeaders: { 'session-created-1': { cwd: '/project/actual' } } })
+  apply(host.ctx, { wsUrl: server.wsUrl })
+  try {
+    await waitFor(() => server.receivedWs.some(m => m.type === 'hello'), 3000, 'hello')
+    const created = await server.sendRpc('create', 'create_session', { cwd: '/project/selected' })
+    assert.equal(created.ok, true)
+    assert.equal((created.result as Record<string, unknown>).workspace_path, '/project/actual')
+    await waitFor(() => server.receivedWs.some(m =>
+      m.type === 'session_state_changed' && m.session_id === 'session-created-1' &&
+      m.workspace_path === '/project/actual'), 2000, 'actual workspace registration')
+    assert.equal(host.promptCalls.length, 0)
+  } finally {
+    host.disposeAll()
+    await server.close()
+  }
+})
+
 test('create_session falls back to cwd when workspaceRegistry is absent (never passes both)', async () => {
   const server = await startMockFlockServer()
   const host = createMockHost({ withoutWorkspaceRegistry: true })

@@ -42,6 +42,7 @@
   },
   "T04": {
     "default": [
+      "tests/room_joint_return.rs::t04_queued_model_does_not_follow_later_room_changes",
       "tests/room_joint_scheduling.rs::t04_same_millisecond_requests_keep_deadlines_models_workspaces_and_parents",
       "tests/room_coord_routing_repro.rs::rc01_existing_session_serializes_rooms_and_returns_each_reply",
       "tests/room_channels_hub_tests.rs::independent_channel_debounce_does_not_extend_a_ready_sibling",
@@ -59,12 +60,17 @@
       "tests/room_requests_tests.rs::t05_outcome_rejects_an_old_attempt_and_a_provisional_session_mismatch"
     ],
     "default-lib": [
-      "unittests src/lib.rs::federation::tests::dispatch_maps_foreign_workspace_by_git_remote"
+      "unittests src/lib.rs::federation::tests::dispatch_maps_foreign_workspace_by_git_remote",
+      "unittests src/lib.rs::queue::tests::t05_legacy_broadcast_rechecks_the_session_before_commit"
     ],
     "vitest": [
       "roomCoordRepro.test.tsx::only invokes the bound native session after an explicit message action"
     ],
     "default": [
+      "tests/room_dsh_ws_dispatch_tests.rs::t05_dsh_never_injects_into_an_unexpected_workspace",
+      "tests/room_dsh_ws_dispatch_tests.rs::test_dsh_new_session_completion_before_ack_preserves_session_and_original_request",
+      "tests/room_joint_return.rs::t05_legacy_broadcast_checks_the_project_before_reusing_a_session",
+      "tests/room_chat_tests.rs::create_validates_first_then_links_a_real_worktree_and_defaults_the_cwd",
       "tests/room_joint_inbox_restart.rs::t05_auto_does_not_pin_a_previous_projects_pull_reader_after_rebinding",
       "tests/room_joint_inbox_restart.rs::t05_unresolved_pull_keeps_the_published_project_after_pause_rebind_and_reopen",
       "tests/room_joint_inbox_restart.rs::t05_moved_session_cannot_ack_auto_work_from_its_prior_project",
@@ -177,6 +183,7 @@
   },
   "T13": {
     "default": [
+      "tests/room_joint_return.rs::t13_supplement_rechecks_the_original_session_project_and_model",
       "tests/room_joint_api.rs::t13_realtime_history_supplement_stop_and_independent_quote",
       "tests/room_coord_handoff_e2e_tests.rs::s07_ancestor_stop_while_child_runs_blocks_grandchild",
       "tests/room_coord_handoff_e2e_tests.rs::s07_late_reply_cannot_restart_r1_but_r2_can_quote_it"
@@ -226,6 +233,8 @@
   },
   "T17": {
     "default": [
+      "tests/room_coord_handoff_e2e_tests.rs::t17_new_coordinator_can_resume_before_the_first_session_list_refresh",
+      "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_waits_for_the_coordinators_original_project_and_model",
       "tests/room_summary_api_tests.rs::t17_two_http_senders_converge_on_one_channel_round_and_verified_summary_source",
       "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_native_first_with_another_mention",
       "tests/room_coord_handoff_e2e_tests.rs::t17_review_return_mixed_resumes_a_new_turn_for_later_mentions",
