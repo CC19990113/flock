@@ -3016,6 +3016,11 @@ async fn memory_models_managed_peer_round_trip_is_authorized_and_isolated() {
     assert_eq!(probe["ok"], true, "{probe}");
     assert!(hub.state.store.list_rooms().unwrap().is_empty());
 
+    let mut other = reviewer.clone();
+    other.id = "other".into();
+    other.display_name = "Other participant".into();
+    hub.state.store.upsert_peer(&other).unwrap();
+
     // No queue worker runs in this sandbox. Reply as the synthetic reviewer
     // to each actual request, deliberately placing an unrelated message first.
     let respond = async {
@@ -3050,12 +3055,25 @@ async fn memory_models_managed_peer_round_trip_is_authorized_and_isolated() {
                 ("reviewer", None, "no anchor"),
                 ("reviewer", Some(message.id.as_str()), summary),
             ] {
-                let req = serde_json::from_value(json!({
+                let req: flock_core::SendMessageRequest = serde_json::from_value(json!({
                     "from_peer":sender, "room_id":message.room_id,
                     "targets":[{"peer_id":"human"}], "reply_to":reply,
                     "content":json!({"summary":answer,"key_points":[]}).to_string(),
                 }))
                 .unwrap();
+                if sender == "other" {
+                    // Local peers cannot add themselves to a private refiner room.
+                    // Admit the distractor explicitly so the wrong-author response
+                    // still exercises the refiner's own reply selection.
+                    assert!(matches!(
+                        flock_hub::queue::validate_and_enqueue(&hub.state, req.clone()).await,
+                        Err(flock_core::FlockError::PermissionDenied(_))
+                    ));
+                    hub.state
+                        .store
+                        .add_room_members(&message.room_id, &[sender.to_owned()])
+                        .unwrap();
+                }
                 flock_hub::queue::validate_and_enqueue(&hub.state, req)
                     .await
                     .unwrap();
