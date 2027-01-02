@@ -1301,6 +1301,16 @@ pub async fn resume_room(
     Ok(Json(json!({ "room_id": id, "paused": false })))
 }
 
+pub async fn get_room_message(
+    Path((room_id, message_id)): Path<(String, String)>,
+    State(state): State<Arc<HubState>>,
+) -> ApiResult<flock_core::ChatMessage> {
+    let message = state.store.get_message(&message_id)?
+        .filter(|message| message.room_id == room_id)
+        .ok_or_else(|| FlockError::NotFound("unknown message in this room".into()))?;
+    Ok(Json(message))
+}
+
 pub async fn compute_message_work_record(
     state: &HubState,
     room_id: &str,

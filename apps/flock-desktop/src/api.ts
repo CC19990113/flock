@@ -694,6 +694,11 @@ export const api = {
     // Preserve the array shape for callers that serialize or enumerate rows.
     return Object.defineProperty(messages, "has_more", { value: more });
   },
+  getRoomMessage: async (roomId: string, messageId: string): Promise<ChatMessage> => {
+    const message = await request<ChatMessage>(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}`);
+    if (!rows.message(message) || message.room_id !== roomId || message.id !== messageId) throw new Error("Invalid source message");
+    return message;
+  },
   getMessageWorkRecord: (roomId: string, messageId: string, opts?: { signal?: AbortSignal }) =>
     request<MessageWorkRecordResponse>(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/work-record`, opts

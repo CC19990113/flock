@@ -726,6 +726,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/rooms/{id}/usage", get(routes::get_room_usage))
         .route("/api/v1/rooms/{id}/wait", get(routes::wait_channel_messages))
         .route(
+            "/api/v1/rooms/{id}/messages/{message_id}",
+            get(routes::get_room_message),
+        )
+        .route(
             "/api/v1/rooms/{id}/messages/{message_id}/work-record",
             get(routes::get_message_work_record),
         )

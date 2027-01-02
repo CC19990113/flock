@@ -1259,6 +1259,11 @@ async fn validate_and_enqueue_inner(
 
     let mut target_peer_ids = Vec::new();
     let mut seen_target_peer_ids = HashSet::new();
+    if origin.is_none() && autonomous && bootstrap {
+        // An autonomous creator must be able to read and reply in its new room.
+        seen_target_peer_ids.insert(from_peer.as_str());
+        target_peer_ids.push(from_peer.clone());
+    }
     for delivery in &deliveries {
         let peer_id = delivery.target_peer.trim();
         if !peer_id.is_empty()
