@@ -261,7 +261,7 @@ it("rechecks the selected commit then dispatches a real review goal to the chose
   }
   expect(request.tasks[0].verify_cmd).toBeUndefined();
   await ui.click("View task");
-  expect(assignment.openGoal).toHaveBeenCalledWith("g");
+  expect(assignment.openGoal).toHaveBeenCalledWith("g", "task-review");
 });
 
 it("opens version-bound file patches and reviews only on demand, then drops them on a stale read", async () => {

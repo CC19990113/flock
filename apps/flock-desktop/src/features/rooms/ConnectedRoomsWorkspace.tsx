@@ -26,6 +26,7 @@ import { NewRoomDialogV2, type CreateRoomPayload } from "./composer/v2";
 import { messageChannelId } from "./channels";
 import { RoomsWorkspace } from "./RoomsWorkspace";
 import { RoomSummaryPanel } from "./summary";
+import { roomBinding, useRoomDraft } from "./useRoomDraft";
 import { useRoomPeerModels } from "./useRoomPeerModels";
 import { createDeliveryLock } from "./timeline/model";
 import { SearchOverlay, TimelineV2 } from "./timeline/v2";
@@ -83,8 +84,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
   const controls = getTimelineV2Labels(resolvedLocale).control;
   const [searchHit, setSearchHit] = useState<MessageSearchHit | null>(null);
 
-  const [newRoomOpen, setNewRoomOpen] = useState(false);
-  const [newRoomDefaultCwd, setNewRoomDefaultCwd] = useState<string>("");
+  const { draft, open: handleOpenNewRoom, close: closeRoomDraft } = useRoomDraft(model.desktop?.route, navigate);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [highlightedRoomId, setHighlightedRoomId] = useState<string | null>(null);
@@ -194,12 +194,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
     return () => controller.abort();
   }, [canInteract, selectedRoomId, history.length, usageProgress]);
 
-  const handleOpenNewRoom = useCallback((cwd: string) => {
-    if (!canManage) return;
-    setNewRoomDefaultCwd(cwd ?? "");
-    setCreateError(null);
-    setNewRoomOpen(true);
-  }, [canManage]);
+  useEffect(() => { if (!draft) setCreateError(null); }, [draft]);
 
   const handleCreateRoomSubmit = useCallback(
     async (payload: CreateRoomPayload) => {
@@ -222,6 +217,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
           ...(payload.title?.trim() ? { title: payload.title.trim() } : {}),
           members: payload.members,
           ...(cwd ? { default_cwd: cwd } : {}),
+          ...roomBinding(draft, payload),
           ...(wt
             ? {
                 create_worktree: {
@@ -236,7 +232,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
             : {}),
         };
         const created = await handleCreateRoom(req);
-        setNewRoomOpen(false);
+        closeRoomDraft();
         setHighlightedRoomId(created.id);
         navigate({ tab: "rooms", roomId: created.id });
         if (payload.first_message?.trim()) interactionFor(created.id).edit({ content: payload.first_message });
@@ -248,7 +244,7 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         setCreateBusy(false);
       }
     },
-    [handleCreateRoom, interactionFor, navigate, resolvedLocale],
+    [handleCreateRoom, interactionFor, draft, closeRoomDraft, navigate, resolvedLocale],
   );
 
   const allowed = !!interactionFor && canManage && !!currentRoom && !currentRoom.archived;
@@ -463,18 +459,18 @@ export function ConnectedRoomsWorkspace({ model }: ConnectedRoomsWorkspaceProps)
         />
       )}
 
-      <NewRoomDialogV2
-        open={newRoomOpen && canManage}
-        onOpenChange={setNewRoomOpen}
+      {draft && canManage && <NewRoomDialogV2
+        open
+        onOpenChange={open => { if (!open && !createBusy) closeRoomDraft(); }}
         peers={peers}
         sessions={sessions}
         loadPeerWorkspaces={loadPeerWorkspaces}
-        defaultCwd={newRoomDefaultCwd}
+        defaultCwd={draft.workspace}
         onCreateRoom={handleCreateRoomSubmit}
         locale={chatLocale}
         busy={createBusy}
         error={createError}
-      />
+      />}
 
       {currentRoom && currentRoom.id === goalRoomId && (
         <RoomGoalDialog key={currentRoom.id} room={currentRoom} messages={history} zh={resolvedLocale === "zh-CN"}

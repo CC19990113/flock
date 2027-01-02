@@ -206,6 +206,8 @@ function getLocalCopy(zh: boolean) {
 export interface GoalsViewProps {
   goals: GoalDetail[];
   selectedGoalId: string;
+  requestedTaskId?: string;
+  newGoalWorkspace?: string;
   onSelectGoal: (goalId: string) => void;
   onControlGoal: (goalId: string, req: GoalControlRequest) => Promise<void>;
   onDeleteGoal: (goalId: string) => Promise<void>;
@@ -416,6 +418,8 @@ function makeDraftTask(index: number, defaultPeer: string): DraftTask {
 export const GoalsView: React.FC<GoalsViewProps> = ({
   goals: suppliedGoals,
   selectedGoalId,
+  requestedTaskId,
+  newGoalWorkspace,
   onSelectGoal,
   onControlGoal,
   onDeleteGoal,
@@ -593,6 +597,23 @@ export const GoalsView: React.FC<GoalsViewProps> = ({
     setDrawerTaskId(null);
     setPrompt(null);
   }, [selectedDetail?.goal.id]);
+
+  // Consume the navigation once so closing a drawer or switching settings sections
+  // cannot reopen it on the next snapshot. A missing target must never open a fallback task.
+  useEffect(() => {
+    if (newGoalWorkspace) {
+      setDraftWorkspace(newGoalWorkspace);
+      setCreateOpen(true);
+    } else if (requestedTaskId) {
+      const node = selectedDetail?.goal.id === selectedGoalId
+        ? graph.nodes.find(item => item.task.id === requestedTaskId) : undefined;
+      if (node) {
+        setSelectedTaskId(node.id);
+        setDrawerTaskId(node.id);
+      }
+    } else return;
+    onSelectGoal(selectedGoalId);
+  }, [newGoalWorkspace, requestedTaskId, selectedDetail?.goal.id, selectedGoalId, graph, onSelectGoal]);
 
   useEffect(() => {
     setSelectedTaskId((current) =>

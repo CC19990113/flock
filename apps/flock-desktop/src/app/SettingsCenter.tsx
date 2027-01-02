@@ -58,6 +58,8 @@ import { ModulesPage } from "../features/modules";
 import { PullRequests } from "../features/github/PullRequests";
 import type { PullTarget } from "../features/github/intake";
 import { ProjectsPage } from "../features/projects/ProjectsPage";
+import type { ProjectLocation } from "../features/projects/ProjectBrowser";
+import { action as projectAction, SessionButton } from "../features/projects/ProjectActions";
 import type { Controller } from "./controller";
 import type { NavTab } from "../contracts/desktop";
 
@@ -141,8 +143,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     icon: FolderGit2,
     label: { "zh-CN": "项目中心", en: "Projects" },
     description: {
-      "zh-CN": "按仓库查看工作树、协作会话与任务进度。",
-      en: "Review worktrees, sessions, and task progress by repository.",
+      "zh-CN": "按仓库跟进任务、工作树、Agent 和 PR。",
+      en: "Follow tasks, worktrees, agents and pull requests by repository.",
     },
     keywords: ["projects", "repository", "worktrees", "branches", "PR", "项目", "仓库", "工作树", "分支"],
   },
@@ -897,6 +899,22 @@ export function SettingsCenter({
   const zh = resolvedLocale === "zh-CN";
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
+  // Keep repository paths and search terms in this window and Hub generation only.
+  const [savedProject, setSavedProject] = useState<{ scope: number; location: ProjectLocation; pull?: PullTarget }>();
+  const [projectWriteScope, setProjectWriteScope] = useState<number>();
+  const [fromProject, setFromProject] = useState<{ scope: number; section: "goals" | "modules" }>();
+  function leaveProject(section: "goals" | "modules") {
+    setFromProject({ scope: model.desktop.scopeId, section });
+    onSectionChange(section);
+  }
+  function openGoal(goalId: string, taskId?: string) {
+    model.desktop.navigate({ tab: "goals", goalId, taskId });
+    leaveProject("goals");
+  }
+
+  useEffect(() => {
+    if (!open || section !== fromProject?.section) setFromProject(undefined);
+  }, [open, section, fromProject]);
 
   useEffect(() => {
     if (!open) {
@@ -950,6 +968,14 @@ export function SettingsCenter({
     activeMeta.id === "modules";
   const customRenderer = registry?.[activeMeta.id];
   const RoutePage = activeMeta.routeTab ? routes[activeMeta.routeTab].Page : null;
+  const previousProject = activeMeta.id === "projects" && savedProject?.scope === model.desktop.scopeId
+    ? savedProject : undefined;
+  const returnToProjects = fromProject?.section === activeMeta.id && fromProject.scope === model.desktop.scopeId && (
+    <button type="button" className={projectAction + " shrink-0"}
+      onClick={() => onSectionChange("projects")}>
+      <ArrowLeft size={14} aria-hidden />{zh ? "返回项目中心" : "Back to projects"}
+    </button>
+  );
 
   return (
     <div
@@ -1157,6 +1183,7 @@ export function SettingsCenter({
                 </div>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto">
+                {returnToProjects && <div className="mx-auto max-w-4xl px-4 pt-3">{returnToProjects}</div>}
                 <ModulesPage
                   online={model.online}
                   modules={model.modules}
@@ -1198,20 +1225,64 @@ export function SettingsCenter({
                   {activeMeta.description[resolvedLocale]}
                 </p>
               </div>
+              {returnToProjects}
             </div>
             <div className="relative flex min-h-0 flex-1 flex-col overflow-auto">
               {activeMeta.id === "projects" && (
                 <ProjectsPage
                   key={JSON.stringify([model.desktop.scopeId, pull])}
+                  creation={{
+                    pending: projectWriteScope === model.desktop.scopeId,
+                    create: async body => {
+                      // A project creation may outlive the settings panel that started it.
+                      const scope = model.desktop.scopeId;
+                      setProjectWriteScope(scope);
+                      try {
+                        return await model.handleCreateWorktree(body);
+                      } finally {
+                        setProjectWriteScope(current => current === scope ? undefined : current);
+                      }
+                    },
+                    // This native command only chooses a directory. It never changes the database.
+                    chooseFolder: model.tauriEnv ? async () => {
+                      const { invoke } = await import("@tauri-apps/api/core");
+                      return invoke<string | null>("choose_database_directory");
+                    } : undefined,
+                  }}
                   extensions={{
+                    location: previousProject?.location,
+                    remember: location => setSavedProject({
+                      scope: model.desktop.scopeId, location,
+                      pull: !pull && location.root === previousProject?.location.root ? previousProject.pull : undefined,
+                    }),
+                    openRoom: roomId => {
+                      onClose();
+                      model.desktop.navigate({ tab: "rooms", roomId });
+                    },
+                    openGoal,
+                    newRoom: (workspace, worktreeId) => {
+                      onClose();
+                      model.desktop.navigate({ tab: "rooms", newRoom: { workspace, worktreeId } });
+                    },
+                    newGoal: workspace => {
+                      model.desktop.navigate({ tab: "goals", newGoalWorkspace: workspace });
+                      leaveProject("goals");
+                    },
+                    sessionAction: (peerId, sessionId) => model.tauriEnv &&
+                      model.peers.some(p => p.id === peerId && p.endpoint.kind === "local" && p.harness_kind !== "cloud") &&
+                      <SessionButton peerId={peerId} sessionId={sessionId} peers={model.peers} sessions={model.sessions} />,
                     initialRoot: pull?.root,
                     initialPanel: pull ? "pulls" : undefined,
                     renderPullRequests: context => (
-                      <PullRequests key={context.project.repoRoot} {...context} api={api} target={pull}
-                        assignment={{ peers: model.peers, createGoal: model.handleCreateGoal, openGoal: goalId => {
-                          model.desktop.navigate({tab: "goals", goalId});
-                          onSectionChange("goals");
-                        } }} />
+                      <PullRequests key={context.project.repoRoot} {...context} api={api} target={pull ?? previousProject?.pull}
+                        onLeave={target => {
+                          const last = previousProject?.location;
+                          const root = context.project.repoRoot;
+                          const location: ProjectLocation = last?.root === root
+                            ? { ...last, panel: "pulls" } : { root, panel: "pulls", query: "", attention: false };
+                          setSavedProject({ scope: model.desktop.scopeId, location, pull: target });
+                        }}
+                        assignment={{ peers: model.peers, createGoal: model.handleCreateGoal, openGoal }} />
                     ),
                   }}
                   locale={resolvedLocale}
@@ -1222,7 +1293,7 @@ export function SettingsCenter({
                   goals={model.goals}
                   peers={model.peers}
                   sessions={model.sessions}
-                  onOpenModules={() => onSectionChange("modules")}
+                  onOpenModules={() => leaveProject("modules")}
                   listWorktrees={api.listWorktrees}
                   refreshAll={model.refreshAll}
                 />

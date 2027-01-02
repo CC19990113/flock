@@ -1,7 +1,38 @@
 import { sessionState } from "../../../src/features/projects/agents";
 import { expect, it } from "vitest";
-import { buildProjects, progress } from "../../../src/features/projects/model";
+import { buildProjects, projectHits, progress } from "../../../src/features/projects/model";
+import { creationError } from "../../../src/features/projects/worktreeErrors";
 import { goal, room, session, task, tree } from "./fixtures";
+
+it("finds the right checkout by path, branch, room, goal, task or agent without searching private task output", () => {
+  const alpha = tree("alpha", "D:\\Code\\site");
+  alpha.current_branch = "release/client";
+  const [project] = buildProjects({
+    worktrees: [alpha], rooms: [room("planning", { title: "发布讨论", worktree_id: "alpha" })],
+    goals: [goal([task("verify", { title: "签名检查", summary: "private output" })])],
+    peers: [{ id: "dev", display_name: "Reviewer", online: true }],
+  });
+  for (const term of [" D:\\code ", "d:/CODE", "CLIENT", "发布讨论", "Release", "签名", "verify", "REVIEWER"]) {
+    expect(projectHits(project, term)).not.toBeNull();
+  }
+  expect(projectHits(project, "签名")).toEqual([{ kind: "task", text: "verify · 签名检查", id: "task-verify", goalId: "g" }]);
+  expect(projectHits(project, "client")).toEqual([{ kind: "worktree", text: "release/client", id: "alpha" }]);
+  expect(projectHits(project, "private output")).toBeNull();
+});
+
+it("distinguishes actionable worktree errors from ambiguous responses", () => {
+  const failure = (status: number, error: string) => ({ status, body: JSON.stringify({ error }) });
+  const conflict = failure(500, "internal error: git worktree failed in repo: fatal: a branch named 'flock/debug' already exists");
+  expect(creationError(conflict, "debug")).toBe("nameTaken");
+  expect(creationError(conflict, "other")).toBe("unconfirmed");
+  expect(creationError({ status: 503, body: JSON.stringify({ error: "module_required", module: "worktree" }) }, "debug")).toBe("moduleRequired");
+  expect(creationError(failure(403, "do not display"), "debug")).toBe("denied");
+  expect(creationError(failure(404, "filesystem error: resolve path at repo"), "debug")).toBe("checkRoot");
+  expect(creationError(failure(400, "unsafe or invalid path .flock-worktrees/demo"), "debug")).toBe("destinationTaken");
+  for (const error of [new Error(), { status: 500, body: "not json" }, failure(408, "timed out"), failure(503, "other")]) {
+    expect(creationError(error, "debug")).toBe("unconfirmed");
+  }
+});
 
 it("groups a repository's registered trees without collapsing same-name repositories", () => {
   const alpha = tree("alpha");

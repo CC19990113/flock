@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { expect, test as base, type Page } from "@playwright/test";
@@ -118,9 +118,10 @@ async function openDesktop(page: Page, hub: Hub, origin: string) {
   expect(await document?.text()).toBe(await readFile(join(dist, "index.html"), "utf8"));
 }
 
-export const test = base.extend<{ hub: Hub; startIndexed: boolean }>({
+export const test = base.extend<{ hub: Hub; startIndexed: boolean; startWorktree: boolean }>({
   startIndexed: [true, { option: true }],
-  hub: async ({ page, startIndexed }, use) => {
+  startWorktree: [false, { option: true }],
+  hub: async ({ page, startIndexed, startWorktree }, use) => {
     const target = process.env.CARGO_TARGET_DIR;
     if (!target) throw new Error("Set CARGO_TARGET_DIR to the directory used for cargo build");
     const binary = resolve(target, "debug", process.platform === "win32" ? "flock.exe" : "flock");
@@ -134,13 +135,28 @@ export const test = base.extend<{ hub: Hub; startIndexed: boolean }>({
     try {
       await mkdir(profile);
       await seedTranscript(home);
+      const env = environment(profile, home, address);
+      if (startWorktree) {
+        const sidecar = resolve(target, "debug", process.platform === "win32" ? "flock-worktree.exe" : "flock-worktree");
+        await access(sidecar);
+        await writeFile(join(home, "modules.toml"),
+          '[modules.worktree]\nenabled = true\nauto_start = true\nbinary_path = ' + JSON.stringify(sidecar) + '\n');
+        env.GIT_CONFIG_NOSYSTEM = "1";
+        const gitDir = process.env.FLOCK_TEST_GIT_DIR ??
+          (process.platform === "win32" ? "C:/Program Files/Git/cmd" : undefined);
+        if (gitDir) env.PATH += delimiter + gitDir;
+      }
       const child = spawn(binary, ["daemon", "--addr", address], {
-        env: environment(profile, home, address), cwd: root, windowsHide: true, stdio: "ignore",
+        env, cwd: root, windowsHide: true, stdio: "ignore",
       });
       const closed = new Promise<void>(done => child.once("close", () => done()));
       try {
         await once(child, "spawn");
         const hub = await connect(home, origin, child);
+        if (startWorktree) {
+          await expect.poll(() => hub.request("/api/v1/modules/worktree"), { timeout: 15_000 })
+            .toMatchObject({ enabled: true, running: true });
+        }
         if (startIndexed) await indexTranscript(hub);
         const invalidBudgets: SessionGraphQueryRequest[] = [];
         const unexpected: string[] = [];

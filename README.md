@@ -109,6 +109,10 @@ The table lists 16 Hub tools. Availability and preauthorization depend on your i
 
 ### 7. Room Chat & `flock worktree`
 
+Open **Projects** in the title bar. Install or enable Worktree under **Modules** if prompted. Choose **Add project** and enter the Git repository root on the Hub machine. Check the preview before choosing **Create worktree**. This creates a `flock/<name>` branch and a separate checkout. Uncommitted edits stay in the original directory. Reusing build artifacts is optional and off by default.
+
+Search by project, path, branch, room, goal, task or agent. **Needs attention** shows questions, reviews, failures and blockers. Use **Worktrees** to create another checkout in the same repository or start a room or goal with the workspace already filled in. The **Pull requests** tab can prefill PRs referenced in task summaries.
+
 Use `@peer` to message one room member or omit it to broadcast. Room Chat resumes each peer's session when available. For parallel builds, give each task a worktree with its own copy-on-write clone of `target` so the builds use separate Cargo locks.
 
 Use `flock worktree` or `flock_worktree` to manage worktrees. The [Room Chat and worktree guide](./docs/worktree.md#english) shows how to create a room, configure build artifacts and preview cleanup.

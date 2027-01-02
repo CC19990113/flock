@@ -1,36 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Clock3, FolderGit2, RefreshCw, TriangleAlert } from "lucide-react";
+import { Clock3, RefreshCw, TriangleAlert } from "lucide-react";
+import type { ProjectCreation } from "./AddProject";
 import type { WorktreeStatusView } from "../../types";
-import { buildProjects, hasProjectIdentity, type ProjectSources } from "./model";
+import { rows } from "../../runtime/decode";
+import { buildProjects, hasProjectIdentity, pathKey, type ProjectSources } from "./model";
 import { FRESH_MS } from "./agents";
+import { isWorktreeRequired } from "./worktreeErrors";
 import { ProjectBrowser, type ProjectExtensions } from "./ProjectBrowser";
 import { messages, type Locale } from "./messages";
 
 export interface ProjectsPageProps extends Required<Omit<ProjectSources, "worktrees">> {
   locale: Locale;
   onOpenModules?: () => void;
+  creation?: ProjectCreation;
   extensions?: ProjectExtensions;
   online: boolean;
   sleeping: boolean;
   failedReads: readonly string[];
-  listWorktrees: (params: undefined, opts: { signal: AbortSignal }) => Promise<WorktreeStatusView[]>;
+  listWorktrees: (params: { repo_root: string } | undefined, opts: { signal: AbortSignal }) => Promise<WorktreeStatusView[]>;
   refreshAll: (opts: { passive: boolean; includeSessions: boolean }) => Promise<void>;
 }
 
-function isWorktreeRequired(error: unknown) {
-  if (!error || typeof error !== "object" || !("status" in error) || error.status !== 503 ||
-      !("body" in error) || typeof error.body !== "string") return false;
-  try {
-    const body = JSON.parse(error.body);
-    return body?.error === "module_required" && body.module === "worktree";
-  } catch { return false; }
-}
-
-function useWorktrees({ listWorktrees, refreshAll, online, sleeping }: ProjectsPageProps) {
-  const enabled = online && !sleeping;
+function useWorktrees({ listWorktrees, refreshAll, online, sleeping, creation }: ProjectsPageProps) {
   const [trees, setTrees] = useState<WorktreeStatusView[] | null>(null);
   const [updated, setUpdated] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const waiting = !!creation?.pending && !creating;
+  const enabled = online && !sleeping && !waiting;
   const [error, setError] = useState<"module" | "read" | null>(null);
   const request = useRef<AbortController | null>(null);
   const load = useCallback(async (manual: boolean) => {
@@ -72,7 +69,41 @@ function useWorktrees({ listWorktrees, refreshAll, online, sleeping }: ProjectsP
     void load(false);
     return () => request.current?.abort();
   }, [enabled, load]);
-  return { trees, updated, loading, error, refresh: () => load(true) };
+  const add = creation && {
+    chooseFolder: creation.chooseFolder,
+    async create(body: Parameters<ProjectCreation["create"]>[0]) {
+      setCreating(true);
+      try {
+        const view = await creation.create(body);
+        if (!rows.worktree(view) || !hasProjectIdentity(view) || view.record.name !== body.name ||
+            !view.record.path.trim() || view.exists !== true || view.record.branch !== "flock/" + body.name ||
+            view.current_branch !== view.record.branch) {
+          throw new Error("Worktree creation was not confirmed");
+        }
+        if (pathKey(view.record.repo_root) !== pathKey(body.repo_root)) {
+          // A symlink or a Windows junction can give the requested directory a different
+          // canonical path. Only the Hub can confirm that the two refer to the same root.
+          const signal = AbortSignal.timeout(15_000);
+          const matches = await listWorktrees({ repo_root: body.repo_root }, { signal }).catch(() => []);
+          if (!matches.some(tree => tree.record.id === view.record.id && tree.record.path === view.record.path &&
+              tree.record.repo_root === view.record.repo_root && tree.exists)) {
+            throw new Error("Repository identity was not confirmed");
+          }
+        }
+        if (request.current?.signal.aborted) return view;
+        setTrees(current => [...(current ?? []).filter(t => t.record.id !== view.record.id), view]);
+        // Verify the list again. Do not stamp old entries as fresh based on one write.
+        void load(false);
+        return view;
+      } catch (cause) {
+        if (isWorktreeRequired(cause)) setError("module");
+        throw cause;
+      } finally {
+        setCreating(false);
+      }
+    },
+  };
+  return { trees, updated, loading, error, refresh: () => load(true), creating, waiting, add };
 }
 
 const control = "inline-flex min-h-8 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-medium hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60";
@@ -80,7 +111,7 @@ const control = "inline-flex min-h-8 items-center gap-2 rounded-lg border border
 export function ProjectsPage(props: ProjectsPageProps) {
   const t = messages[props.locale];
   const unavailable = !props.online || props.sleeping;
-  const { trees, updated, loading, error, refresh } = useWorktrees(props);
+  const { trees, updated, loading, error, refresh, creating, waiting, add } = useWorktrees(props);
   const { rooms, goals, sessions, peers } = props;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -96,15 +127,15 @@ export function ProjectsPage(props: ProjectsPageProps) {
   const staleLabels = failed.map(key => t.sources[key]);
   if (expired) staleLabels.unshift(t.treeTitle);
   return (
-    <section className="@container mx-auto w-full max-w-5xl space-y-4 px-4 py-4 text-sm text-foreground [overflow-wrap:anywhere] sm:px-6">
+    <section data-slot="project-center" className="@container mx-auto w-full max-w-5xl space-y-3 px-4 py-3 text-sm text-foreground [overflow-wrap:anywhere] sm:px-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span role="status" className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
           {updated != null && !loading && <Clock3 size={13} aria-hidden />}
-          {loading ? t.loading : updated != null && (
+          {waiting ? t.pendingCreate : loading ? t.loading : updated != null && (
             <>{t.updated} <time dateTime={new Date(updated).toISOString()}>{new Date(updated).toLocaleString(props.locale)}</time></>
           )}
         </span>
-        <button type="button" className={control} onClick={refresh} disabled={loading || unavailable}>
+        <button type="button" className={control} onClick={refresh} disabled={loading || unavailable || creating || waiting}>
           <RefreshCw size={14} aria-hidden className={loading ? "motion-safe:animate-spin" : undefined} />{error ? t.retry : t.refresh}
         </button>
       </div>
@@ -113,7 +144,7 @@ export function ProjectsPage(props: ProjectsPageProps) {
       {error === "module" && (
         <div className="space-y-3 rounded-xl border border-border bg-card p-5 text-center">
           <p role="status">{t.moduleRequired}</p>
-          <button type="button" className={control} onClick={props.onOpenModules}>{t.installModule}</button>
+          {props.onOpenModules && <button type="button" className={control} onClick={props.onOpenModules}>{t.openModules}</button>}
         </div>
       )}
       {staleLabels.length > 0 && (
@@ -127,17 +158,10 @@ export function ProjectsPage(props: ProjectsPageProps) {
       )}
       {unassigned > 0 && <p role="status" className="text-xs">{t.unassigned} · {unassigned}</p>}
       {trees && <ProjectBrowser projects={projects} locale={props.locale} now={now}
+        refresh={refresh} creation={add} disabled={unavailable || loading || creating || waiting || !!error || !!expired}
+        empty={trees.length === 0 && !error && !loading && !unavailable}
         extensions={props.extensions} stale={staleLabels.length > 0}
-        sessionsStale={unavailable || failed.includes("sessions") || failed.includes("peers")} />}
-      {trees?.length === 0 && !error && !loading && !unavailable && (
-        <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center">
-          <span className="mx-auto mb-3 grid size-10 place-items-center rounded-lg bg-secondary text-muted-foreground">
-            <FolderGit2 size={19} aria-hidden />
-          </span>
-          <h2 className="font-semibold">{t.empty}</h2>
-          <p className="mt-1 text-xs text-muted-foreground">{t.emptyHint}</p>
-        </div>
-      )}
+        sessionsStale={unavailable || !!expired || failed.includes("sessions") || failed.includes("peers")} />}
     </section>
   );
 }
