@@ -288,7 +288,7 @@ it("routes a missing worktree module to installation, without a generic error", 
   })).mockResolvedValue([]);
   await ui.render(<ProjectsPage {...props({ listWorktrees, onOpenModules })} />);
   expect(ui.container.textContent).not.toContain("Could not load worktrees");
-  await ui.click("Install module");
+  await ui.click("Open Modules");
   expect(onOpenModules).toHaveBeenCalledOnce();
   await ui.click("Retry");
   expect(ui.container.textContent).toContain("No registered worktrees");

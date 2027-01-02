@@ -8,8 +8,8 @@ export const NAV_TABS = [
 export type NavTab = (typeof NAV_TABS)[number];
 
 interface Destinations {
-  rooms: { roomId?: string; messageId?: string };
-  goals: { goalId?: string; taskId?: string };
+  rooms: { roomId?: string; messageId?: string; newRoom?: { workspace: string; worktreeId: string } };
+  goals: { goalId?: string; taskId?: string; newGoalWorkspace?: string };
   schedules: { scheduleId?: string };
   roster: { peerId?: string };
   federation: { hubId?: string; section?: string };

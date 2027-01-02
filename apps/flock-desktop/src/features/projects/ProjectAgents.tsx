@@ -1,4 +1,6 @@
 import { sessionState, updatedAt } from "./agents";
+import type { ReactNode } from "react";
+import { CopyButton } from "./ProjectActions";
 import { messages, type Locale } from "./messages";
 import type { Project } from "./model";
 
@@ -7,9 +9,10 @@ interface AgentProps {
   locale: Locale;
   now: number;
   stale: boolean;
+  sessionAction?: (peerId: string, sessionId: string) => ReactNode;
 }
 
-export function ProjectAgents({ project, locale, now, stale }: AgentProps) {
+export function ProjectAgents({ project, locale, now, stale, sessionAction }: AgentProps) {
   const t = messages[locale];
   const clock = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" });
   return (
@@ -36,7 +39,11 @@ export function ProjectAgents({ project, locale, now, stale }: AgentProps) {
                 <div key={sessionId} className="flex flex-wrap items-baseline justify-between gap-2 border-t border-border pt-2 text-xs">
                   <div className="space-y-1">
                     {session?.title && <p>{session.title}</p>}
-                    <p className="select-text font-mono">{sessionId}</p>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <code className="select-text">{sessionId}</code>
+                      <CopyButton value={sessionId} label={t.copySession} locale={locale} />
+                      {!stale && session && sessionAction?.(agent.peerId, sessionId)}
+                    </div>
                     <p className="text-muted-foreground">{worktrees.map(w => w.record.path).join(" · ")}</p>
                   </div>
                   <div className="inline-flex flex-wrap items-center gap-2">

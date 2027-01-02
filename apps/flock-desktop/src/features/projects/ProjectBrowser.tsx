@@ -1,61 +1,83 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Bot, ChevronRight, ClipboardList, FolderGit2, GitBranch, GitPullRequest } from "lucide-react";
+import { ArrowLeft, Bot, ChevronRight, ClipboardList, GitBranch, GitPullRequest, MessageSquarePlus, Plus } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../components/ui/tabs";
-import type { WorktreeStatusView } from "../../types";
+import type { CreateWorktreeRequest, WorktreeStatusView } from "../../types";
 import { ProjectAgents } from "./ProjectAgents";
 import { ProjectTasks, ReferencedPullRequests } from "./ProjectTasks";
-import { needsAttention, progress, type Project } from "./model";
+import type { Project } from "./model";
+import { ProjectList, Summary } from "./ProjectList";
+import { AddProject, type ProjectCreation } from "./AddProject";
+import { action, CopyButton, RoomLinks } from "./ProjectActions";
 import { messages, type Locale } from "./messages";
 
 type DetailProps = { project: Project; locale: Locale };
 
 export type ProjectContext = DetailProps & { stale: boolean };
 
+type Panel = "tasks" | "worktrees" | "agents" | "pulls";
+export interface ProjectLocation {
+  root: string | null;
+  panel: Panel;
+  query: string;
+  attention: boolean;
+  pin?: string;
+  interrupted?: CreateWorktreeRequest;
+}
+
 export interface ProjectExtensions {
+  location?: ProjectLocation;
+  remember?: (location: ProjectLocation) => void;
+  openRoom?: (roomId: string) => void;
+  newRoom?: (workspace: string, worktreeId: string) => void;
+  openGoal?: (goalId: string, taskId?: string) => void;
+  newGoal?: (workspace: string) => void;
+  sessionAction?: (peerId: string, sessionId: string) => ReactNode;
   initialRoot?: string;
   initialPanel?: "pulls";
-  renderPullRequests?: (context: ProjectContext) => ReactNode;
+  renderPullRequests?: (context: ProjectContext & { active: boolean }) => ReactNode;
   renderWorktreeRisk?: (context: ProjectContext & { worktree: WorktreeStatusView }) => ReactNode;
   renderCost?: (context: ProjectContext) => ReactNode;
   renderTodos?: (context: ProjectContext) => ReactNode;
 }
 
-function Summary({ project, locale }: DetailProps) {
-  const t = messages[locale];
-  const count = project.worktrees.length;
-  const { done, total } = progress(project.tasks);
-  const attention = project.tasks.filter(needsAttention).length;
-  return (
-    <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
-      <span className="inline-flex items-center gap-1.5"><GitBranch size={13} aria-hidden />{count} {count === 1 ? t.oneTree : t.trees}</span>
-      {total ? (
-        <span className="inline-flex items-center gap-2">
-          <progress className="h-1.5 w-16 overflow-hidden rounded-full bg-secondary accent-primary [&::-webkit-progress-bar]:bg-secondary [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary" max={total} value={done} aria-label={t.complete} />
-          {done}/{total} {t.complete}
-        </span>
-      ) : <span>{t.noTasks}</span>}
-      {attention > 0 && <span className="font-medium text-destructive">{attention} {attention === 1 ? t.oneNeedsAttention : t.manyNeedAttention}</span>}
-    </span>
-  );
-}
-
-function Worktrees({ project, locale, stale, extensions }: ProjectContext & { extensions?: ProjectExtensions }) {
+function Worktrees({ project, locale, stale, allowCreate, extensions, add }: ProjectContext & {
+  allowCreate: boolean; extensions?: ProjectExtensions; add?: ReactNode;
+}) {
   const t = messages[locale];
   const unbound = project.rooms.filter(r => !r.worktree);
   return (
     <section className="space-y-2">
-      <h3 className="font-semibold">{t.treeTitle}</h3>
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <h3 className="font-semibold">{t.treeTitle}</h3>
+        {add}
+      </div>
       {project.worktrees.map(view => {
         const { record, exists, current_branch } = view;
         const rooms = project.rooms.filter(r => r.worktree === view);
         return (
-          <article key={record.id} className="space-y-2 rounded-xl border border-border bg-card p-4">
+          <article key={record.id} className="space-y-1.5 rounded-xl border border-border bg-card p-4">
             <header className="flex flex-wrap items-center gap-2">
               <GitBranch size={16} aria-hidden className="text-primary" />
               <h4 className="font-medium">{record.name || record.id}</h4>
               {exists === false && <span className="text-xs text-destructive">{t.missing}</span>}
+              {exists && view.dirty && <span className="text-xs text-warning">{t.dirty}</span>}
+              {exists && view.is_merged && <span className="text-xs text-muted-foreground">{t.merged}</span>}
+              {exists && record.path && (extensions?.newRoom || extensions?.newGoal) &&
+                <div className="ml-auto flex flex-wrap gap-1">
+                  {extensions.newRoom && <button type="button" className={action} disabled={!allowCreate}
+                    onClick={() => extensions.newRoom?.(record.path, record.id)}>
+                    <MessageSquarePlus size={14} aria-hidden />{t.newRoom}
+                  </button>}
+                  {extensions.newGoal && <button type="button" className={action} disabled={!allowCreate}
+                    onClick={() => extensions.newGoal?.(record.path)}>
+                    <Plus size={14} aria-hidden />{t.newGoal}
+                  </button>}
+                </div>}
             </header>
-            <p className="font-mono text-xs text-muted-foreground">{record.path || t.unknown}</p>
+            <div className="flex flex-wrap items-center gap-1">
+              <code className="select-text text-xs text-muted-foreground">{record.path || t.unknown}</code>
+              {record.path && <CopyButton value={record.path} label={t.copyPath} locale={locale} />}
+            </div>
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
               <dt className="text-muted-foreground">{t.current}</dt>
               <dd className="font-mono">{exists && current_branch || t.unknown}</dd>
@@ -63,22 +85,31 @@ function Worktrees({ project, locale, stale, extensions }: ProjectContext & { ex
                 <dt className="text-muted-foreground">{t.registered}</dt>
                 <dd className="font-mono">{record.branch}</dd>
               </>}
-              <dt className="text-muted-foreground">{t.rooms}</dt>
-              <dd>{rooms.map(({ room }) => room.title || room.id).join(" · ") || (record.room_id ? t.unknown : t.noRooms)}</dd>
+              {(!rooms.length || !extensions?.openRoom) && <>
+                <dt className="text-muted-foreground">{t.rooms}</dt>
+                <dd>{rooms.map(({ room }) => room.title || room.id).join(" · ") || (record.room_id ? t.unknown : t.noRooms)}</dd>
+              </>}
               {record.room_id && <><dt className="text-muted-foreground">{t.roomId}</dt><dd>{record.room_id}</dd></>}
               {record.goal_id && <><dt className="text-muted-foreground">{t.goalId}</dt><dd>{record.goal_id}</dd></>}
               {record.session_id && <><dt className="text-muted-foreground">{t.sessionId}</dt><dd>{record.session_id}</dd></>}
             </dl>
+            {!!rooms.length && extensions?.openRoom && <RoomLinks rooms={rooms} locale={locale} onOpen={extensions.openRoom} />}
             {extensions?.renderWorktreeRisk?.({ project, locale, stale, worktree: view })}
           </article>
         );
       })}
-      {unbound.length > 0 && <p className="text-xs">{t.repository} · {t.rooms} · {unbound.map(r => r.room.title || r.room.id).join(" · ")}</p>}
+      {unbound.length > 0 && (extensions?.openRoom
+        ? <RoomLinks rooms={unbound} locale={locale} onOpen={extensions.openRoom} />
+        : <p className="text-xs">{t.repository} · {t.rooms} · {unbound.map(r => r.room.title || r.room.id).join(" · ")}</p>)}
     </section>
   );
 }
 
 interface BrowserProps {
+  refresh: () => void;
+  creation?: ProjectCreation;
+  disabled: boolean;
+  empty: boolean;
   projects: Project[];
   locale: Locale;
   now: number;
@@ -87,95 +118,147 @@ interface BrowserProps {
   extensions?: ProjectExtensions;
 }
 
-export function ProjectBrowser({ projects, locale, now, sessionsStale, stale, extensions }: BrowserProps) {
-  const t = messages[locale];
-  const [root, setRoot] = useState<string | null>(() => projects.find(p => p.worktrees.some(w => w.record.repo_root === extensions?.initialRoot))?.repoRoot ?? null);
-  const heading = useRef<HTMLHeadingElement>(null);
-  const last = useRef<string | null>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  useLayoutEffect(() => {
-    if (root) heading.current?.focus();
-    else trigger.current?.focus();
-  }, [root]);
-
-  if (!root) return (
-    <ul className="grid grid-cols-1 gap-3 @3xl:grid-cols-2">
-      {projects.map(project => (
-        <li key={project.repoRoot}>
-          <button
-            type="button"
-            ref={last.current === project.repoRoot ? trigger : null}
-            className="group flex h-full w-full items-start gap-3 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/30 hover:bg-secondary/40 focus-visible:outline-2 focus-visible:outline-ring"
-            onClick={() => { last.current = project.repoRoot; setRoot(project.repoRoot); }}
-          >
-            <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary"><FolderGit2 size={18} aria-hidden /></span>
-            <span className="min-w-0 flex-1 space-y-1.5">
-              <strong className="block font-semibold">{project.name}</strong>
-              <span className="block font-mono text-xs text-muted-foreground">{project.repoRoot}</span>
-              <Summary project={project} locale={locale} />
-            </span>
-            <ChevronRight size={16} aria-hidden className="mt-1 shrink-0 text-muted-foreground group-hover:text-foreground" />
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-
-  const project = projects.find(p => p.repoRoot === root);
-  const initialPanel = extensions?.initialRoot && project?.worktrees.some(w => w.record.repo_root === extensions.initialRoot)
-    ? extensions.initialPanel : undefined;
-  return (
-    <div className="space-y-5">
-      <button type="button" onClick={() => setRoot(null)}
-        className="inline-flex min-h-8 items-center gap-2 rounded-md px-2 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring">
-        <ArrowLeft size={14} aria-hidden />{t.all}
-      </button>
-      <header className="flex items-start gap-3 rounded-xl border border-border bg-card p-4">
-        <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
-          <FolderGit2 size={20} aria-hidden />
-        </span>
-        <div className="min-w-0 space-y-1.5">
-          <h2 ref={heading} tabIndex={-1} className="text-xl font-semibold tracking-tight">{project?.name || t.removed}</h2>
-          <p className="font-mono text-xs text-muted-foreground">{root}</p>
-          {project && <Summary project={project} locale={locale} />}
-        </div>
-      </header>
-      {project && (
-        <ProjectPanels key={root} {...{ project, locale, stale, now, sessionsStale, initialPanel, extensions }} />
-      )}
-    </div>
-  );
+// Mount the PR board on first visit. Preserve its input while other tabs are open.
+function PullPanel({ active, render, ...context }: ProjectContext & {
+  active: boolean; render: NonNullable<ProjectExtensions["renderPullRequests"]>;
+}) {
+  const [visited, setVisited] = useState(active);
+  useLayoutEffect(() => { if (active) setVisited(true); }, [active]);
+  return active || visited ? render({ ...context, active }) : null;
 }
 
-function ProjectPanels({ project, locale, stale, now, sessionsStale, initialPanel, extensions }:
-  ProjectContext & Pick<BrowserProps, "now" | "sessionsStale" | "extensions"> & { initialPanel?: "pulls" }) {
+function startingLocation(projects: Project[], extensions?: ProjectExtensions): ProjectLocation {
+  const { initialRoot, initialPanel, location } = extensions ?? {};
+  const target = initialRoot && projects.find(p => p.worktrees.some(w => w.record.repo_root === initialRoot));
+  if (target) return { root: target.repoRoot, panel: initialPanel ?? "tasks", query: "", attention: false };
+  if (!initialRoot && location && (!location.root || projects.some(p => p.repoRoot === location.root))) return location;
+  return { root: null, panel: "tasks", query: "", attention: false };
+}
+
+export function ProjectBrowser({ projects, locale, now, sessionsStale, stale, extensions, creation, disabled, empty, refresh }: BrowserProps) {
   const t = messages[locale];
-  const [panel, setPanel] = useState<string>(initialPanel ?? "tasks");
+  const [location, setLocation] = useState(() => startingLocation(projects, extensions));
+  const { root, panel, attention, query } = location;
+  const [adding, setAdding] = useState<"project" | "worktree" | null>(
+    location.interrupted ? (root ? "worktree" : "project") : null,
+  );
+  const heading = useRef<HTMLHeadingElement>(null);
+  const last = useRef(root);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const project = projects.find(p => p.repoRoot === root);
+  const showList = !root || !project;
+  function move(patch: Partial<ProjectLocation>) {
+    const next = { ...location, ...patch };
+    setLocation(next);
+    extensions?.remember?.(next);
+  }
+  function open(nextRoot: string, section: Panel, filter = false, pin?: string) {
+    last.current = nextRoot;
+    move({ root: nextRoot, panel: section, attention: filter, pin, query: adding === "project" ? "" : query, interrupted: undefined });
+    setAdding(null);
+  }
+  function leaveForm(patch: Partial<ProjectLocation>) {
+    setAdding(null);
+    move({ ...patch, interrupted: undefined });
+  }
+  useLayoutEffect(() => {
+    if (!showList) heading.current?.focus();
+    else trigger.current?.focus();
+  }, [root, showList]);
+
+  const form = adding && creation && (
+    <AddProject {...creation} projects={projects} project={adding === "worktree" ? project : undefined}
+      locale={locale} disabled={disabled}
+      interrupted={location.interrupted} rememberInterrupted={interrupted => move({ interrupted })}
+      onCancel={() => {
+        leaveForm({});
+        requestAnimationFrame(() => addButton.current?.focus());
+      }}
+      onRefresh={() => {
+        leaveForm(adding === "project" ? { root: null, query: "" } : {});
+        refresh();
+      }}
+      onOpen={(nextRoot, id) => {
+        open(nextRoot, "worktrees", adding === "worktree" && attention, id);
+        if (nextRoot === root) heading.current?.focus();
+      }} />
+  );
+
+  if (adding === "project" && form) return form;
+  if (showList) return (
+    <ProjectList projects={projects} locale={locale} location={location} extensions={extensions}
+      empty={empty} disabled={disabled} onAdd={creation && (() => {
+        if (root) move({ root: null, interrupted: undefined });
+        setAdding("project");
+      })}
+      onQuery={value => move({ root: null, query: value })} open={open}
+      last={last.current} trigger={trigger} addButton={addButton} />
+  );
+
+  // Put the selected search result first without mutating the Hub snapshot.
+  const pin = location.pin;
+  const details = !pin ? project : {
+    ...project,
+    worktrees: [...project.worktrees].sort((a, b) => Number(b.record.id === pin) - Number(a.record.id === pin)),
+    agents: [...project.agents].sort((a, b) => Number(b.peerId === pin) - Number(a.peerId === pin)),
+  };
+  const trees = project.worktrees.filter(w => w.exists && w.record.path);
   return (
-    <Tabs value={panel} onValueChange={setPanel} className="min-w-0 gap-4">
-      <TabsList aria-label={t.projectSections} className="h-auto w-full flex-wrap justify-start gap-1 border border-border">
-        <TabsTrigger value="tasks" className="h-8 flex-none"><ClipboardList aria-hidden />{t.tasksTab}</TabsTrigger>
-        <TabsTrigger value="worktrees" className="h-8 flex-none"><GitBranch aria-hidden />{t.treeTitle}</TabsTrigger>
-        <TabsTrigger value="agents" className="h-8 flex-none"><Bot aria-hidden />{t.agentsTab}</TabsTrigger>
-        <TabsTrigger value="pulls" className="h-8 flex-none"><GitPullRequest aria-hidden />{t.pullsTab}</TabsTrigger>
-      </TabsList>
-      <TabsContent value="tasks" forceMount hidden={panel !== "tasks"} className="space-y-4 focus-visible:outline-2 focus-visible:outline-ring">
-        {extensions?.renderTodos?.({ project, locale, stale })}
-        <ProjectTasks project={project} locale={locale} />
-      </TabsContent>
-      <TabsContent value="worktrees" forceMount hidden={panel !== "worktrees"} className="space-y-4 focus-visible:outline-2 focus-visible:outline-ring">
-        {panel === "worktrees" && <Worktrees project={project} locale={locale} stale={stale} extensions={extensions} />}
-      </TabsContent>
-      <TabsContent value="agents" forceMount hidden={panel !== "agents"} className="space-y-4 focus-visible:outline-2 focus-visible:outline-ring">
-        {panel === "agents" && <>
-          {extensions?.renderCost?.({ project, locale, stale })}
-          <ProjectAgents project={project} locale={locale} now={now} stale={sessionsStale} />
-        </>}
-      </TabsContent>
-      <TabsContent value="pulls" forceMount hidden={panel !== "pulls"} className="space-y-4 focus-visible:outline-2 focus-visible:outline-ring">
-        {extensions?.renderPullRequests?.({ project, locale, stale })}
-        <ReferencedPullRequests project={project} locale={locale} />
-      </TabsContent>
-    </Tabs>
+    <div className="min-w-0 space-y-3">
+      <header className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <button type="button" onClick={() => leaveForm({ root: null })} className={action}>
+          <ArrowLeft size={14} aria-hidden />{t.all}
+        </button>
+        <ChevronRight size={13} aria-hidden className="text-muted-foreground" />
+        <h2 ref={heading} tabIndex={-1} title={project.name} className="min-w-0 flex-1 basis-24 truncate text-base font-semibold tracking-tight">
+          {project.name}
+        </h2>
+        <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <code className="min-w-0 max-w-full select-text truncate text-xs text-muted-foreground" title={root}>{root}</code>
+          <Summary project={project} locale={locale} />
+        </div>
+      </header>
+      <Tabs key={root} value={panel} onValueChange={value => leaveForm({ panel: value as Panel, pin: undefined })} className="min-w-0 gap-3">
+        <TabsList aria-label={t.projectSections} className="h-auto w-full flex-wrap justify-start gap-1 border border-border">
+          <TabsTrigger value="tasks" className="h-8 flex-none"><ClipboardList aria-hidden />{t.tasksTab}</TabsTrigger>
+          <TabsTrigger value="worktrees" className="h-8 flex-none"><GitBranch aria-hidden />{t.treeTitle}</TabsTrigger>
+          <TabsTrigger value="agents" className="h-8 flex-none"><Bot aria-hidden />{t.agentsTab}</TabsTrigger>
+          <TabsTrigger value="pulls" className="h-8 flex-none"><GitPullRequest aria-hidden />{t.pullsTab}</TabsTrigger>
+        </TabsList>
+        <TabsContent value="tasks" forceMount hidden={panel !== "tasks"} className="space-y-3">
+          {extensions?.renderTodos?.({ project, locale, stale })}
+          {!!project.rooms.length && extensions?.openRoom && <RoomLinks rooms={project.rooms} locale={locale} onOpen={extensions.openRoom} />}
+          <ProjectTasks project={project} locale={locale} onOpenGoal={extensions?.openGoal}
+            attention={attention} setAttention={value => move({ attention: value })}
+            createAction={extensions?.newGoal && trees.length > 0 && (
+              <button type="button" className={action} disabled={disabled} onClick={() => trees.length === 1
+                ? extensions.newGoal?.(trees[0].record.path) : move({ panel: "worktrees" })}>
+                <Plus size={14} aria-hidden />{trees.length === 1 ? t.newGoal : t.chooseTree}
+              </button>
+            )} />
+        </TabsContent>
+        <TabsContent value="worktrees" forceMount hidden={panel !== "worktrees"} className="space-y-4">
+          {panel === "worktrees" && (form || (
+            <Worktrees project={details} locale={locale} stale={stale} allowCreate={!disabled} extensions={extensions}
+              add={creation && <button type="button" ref={addButton} className={action} disabled={disabled}
+                onClick={() => setAdding("worktree")}>
+                <Plus size={14} aria-hidden />{t.newTree}
+              </button>} />
+          ))}
+        </TabsContent>
+        <TabsContent value="agents" forceMount hidden={panel !== "agents"} className="space-y-4">
+          {panel === "agents" && <>
+            {extensions?.renderCost?.({ project, locale, stale })}
+            <ProjectAgents project={details} locale={locale} now={now} stale={sessionsStale} sessionAction={extensions?.sessionAction} />
+          </>}
+        </TabsContent>
+        <TabsContent value="pulls" forceMount hidden={panel !== "pulls"} className="space-y-4">
+          {extensions?.renderPullRequests && <PullPanel project={project} locale={locale} stale={stale}
+            active={panel === "pulls"} render={extensions.renderPullRequests} />}
+          {!extensions?.renderPullRequests && <ReferencedPullRequests project={project} locale={locale} />}
+        </TabsContent>
+      </Tabs>
+    </div>
   );
 }

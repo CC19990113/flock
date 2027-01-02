@@ -197,6 +197,7 @@ function Frame({
               model={model}
               workspace
               onOpenCommand={() => setCommandOpen(true)}
+              onOpenProjects={() => openSettings("projects")}
             />
           </OpenPull.Provider>
 
@@ -247,7 +248,7 @@ function Frame({
             open={settingsOpen}
             section={settingsSection}
             pull={pull}
-            onSectionChange={setSettingsSection}
+            onSectionChange={openSettings}
             onClose={closeSettings}
             registry={settingsRegistry}
           />

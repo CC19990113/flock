@@ -17,6 +17,7 @@ export interface NewRoomDialogProps {
   onOpenChange: (open: boolean) => void;
   peers: readonly ComposerPeer[];
   sessions?: readonly ComposerSession[];
+  defaultCwd?: string;
   onCreateRoom: (payload: CreateRoomPayload) => void | Promise<void>;
   locale?: ComposerLocale;
   error?: string | null;
@@ -36,6 +37,7 @@ export function NewRoomDialog({
   onOpenChange,
   peers,
   sessions = [],
+  defaultCwd = "",
   onCreateRoom,
   locale = "en",
   error,
@@ -50,7 +52,7 @@ export function NewRoomDialog({
   const [selectedPeers, setSelectedPeers] = useState<string[]>([]);
   const [title, setTitle] = useState("");
   const [firstMessage, setFirstMessage] = useState("");
-  const [cwd, setCwd] = useState("");
+  const [cwd, setCwd] = useState(defaultCwd);
   const [worktreeEnabled, setWorktreeEnabled] = useState(false);
   const [worktreeName, setWorktreeName] = useState("");
   const [branch, setBranch] = useState("");

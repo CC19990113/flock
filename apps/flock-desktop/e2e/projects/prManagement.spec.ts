@@ -55,7 +55,15 @@ test("open an existing PR, inspect its diff and dispatch a review without an Iss
   expect(sent[0]).toMatchObject({workspace_path: root, from_peer: "human", tasks: [{key: "review", assignee_peer: "observer"}]});
   expect(sent[0].tasks[0].instruction).toContain(head);
   await button("View task").click();
-  await expect(settings.getByText("Review team/flock #61", {exact: true}).first()).toBeVisible();
+  await expect(page.getByRole("dialog", {name: "Review team/flock #61", exact: true})).toBeVisible();
+  await page.keyboard.press("Escape");
+  const reads = desktop.requests.filter(req => req === "POST /api/v1/github/read").length;
+  board.rows.unshift({...board.rows[0], number: 75});
+  await button("Back to projects").click();
+  await expect(settings.getByRole("tab", {name: "Pull requests"})).toHaveAttribute("aria-selected", "true");
+  await expect(settings.getByLabel("PR number", {exact: true})).toHaveValue("61");
+  await expect(button("#61")).toHaveAttribute("aria-pressed", "true");
+  expect(desktop.requests.filter(req => req === "POST /api/v1/github/read")).toHaveLength(reads);
 });
 
 async function openPulls(desktop: Desktop) {
